@@ -6,7 +6,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { queryDeals, type DealFilters } from '@/lib/db/deals.repo';
 import { cacheGet, cacheKey, cacheSet, rateLimitDeals } from '@/lib/cache/redis';
-import { isSupportedCountry } from '@/lib/geo/countries';
+import { isSupportedCountry, resolveActiveCountry } from '@/lib/geo/countries';
 import { CATEGORY_SLUGS, type CategorySlug } from '@/lib/providers/types';
 import { clientIp } from '@/lib/utils/request-ip';
 
@@ -19,10 +19,11 @@ export async function GET(req: NextRequest) {
   }
 
   const p = req.nextUrl.searchParams;
-  const country = p.get('country') ?? '';
-  if (!isSupportedCountry(country)) {
+  const rawCountry = (p.get('country') ?? '').trim().toUpperCase();
+  if (!isSupportedCountry(rawCountry)) {
     return NextResponse.json({ error: 'unsupported_country' }, { status: 400 });
   }
+  const country = resolveActiveCountry(rawCountry);
   const category = p.get('category') ?? undefined;
   if (category && !CATEGORY_SLUGS.includes(category as CategorySlug)) {
     return NextResponse.json({ error: 'unknown_category' }, { status: 400 });

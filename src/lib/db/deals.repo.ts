@@ -12,7 +12,7 @@ import { queryTokens } from '../utils/search-tokens';
 import { slugify } from '../utils/slug';
 import { randomSeed } from '../utils/rng';
 import type { CategorySlug, CountryCode, DealQuery, NormalizedDeal } from '../providers/types';
-import { SITEMAP_ACTIVE_COUNTRIES, SITEMAP_MAX_DEAL_URLS } from '../geo/countries';
+import { ACTIVE_COUNTRIES, isActiveCountry, SITEMAP_ACTIVE_COUNTRIES, SITEMAP_MAX_DEAL_URLS } from '../geo/countries';
 
 const TABLE = 'deals';
 
@@ -130,7 +130,7 @@ export async function queryDealsPaged(filters: DealFilters): Promise<PagedDeals>
 // Builder deliberately untyped: supabase-js generics add noise without safety here.
 // eslint-disable-next-line
 function applyDealFilters(q: any, filters: DealFilters): any {
-  q = q.eq('country', filters.country).eq('hidden', false);
+  q = q.in('country', ACTIVE_COUNTRIES).eq('country', filters.country).eq('hidden', false);
   if (filters.excludeHomepageHidden) q = q.eq('homepage_hidden', false);
   // City scoping: prefer city matches but never exclude country-wide deals
   // (city IS NULL). The value comes from a user-controlled cookie / query param
@@ -172,6 +172,9 @@ const RANDOM_POOL_MAX = 1000;
 
 async function runQuery(filters: DealFilters, withTotal: boolean): Promise<PagedDeals> {
   const limit = filters.limit ?? 24;
+  if (!isActiveCountry(filters.country)) {
+    return { deals: [], total: withTotal ? 0 : -1 };
+  }
 
   if (!supabaseConfigured()) {
     // Mock-data dev path: country-scoped, filtered in memory.
@@ -273,6 +276,7 @@ export async function dealsByIds(productIds: string[]): Promise<NormalizedDeal[]
     const { data, error } = await supabase()
       .from(TABLE)
       .select('*')
+      .in('country', ACTIVE_COUNTRIES)
       .in('product_id', productIds.slice(i, i + 100))
       .eq('hidden', false);
     if (error) throw new Error(`[deals.repo] dealsByIds failed: ${error.message}`);
@@ -288,12 +292,14 @@ export async function dealsByIds(productIds: string[]): Promise<NormalizedDeal[]
  * simply omits the line rather than taking the homepage down.
  */
 export async function countDeals(country: CountryCode): Promise<number> {
+  if (!isActiveCountry(country)) return 0;
   if (!supabaseConfigured()) {
     return (await fetchDealsAcrossProviders({ country, limit: 500 })).length;
   }
   const { count, error } = await supabase()
     .from(TABLE)
     .select('product_id', { count: 'exact', head: true })
+    .in('country', ACTIVE_COUNTRIES)
     .eq('country', country)
     .eq('hidden', false);
   if (error) {
@@ -304,6 +310,7 @@ export async function countDeals(country: CountryCode): Promise<number> {
 }
 
 export async function distinctBrands(country: CountryCode, category?: CategorySlug): Promise<string[]> {
+  if (!isActiveCountry(country)) return [];
   if (!supabaseConfigured()) {
     const deals = await fetchDealsAcrossProviders({ country, category, limit: 500 });
     return [...new Set(deals.map((d) => d.brand).filter((b): b is string => Boolean(b)))].sort();
@@ -341,6 +348,7 @@ export async function distinctBrands(country: CountryCode, category?: CategorySl
  * filter is a refinement, not the content.
  */
 export async function distinctShops(country: CountryCode, category?: CategorySlug): Promise<string[]> {
+  if (!isActiveCountry(country)) return [];
   if (!supabaseConfigured()) {
     const deals = await fetchDealsAcrossProviders({ country, category, limit: 500 });
     return [...new Set(deals.map((d) => d.shopName).filter(Boolean))].sort();
@@ -380,8 +388,11 @@ function sortDeals(deals: NormalizedDeal[], sort?: DealFilters['sort']): Normali
 
 export async function getDealBySlug(slug: string, country?: CountryCode): Promise<NormalizedDeal | null> {
   if (!slug) return null;
+  if (country && !isActiveCountry(country)) return null;
   if (!supabaseConfigured()) {
-    const deals = await fetchDealsAcrossProviders({ country: country || 'DE', limit: 500 });
+    const targetCountry = country || ACTIVE_COUNTRIES[0];
+    if (!targetCountry) return null;
+    const deals = await fetchDealsAcrossProviders({ country: targetCountry, limit: 500 });
     return deals.find((d) => d.slug === slug || slugify(d.productName) === slug) || null;
   }
   // Deliberately do NOT filter `hidden` here (FR-SEO-1/FR-ING-13): a hidden
@@ -389,7 +400,7 @@ export async function getDealBySlug(slug: string, country?: CountryCode): Promis
   // OutOfStock state with a disabled CTA instead of a 404. Only a truly unknown
   // slug should fall through to notFound(). Other read paths (sitemap, list/
   // search, alert reconciliation) still exclude hidden=true at the query level.
-  let q = supabase().from(TABLE).select('*').eq('slug', slug);
+  let q = supabase().from(TABLE).select('*').eq('slug', slug).in('country', ACTIVE_COUNTRIES);
   if (country) q = q.eq('country', country);
   const { data, error } = await q.maybeSingle();
   if (error) {
@@ -402,7 +413,86 @@ export async function getDealBySlug(slug: string, country?: CountryCode): Promis
     console.error(`[deals.repo] getDealBySlug failed for ${slug}:`, error.message);
     throw new Error(`getDealBySlug(${slug}): ${error.message}`);
   }
-  return data ? fromRow(data) : null;
+  if (!data) return null;
+  const deal = fromRow(data);
+  return isActiveCountry(deal.country) ? deal : null;
+}
+
+const CARD_COLUMNS =
+  'product_id,product_name,shop_name,shop_url,shop_logo_url,original_price,sale_price,discount_percent,currency,category,brand,image_url,country,city,is_sponsored,source,last_updated,slug,historical_low_price,merchant_id,hidden' as const;
+
+function stripToCardDeal(d: NormalizedDeal): NormalizedDeal {
+  return { ...d, description: null, descriptionHtml: null, feedAttrs: null, gallery: null };
+}
+
+/**
+ * Slim card pool in the same market and category (prioritizing brand) shared
+ * across PDPs so `unstable_cache` keys stay compact (per market+category+brand
+ * instead of per productId) and no descriptionHtml/feedAttrs bloat RSC props.
+ */
+export async function getRelatedDealPool(
+  country: CountryCode,
+  category: CategorySlug,
+  brand: string | null,
+  limit = 9,
+): Promise<NormalizedDeal[]> {
+  if (!isActiveCountry(country) || limit <= 0) return [];
+  const poolLimit = Math.min(limit * 2, 48);
+
+  if (!supabaseConfigured()) {
+    const candidates = (await fetchDealsAcrossProviders({
+      country,
+      category,
+      limit: poolLimit,
+    })).filter((d) => !d.hidden).map(stripToCardDeal);
+    return prioritizeBrand(candidates, brand, limit);
+  }
+
+  const { data, error } = await supabase()
+    .from(TABLE)
+    .select(CARD_COLUMNS)
+    .in('country', ACTIVE_COUNTRIES)
+    .eq('country', country)
+    .eq('category', category)
+    .eq('hidden', false)
+    .order('discount_percent', { ascending: false })
+    .limit(poolLimit);
+
+  if (error) {
+    console.error('[deals.repo] getRelatedDealPool failed:', error.message);
+    return [];
+  }
+  return prioritizeBrand((data ?? []).map(fromRow).map(stripToCardDeal), brand, limit);
+}
+
+/**
+ * Active deals in the same market and category for PDP internal linking
+ * and out-of-stock rescue, prioritizing matching brand first.
+ */
+export async function getRelatedDeals(
+  deal: Pick<NormalizedDeal, 'productId' | 'country' | 'category' | 'brand'>,
+  limit = 8,
+): Promise<NormalizedDeal[]> {
+  const pool = await getRelatedDealPool(deal.country, deal.category, deal.brand, limit + 1);
+  return pool.filter((d) => d.productId !== deal.productId).slice(0, limit);
+}
+
+function prioritizeBrand(deals: NormalizedDeal[], brand: string | null, limit: number): NormalizedDeal[] {
+  const seen = new Set<string>();
+  const deduped = deals.filter((d) => {
+    if (seen.has(d.productId)) return false;
+    seen.add(d.productId);
+    return true;
+  });
+  if (!brand) return deduped.slice(0, limit);
+  const norm = brand.trim().toLowerCase();
+  const sameBrand: NormalizedDeal[] = [];
+  const others: NormalizedDeal[] = [];
+  for (const d of deduped) {
+    if (d.brand && d.brand.trim().toLowerCase() === norm) sameBrand.push(d);
+    else others.push(d);
+  }
+  return [...sameBrand, ...others].slice(0, limit);
 }
 
 /**
@@ -419,6 +509,7 @@ export async function getRecentlyUpdatedDeals(sinceIso: string): Promise<Normali
     const { data, error } = await supabase()
       .from(TABLE)
       .select('*')
+      .in('country', ACTIVE_COUNTRIES)
       .eq('hidden', false)
       .gte('last_updated', sinceIso)
       .order('last_updated', { ascending: false })
@@ -492,13 +583,18 @@ export async function getAllDealSlugs(): Promise<SitemapDeal[]> {
   return out;
 }
 
-export async function updateHistoricalLows(): Promise<void> {
-  if (!supabaseConfigured()) return;
+export async function updateHistoricalLows(): Promise<boolean> {
+  if (!supabaseConfigured()) return true;
   try {
     const { error } = await supabase().rpc('update_historical_lows_batch');
-    if (error) console.error('[deals.repo] updateHistoricalLows error:', error.message);
+    if (error) {
+      console.error('[deals.repo] updateHistoricalLows error:', error.message);
+      return false;
+    }
+    return true;
   } catch (e) {
     console.error('[deals.repo] updateHistoricalLows exception:', e);
+    return false;
   }
 }
 

@@ -17,7 +17,7 @@ import { useTranslations, useLocale } from 'next-intl';
 import { usePathname } from '@/i18n/routing';
 import { LOCALES } from '@/i18n/routing';
 import { MapPin, ChevronDown } from 'lucide-react';
-import { COUNTRIES, countryInfo, countryName } from '@/lib/geo/countries';
+import { COUNTRIES, countryInfo, countryName, isActiveCountry, resolveActiveCountry } from '@/lib/geo/countries';
 import { useLocation } from './LocationContext';
 import { persistLocation } from '@/lib/geo/resolve';
 import { Button } from '@/components/ui/button';
@@ -37,7 +37,7 @@ export function LocationPicker() {
   const pathname = usePathname();
   const { location, setLocation } = useLocation();
   const [open, setOpen] = useState(false);
-  const [country, setCountry] = useState<CountryCode>(location.country);
+  const [country, setCountry] = useState<CountryCode>(() => resolveActiveCountry(location.country));
   const [lang, setLang] = useState<string>(locale);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -90,7 +90,7 @@ export function LocationPicker() {
             }}
             className="mt-1 h-10 w-full rounded-lg border border-zinc-200 bg-white px-2 text-sm"
           >
-            {COUNTRIES.map((c) => (
+            {COUNTRIES.filter((c) => isActiveCountry(c.code)).map((c) => (
               <option key={c.code} value={c.code}>{countryName(c.code, locale)}</option>
             ))}
           </select>

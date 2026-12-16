@@ -30,12 +30,28 @@ export const COUNTRIES: CountryInfo[] = [
 export const DEFAULT_COUNTRY: CountryCode = 'DE';
 
 /**
- * Markets whose deals may be user-visible/crawlable (i.e. sitemap-eligible).
+ * Markets currently cleared and active for live browsing and indexing.
  * Mirrors the owner's `legal_cleared` gate per market
  * (docs/specs/multi-market-activation/2026-07-23_v1/spec.md §4.7, §6).
  * Extend only when the owner explicitly flips a market's legal_cleared status.
  */
-export const SITEMAP_ACTIVE_COUNTRIES: CountryCode[] = ['DE'];
+export const ACTIVE_COUNTRIES: CountryCode[] = ['DE'];
+
+/** Backwards-compatible alias used by sitemap tests/callers. */
+export const SITEMAP_ACTIVE_COUNTRIES: CountryCode[] = ACTIVE_COUNTRIES;
+
+export function isActiveCountry(code: string | null | undefined): code is CountryCode {
+  if (!code) return false;
+  const upper = code.trim().toUpperCase();
+  return ACTIVE_COUNTRIES.includes(upper as CountryCode);
+}
+
+/** Clamp any incoming country code to an active market, falling back to DEFAULT_COUNTRY. */
+export function resolveActiveCountry(code?: string | null): CountryCode {
+  if (!code) return DEFAULT_COUNTRY;
+  const upper = code.trim().toUpperCase();
+  return isActiveCountry(upper) ? upper : DEFAULT_COUNTRY;
+}
 
 /**
  * How many deal URLs the sitemap advertises. THE dial for crawl budget.

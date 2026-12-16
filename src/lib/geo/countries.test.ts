@@ -2,7 +2,15 @@
 // translated, so an English country name renders a hybrid heading
 // ("Top-Angebote in Germany") on the homepage h1 in every non-English locale.
 import { describe, it, expect } from 'vitest';
-import { countryName, countryInfo, COUNTRIES } from './countries';
+import {
+  countryName,
+  countryInfo,
+  COUNTRIES,
+  ACTIVE_COUNTRIES,
+  SITEMAP_ACTIVE_COUNTRIES,
+  isActiveCountry,
+  resolveActiveCountry,
+} from './countries';
 // routing.ts is the shipped list (13) — lib/i18n/config.ts still lists only 10.
 import { LOCALES } from '../../i18n/routing';
 
@@ -33,5 +41,30 @@ describe('countryName', () => {
 
   it('falls back to the English name for an unusable locale tag', () => {
     expect(countryName('DE', 'not-a-locale!!')).toBe(countryInfo('DE').name);
+  });
+});
+
+describe('active market resolution', () => {
+  it('exposes ACTIVE_COUNTRIES matching SITEMAP_ACTIVE_COUNTRIES', () => {
+    expect(ACTIVE_COUNTRIES).toEqual(['DE']);
+    expect(SITEMAP_ACTIVE_COUNTRIES).toEqual(ACTIVE_COUNTRIES);
+  });
+
+  it('recognizes active countries case-insensitively', () => {
+    expect(isActiveCountry('DE')).toBe(true);
+    expect(isActiveCountry('de')).toBe(true);
+    expect(isActiveCountry('AT')).toBe(false);
+    expect(isActiveCountry('US')).toBe(false);
+    expect(isActiveCountry('')).toBe(false);
+    expect(isActiveCountry(null)).toBe(false);
+  });
+
+  it('clamps inactive or unknown codes to DEFAULT_COUNTRY', () => {
+    expect(resolveActiveCountry('DE')).toBe('DE');
+    expect(resolveActiveCountry('de')).toBe('DE');
+    expect(resolveActiveCountry('AT')).toBe('DE');
+    expect(resolveActiveCountry('FR')).toBe('DE');
+    expect(resolveActiveCountry('US')).toBe('DE');
+    expect(resolveActiveCountry(undefined)).toBe('DE');
   });
 });
