@@ -592,10 +592,13 @@ const ECS = [
     id: 'EC-24', title: 'noindex on hidden PDPs only (Q-1 invariant)',
     run: async () => {
       needSupa();
-      // Probe: 2 visible + 2 hidden.
-      const vis = await pageDeals('slug', '&hidden=eq.false&order=product_id.asc&limit=2');
-      const hid = await pageDeals('slug,product_id', '&hidden=eq.true&limit=2');
-      if (!vis.length || !hid.length) return { status: 'FAIL', detail: 'could not select probe rows (need ≥1 visible and ≥1 hidden)' };
+      // Probe active-market (DE) deals: 2 visible indexable + 2 hidden.
+      const visPool = await pageDeals('slug,description,description_html', '&country=eq.DE&hidden=eq.false&order=product_id.asc&limit=10');
+      const vis = visPool.filter((d) =>
+        (d.description_html && d.description_html.trim().length > 0) || (d.description ?? '').trim().length >= 50,
+      ).slice(0, 2);
+      const hid = await pageDeals('slug,product_id', '&country=eq.DE&hidden=eq.true&limit=2');
+      if (!vis.length || !hid.length) return { status: 'FAIL', detail: 'could not select probe rows (need ≥1 visible indexable and ≥1 hidden DE row)' };
       const probe = async (slug) => {
         const res = await fetch(`${SITE}/en/deal/${slug}`, { headers: { 'User-Agent': 'Mozilla/5.0 (spec-harness)' } });
         const html = res.status === 200 ? await res.text() : '';

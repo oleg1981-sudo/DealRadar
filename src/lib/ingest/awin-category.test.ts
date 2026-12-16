@@ -1,0 +1,89 @@
+import { describe, it, expect } from 'vitest';
+import { createRequire } from 'node:module';
+
+const req = createRequire(import.meta.url);
+const { classifyCategory } = req('../../../scripts/lib/awin-category.cjs');
+
+describe('AWIN category classification', () => {
+  it('classifies the 2026-12-08 failing merchants and taxonomies without defaulting', () => {
+    expect(
+      classifyCategory({
+        advertiserName: 'Subside Sports (DE)',
+        categoryName: 'Football',
+        productName: 'Umbro Athletico Paranaense Home Trikot',
+      }),
+    ).toEqual({ slug: 'sports', defaulted: false });
+
+    expect(
+      classifyCategory({
+        advertiserName: 'VETEXPERT Tiergesundheit AT',
+        categoryName: 'Pets',
+        productName: 'Kittenfutter – Raw Paleo Kitten',
+      }),
+    ).toEqual({ slug: 'pets', defaulted: false });
+
+    expect(
+      classifyCategory({
+        advertiserName: 'Glamory',
+        categoryName: 'Suspenders & Garters',
+        productName: 'Glamory Garter Strumpfband',
+      }),
+    ).toEqual({ slug: 'fashion', defaulted: false });
+
+    expect(
+      classifyCategory({
+        advertiserName: 'Zizzz.de',
+        categoryName: '',
+        productName: 'Schmusetuch Hase Herringbone',
+      }),
+    ).toEqual({ slug: 'toys', defaulted: false });
+  });
+
+  it('classifies Pets, Football, Suspenders & Garters, and Health even for unknown advertisers', () => {
+    expect(classifyCategory({ advertiserName: 'Unknown Shop', categoryName: 'Pets' })).toEqual({
+      slug: 'pets',
+      defaulted: false,
+    });
+    expect(classifyCategory({ advertiserName: 'Unknown Shop', categoryName: 'Football' })).toEqual({
+      slug: 'sports',
+      defaulted: false,
+    });
+    expect(classifyCategory({ advertiserName: 'Unknown Shop', categoryName: 'Suspenders & Garters' })).toEqual({
+      slug: 'fashion',
+      defaulted: false,
+    });
+    expect(classifyCategory({ advertiserName: 'Unknown Shop', categoryName: 'Health' })).toEqual({
+      slug: 'health',
+      defaulted: false,
+    });
+    // Does not falsely steal "carpet" via "pet"
+    expect(classifyCategory({ advertiserName: 'Unknown Shop', categoryName: 'Carpet' }).slug).not.toBe('pets');
+  });
+
+  it('preserves historical advertiser and product-name regressions', () => {
+    expect(classifyCategory({ advertiserName: 'Profichemie.com DE', productName: 'Allzweckreiniger' }).slug).toBe('home-garden');
+    expect(classifyCategory({ advertiserName: 'Mediakos DE', productName: 'Magnesium Komplex' }).slug).toBe('health');
+    expect(classifyCategory({ advertiserName: 'vbs-hobby AT', productName: 'Casting Powder' }).slug).toBe('home-garden');
+    expect(classifyCategory({ advertiserName: 'Nature\u2019s Way DE', productName: 'Supplement' }).slug).toBe('health');
+    expect(classifyCategory({ advertiserName: 'Sinocare', categoryName: 'Beauty', productName: 'Glucose Meter' }).slug).toBe('health');
+    expect(classifyCategory({ advertiserName: 'GSMnet DE', productName: 'Flexkabel' })).toEqual({
+      slug: 'electronics',
+      defaulted: false,
+    });
+  });
+
+  it('avoids classic cross-category substring traps (tablet/table, office software, food storage, medical monitor, audiobook)', () => {
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Tablets', productName: 'Galaxy Tablet' }).slug).toBe('electronics');
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Office Software', productName: 'Office Suite' }).slug).toBe('electronics');
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Food Storage', productName: 'Glass Storage Box' }).slug).toBe('home-garden');
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Blood Pressure Monitors', productName: 'Monitor' }).slug).toBe('health');
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Audiobooks', productName: 'Thriller Audiobook' }).slug).toBe('books');
+  });
+
+  it('flags genuinely unknown feeds as defaulted: true', () => {
+    expect(classifyCategory({ advertiserName: 'Mystery Shop', categoryName: 'Unmapped XYZ', productName: 'Widget' })).toEqual({
+      slug: 'electronics',
+      defaulted: true,
+    });
+  });
+});

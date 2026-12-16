@@ -1,0 +1,120 @@
+// Pure AWIN category classification rules shared by ingest-awin.cjs and unit tests.
+// Keep slugs in sync with src/lib/providers/types.ts CATEGORY_SLUGS.
+'use strict';
+
+const CATEGORY_EXACT = {
+  // fashion
+  "Men's Outerwear": 'fashion', "Women's Outerwear": 'fashion', "Men's Tops": 'fashion',
+  "Women's Tops": 'fashion', "Men's Trousers": 'fashion', "Women's Trousers": 'fashion',
+  "Men's Footwear": 'fashion', "Women's Footwear": 'fashion', "Men's Underwear": 'fashion',
+  "Women's Underwear": 'fashion', "Women's Accessories": 'fashion', "Men's Accessories": 'fashion',
+  "Women's Jewellery": 'fashion', "Men's Jewellery": 'fashion', 'Jewellery': 'fashion',
+  'Bags': 'fashion', 'Socks & Hosiery': 'fashion', 'Watches': 'fashion', 'Dresses': 'fashion',
+  'Suspenders & Garters': 'fashion',
+  // electronics
+  'Cables': 'electronics', 'Cables, Parts & Power Supplies': 'electronics', 'Headsets': 'electronics',
+  'Input Devices': 'electronics', 'Mobile Phone Accessories': 'electronics', 'Printers': 'electronics',
+  'Printer Consumables': 'electronics', 'Peripherals': 'electronics', 'RAM': 'electronics',
+  'Software': 'electronics', 'Power Supplies': 'electronics', 'Cameras': 'electronics',
+  'Monitors': 'electronics', 'Storage': 'electronics', 'Networking': 'electronics',
+  // home & garden
+  'Bathrooms & Accessories': 'home-garden', 'Lighting': 'home-garden', 'Tables': 'home-garden',
+  'House Accessories': 'home-garden', 'Power Tools': 'home-garden', 'Tools': 'home-garden',
+  'Furniture': 'home-garden', 'Kitchen': 'home-garden', 'Garden': 'home-garden',
+  'Office Supplies': 'home-garden',
+  // sports / beauty / pets / health / food / toys / books / auto
+  'Fitness': 'sports', 'Fitness Equipment': 'sports', 'Outdoor': 'sports', 'Football': 'sports',
+  'Beauty': 'beauty', 'Cosmetics': 'beauty', 'Fragrance': 'beauty', 'Skincare': 'beauty',
+  'Pets': 'pets', 'Pet Supplies': 'pets', 'Pet Food': 'pets',
+  'Health': 'health', 'Health & Personal Care': 'health', 'Vitamins & Supplements': 'health',
+  'Wine': 'food-grocery', 'Food': 'food-grocery', 'Drinks': 'food-grocery',
+  'Toy Models': 'toys', 'Toys': 'toys', 'Games': 'toys',
+  'Books': 'books',
+  'Automotive': 'automotive', 'Car Parts': 'automotive',
+};
+
+const CATEGORY_RULES = [
+  // Disambiguate known cross-category substrings before broader rules run.
+  [/\btablets?\b/i, 'electronics'],
+  [/\boffice\s+(software|suite)\b/i, 'electronics'],
+  [/\baudio\s*books?\b|\bhörbüch/i, 'books'],
+  [/\b(blood\s+pressure|glucose|thermometer|oximeter)\b/i, 'health'],
+  [/\b(food\s+storage|storage\s+(box|boxes|bin|bins|container|basket|rack|shelf|cabinet))\b/i, 'home-garden'],
+  [/outerwear|footwear|trouser|underwear|hosiery|jewell|\bbags?\b|dress|\bshoe|clothing|apparel|scarf|\btops?\b|suspender|garter|lingerie|swimwear|strumpfband/i, 'fashion'],
+  [/bath|lighting|furnitur|kitchen|garden|\btools?\b|\btables?\b|bedroom|decor|house|\boffice\s+(suppl|furniture|desk|chair)/i, 'home-garden'],
+  [/cable|printer|periph|\bram\b|software|power suppl|camera|headset|input|monitor|storage|network|electronic|computer|phone|laptop|tablet|audio|\btv\b/i, 'electronics'],
+  [/fitness|sport|outdoor|cycl|\bbike|football|soccer|basketball|tennis|golf|running|hiking|camping|fishing|trikot/i, 'sports'],
+  [/\bpets?\b|tierfutter|hundefutter|katzenfutter|veterin|aquari|terrar/i, 'pets'],
+  [/beaut|cosmetic|skincare|fragrance|perfume/i, 'beauty'],
+  [/\bhealth\b|pharma|apotheke|supplement|medical|medizin|gesundheit/i, 'health'],
+  [/wine|food|drink|grocer|beverage|coffee/i, 'food-grocery'],
+  [/\btoys?\b|model|\bgame|lego|puzzle/i, 'toys'],
+  [/book|ebook/i, 'books'],
+  [/\bcar\b|auto|tyre|tire|motor/i, 'automotive'],
+];
+
+const NAME_CATEGORY_OVERRIDES = [
+  [/balkonkraftwerk|solarmodul|solarpanel|wechselrichter|erweiterungsakku|photovoltaik|\bsolar\b/i, 'electronics'],
+  // Pets (Lyra Pet): German pet-food/care words that occur in the titles.
+  [/lecker\.?pet|lyra\s*pet|lyra\s*horse|katzenfutter|hundefutter|pferdefutter|mineralfutter|fleischmahlzeit|entenhälse|flohspray|katzenstreu|tierfutter/i, 'pets'],
+  // Health (pharmacies & home medical devices): strong unambiguous signals only.
+  [/nahrungsergänzung|mikronährstoffe|brausetabletten|\bampullen?\b|\bglobuli\b|homöopath|arznei|orthomol|fresubin|fortimel|blutdruckmess|\bblood\s+pressure\s+monitor|\bpulsoximeter\b/i, 'health'],
+  // Household cleaning/care chemicals.
+  [/reiniger|reinigungs|putzmittel|spülmittel|waschmittel|entkalker|enteiser|entfeuchter|scheibenklar|allzweckreiniger/i, 'home-garden'],
+  // Bedding & sleepwear (Zizzz.de).
+  [/bettdecke|kissenbezug|bettwäsche|spannbettlaken|bettlaken|schafwolldecke|steppdecke/i, 'home-garden'],
+  [/schlafanzug|pyjama|nachthemd|strampler|(baby|sommer|winter)schlafsack/i, 'fashion'],
+  // Baby comfort blankets / plush loveys (Zizzz.de Schmusetuch).
+  [/schmusetuch/i, 'toys'],
+];
+
+function nameOverrideCategory(productName) {
+  for (const [re, slug] of NAME_CATEGORY_OVERRIDES) if (re.test(productName || '')) return slug;
+  return null;
+}
+
+const ADVERTISER_CATEGORY = [
+  [/lyra\s*pet|lecker\.?pet/i, 'pets'],
+  [/vetexpert/i, 'pets'],
+  [/\bapotheke\b|\baliva\b/i, 'health'],
+  [/\bbinu\b|korean\s+cosmetics/i, 'beauty'],
+  [/profichemie/i, 'home-garden'],
+  [/mediakos/i, 'health'],
+  [/gsmnet/i, 'electronics'],
+  [/vbs[-\s]?hobby/i, 'home-garden'],
+  [/nature.?s\s*way/i, 'health'],
+  [/sinocare/i, 'health'],
+  [/subside\s+sports/i, 'sports'],
+  [/glamory/i, 'fashion'],
+];
+
+function advertiserCategory(advertiserName) {
+  for (const [re, slug] of ADVERTISER_CATEGORY) if (re.test(advertiserName || '')) return slug;
+  return null;
+}
+
+function mapCategory(categoryName, merchantCategory) {
+  if (CATEGORY_EXACT[categoryName]) return { slug: CATEGORY_EXACT[categoryName], defaulted: false };
+  const hay = `${categoryName || ''} ${merchantCategory || ''}`;
+  for (const [re, slug] of CATEGORY_RULES) if (re.test(hay)) return { slug, defaulted: false };
+  return { slug: 'electronics', defaulted: true };
+}
+
+function classifyCategory({ categoryName = '', merchantCategory = '', advertiserName = '', productName = '' }) {
+  const byAdv = advertiserCategory(advertiserName);
+  if (byAdv) return { slug: byAdv, defaulted: false };
+  const byName = nameOverrideCategory(productName);
+  if (byName) return { slug: byName, defaulted: false };
+  return mapCategory(categoryName, merchantCategory);
+}
+
+module.exports = {
+  CATEGORY_EXACT,
+  CATEGORY_RULES,
+  NAME_CATEGORY_OVERRIDES,
+  ADVERTISER_CATEGORY,
+  nameOverrideCategory,
+  advertiserCategory,
+  mapCategory,
+  classifyCategory,
+};

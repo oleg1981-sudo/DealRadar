@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Spine smoke test (audit P0 loop). Run against a running instance:
-//   BASE_URL=https://staging.dealradar.eu node scripts/smoke-spine.mjs
+//   BASE_URL=https://dealradar.me node scripts/smoke-spine.mjs
 //   BASE_URL=http://localhost:3000 node scripts/smoke-spine.mjs
 //
 // Auth/404 checks run anywhere. The slug-200 and alert-dispatch checks need a

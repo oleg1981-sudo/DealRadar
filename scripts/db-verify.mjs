@@ -74,7 +74,7 @@ function shape() {
     'tx_exists', (select to_regclass('public.transactions') is not null),
     'functions', (select array_agg(proname order by proname) from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and proname in ('distinct_brands','deal_slug','deals_set_slug','record_price_history','update_historical_lows_batch','purge_stale_price_alerts')),
     'rph_single', (select count(*)=1 from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and proname='record_price_history'),
-    'rph_day_body', (select prosrc like '%ON CONFLICT (product_id, day)%' from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and proname='record_price_history'),
+    'rph_day_body', (select prosrc ilike '%on conflict (product_id, day)%' from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and proname='record_price_history'),
     'deals_triggers', (select array_agg(tgname order by tgname) from pg_trigger where tgrelid='public.deals'::regclass and not tgisinternal),
     'indexes', (select array_agg(indexname order by indexname) from pg_indexes where schemaname='public' and indexname in ('deals_slug_idx','deals_ean_idx','transactions_product_id_idx','price_alerts_pending_idx')),
     'slug_idx_unique', (select indisunique from pg_index where indexrelid='public.deals_slug_idx'::regclass),
@@ -91,7 +91,8 @@ function shape() {
   check('all 6 contract functions exist', (j.functions || []).length === 6, (j.functions || []).join(','));
   check('record_price_history defined exactly once', j.rph_single === true);
   check('record_price_history body is day-keyed', j.rph_day_body === true);
-  check('both deals triggers present', JSON.stringify(j.deals_triggers) === JSON.stringify(['trigger_deals_set_slug','trigger_record_price_history']), (j.deals_triggers || []).join(','));
+  const needTriggers = ['trigger_deals_content_changed', 'trigger_deals_first_published', 'trigger_deals_set_slug', 'trigger_record_price_history'];
+  check('all deals triggers present', needTriggers.every((t) => (j.deals_triggers || []).includes(t)), (j.deals_triggers || []).join(','));
   check('contract indexes present', (j.indexes || []).length === 4, (j.indexes || []).join(','));
   check('deals_slug_idx is UNIQUE', j.slug_idx_unique === true);
   check('transactions FK + CHECKs present', (j.tx_constraints || []).length === 3, (j.tx_constraints || []).join(','));

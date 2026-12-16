@@ -17,7 +17,7 @@ This is not a style preference. The same defect has shipped four times:
 | 2026-09-12 | Sinocare | Blood-glucose meters, test strips and lancets under **Beauty** (8 rows) |
 | _(and one earlier)_ | — | same shape |
 
-The cause is always the same: `mapCategory()` in `scripts/ingest-awin.cjs` falls
+The cause is always the same: `mapCategory()` in `scripts/lib/awin-category.cjs` falls
 back to `'electronics'` when a merchant's `category_name` matches no rule, and
 the feed taxonomy rules are **English** while many German catalogues are not.
 

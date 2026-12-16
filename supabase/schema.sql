@@ -218,7 +218,9 @@ create table if not exists public.price_history (
   recorded_at     timestamptz   not null default now(),
   primary key (product_id, day)
 );
--- The PK (product_id, day) already serves the read path: latest N days per product.
+-- The PK (product_id, day) serves per-product latest N days.
+-- Do NOT build price_history(day) via blocking CREATE INDEX in automated runs;
+-- create it manually via CREATE INDEX CONCURRENTLY (see docs/ops/recovery-runbook.md).
 
 alter table public.price_history enable row level security;
 
@@ -266,20 +268,28 @@ create trigger trigger_record_price_history
   after insert or update of sale_price on public.deals
   for each row execute function public.record_price_history();
 
--- RPC function to batch calculate and update 90-day historical low prices
+-- RPC function to batch calculate and update 90-day historical low prices,
+-- clearing stale (>90d) lows back to NULL so pages never advertise outdated lows.
 create or replace function public.update_historical_lows_batch()
 returns void language sql
 set search_path = public
 as $$
-  update public.deals d
-  set historical_low_price = sub.min_price
-  from (
+  with lows as (
     select product_id, min(sale_price) as min_price
     from public.price_history
-    where recorded_at >= now() - interval '90 days'
+    where day >= (current_date - interval '90 days')::date
     group by product_id
-  ) sub
-  where d.product_id = sub.product_id;
+  )
+  update public.deals d
+  set historical_low_price = l.min_price
+  from (
+    select d0.product_id, lows.min_price
+    from public.deals d0
+    left join lows on lows.product_id = d0.product_id
+    where d0.historical_low_price is distinct from lows.min_price
+  ) l
+  where d.product_id = l.product_id
+    and d.historical_low_price is distinct from l.min_price;
 $$;
 
 -- ═══════════════════════════════════════════════════════════════════════════
@@ -667,26 +677,34 @@ set search_path = public
 as $$
   with eligible as (
     select d.slug, d.country::text as country, d.content_changed_at as lastmod,
-           d.description, d.discount_percent,
-           d.shop_name, d.category, d.gallery, d.feed_attrs, d.historical_low_price,
-           length(coalesce(d.description, '')) as dlen
+           case
+             when length(trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '\s+', ' ', 'g')))
+                > length(trim(coalesce(d.description, '')))
+             then trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '\s+', ' ', 'g'))
+             else trim(coalesce(d.description, ''))
+           end as content_copy,
+           d.discount_percent,
+           d.shop_name, d.category, d.gallery, d.feed_attrs, d.historical_low_price
     from public.deals d
     where d.hidden = false
       and d.country = any (p_countries)
       and d.slug is not null
       and d.image_url is not null
-      -- A page with no real copy has nothing to index; it is exactly what
-      -- Google already rejects as "Crawled - currently not indexed".
-      and length(coalesce(d.description, '')) >= 300
+      -- A page with no real copy has nothing to index; compare plain text vs
+      -- tag-stripped HTML so short feed blurbs don't hide rich HTML descriptions.
+      and greatest(
+            length(trim(coalesce(d.description, ''))),
+            length(trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '\s+', ' ', 'g')))
+          ) >= 300
   ),
   dup as (
-    select e.description from eligible e
-    group by e.description having count(*) > 1
+    select e.content_copy from eligible e
+    group by e.content_copy having count(*) > 1
   ),
   scored as (
     select e.slug, e.country, e.lastmod, e.shop_name, e.category,
-           least(e.dlen, 2000)::numeric / 2000 * 30
-         + case when e.description not in (select d2.description from dup d2) then 25 else 0 end
+           least(length(e.content_copy), 2000)::numeric / 2000 * 30
+         + case when e.content_copy not in (select d2.content_copy from dup d2) then 25 else 0 end
          + least(coalesce(e.discount_percent, 0), 60)::numeric / 60 * 20
          + case when e.historical_low_price is not null then 15 else 0 end
          + case when coalesce(array_length(e.gallery, 1), 0) >= 2 then 5 else 0 end
@@ -703,6 +721,40 @@ as $$
   select r.slug, r.country, r.lastmod
   from ranked r
   order by r.rn asc, r.score desc, r.slug asc
+  limit greatest(p_limit, 0)
+  offset greatest(p_offset, 0);
+$$;
+
+-- Lightweight IndexNow selector: filters on `content_changed_at` (not the
+-- verifier's `last_updated` heartbeat) and computes indexability server-side
+-- without transferring `description_html` over PostgREST.
+create or replace function public.indexnow_changed_deals(
+  p_since timestamptz default null,
+  p_countries text[] default array['DE'],
+  p_limit int default 1000,
+  p_offset int default 0
+)
+returns table (
+  slug text,
+  country text,
+  hidden boolean,
+  first_published_at timestamptz,
+  is_indexable boolean
+)
+language sql stable
+set search_path = public
+as $$
+  select d.slug,
+         d.country::text as country,
+         d.hidden,
+         d.first_published_at,
+         (length(trim(coalesce(d.description_html, ''))) > 0
+          or length(trim(coalesce(d.description, ''))) >= 50) as is_indexable
+  from public.deals d
+  where d.slug is not null
+    and d.country = any (p_countries)
+    and (p_since is null or d.content_changed_at >= p_since)
+  order by d.slug asc
   limit greatest(p_limit, 0)
   offset greatest(p_offset, 0);
 $$;

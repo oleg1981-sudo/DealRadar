@@ -3,14 +3,16 @@ import type { CategorySlug } from './types';
 
 const RULES: [RegExp, CategorySlug][] = [
   [/electro|computer|phone|tv|audio|camera|gaming|tech/i, 'electronics'],
-  [/fashion|cloth|apparel|shoe|sneaker|bag|jewel|watch(?!.*smart)/i, 'fashion'],
+  [/fashion|cloth|apparel|shoe|sneaker|bag|jewel|watch(?!.*smart)|lingerie|suspender|garter/i, 'fashion'],
   [/home|garden|furnit|kitchen|diy|tool|decor/i, 'home-garden'],
   // `run` was unanchored and matched any word CONTAINING it — German
   // "Rundreise" (round trip) was being filed under Sports. Anchored so it needs
   // the whole word or "running": the same substring-greed that put a pyjama in
   // Elektronik, caught here before the travel feed makes it visible.
-  [/sport|fitness|outdoor|bike|cycl|running|\brun\b/i, 'sports'],
-  [/beaut|cosmetic|perfume|skincare|health/i, 'beauty'],
+  [/sport|fitness|outdoor|bike|cycl|running|\brun\b|football|soccer/i, 'sports'],
+  [/\bpets?\b|tierfutter|hundefutter|katzenfutter/i, 'pets'],
+  [/beaut|cosmetic|perfume|skincare/i, 'beauty'],
+  [/\bhealth\b|pharma|apotheke|supplement|medical|gesundheit/i, 'health'],
   [/food|grocer|drink|beverage|wine|coffee/i, 'food-grocery'],
   [/toy|game(?!.*video)|lego|puzzle|kids/i, 'toys'],
   [/auto|car|tyre|tire|motor/i, 'automotive'],

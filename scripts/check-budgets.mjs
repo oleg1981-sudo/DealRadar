@@ -51,7 +51,17 @@ const PSQL_CANDIDATES = [
 ];
 
 // ── budget thresholds ────────────────────────────────────────────────────────
-const DB_ROW_LIMIT = 5_000_000; // A-09 provisional default
+// `price_history` retains full daily snapshots (~67k/day ≈ 2M/mo) required by
+// EC-4, DealIndex, and promote-price-drops on Supabase Pro; allow override via
+// PRICE_HISTORY_ROW_LIMIT while keeping 5M for all other tables.
+const DEFAULT_DB_ROW_LIMIT = 5_000_000;
+const PRICE_HISTORY_ROW_LIMIT = Number(process.env.PRICE_HISTORY_ROW_LIMIT) || 20_000_000;
+const TABLE_ROW_LIMITS = {
+  deals: DEFAULT_DB_ROW_LIMIT,
+  price_history: PRICE_HISTORY_ROW_LIMIT,
+  transactions: DEFAULT_DB_ROW_LIMIT,
+  price_alerts: DEFAULT_DB_ROW_LIMIT,
+};
 const AWIN_EGRESS_LIMIT_BYTES = 350 * 1024 * 1024; // 350 MB/run
 const AWIN_METRIC_MAX_AGE_HOURS = 48; // ingest runs daily; beyond this, treat as "no recent data"
 const GH_ACTIONS_MINUTES_LIMIT = 2000; // per month
@@ -143,8 +153,9 @@ async function checkDbRowCount() {
       stub(`${NAME}: ${table}`, `non-numeric count returned (${countStr})`);
       continue;
     }
-    if (n > DB_ROW_LIMIT) {
-      breach(`${NAME}: ${table}`, `${n.toLocaleString()} rows > ${DB_ROW_LIMIT.toLocaleString()} threshold`);
+    const limit = TABLE_ROW_LIMITS[table] ?? DEFAULT_DB_ROW_LIMIT;
+    if (n > limit) {
+      breach(`${NAME}: ${table}`, `${n.toLocaleString()} rows > ${limit.toLocaleString()} threshold`);
     } else {
       pass(`${NAME}: ${table}`, `${n.toLocaleString()} rows`);
     }

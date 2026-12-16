@@ -51,6 +51,8 @@ function loadEnvLocal() {
   }
 }
 
+const { ACTIVE_MARKETS, buildIndexNowUrls } = require('./lib/indexnow-urls.cjs');
+
 const SITE = (process.env.SITE_URL || 'https://dealradar.me').replace(/\/+$/, '');
 const KEY = process.env.INDEXNOW_KEY || '36c4f6d24ff2c383742acbda6243bb20';
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
@@ -93,9 +95,44 @@ async function changedDeals(sinceIso) {
   if (!SUPABASE_URL || !SRK) throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required');
   const rows = [];
   const PAGE = 1000; // PostgREST max-rows cap — page explicitly
-  let cols = 'slug,hidden,last_updated,first_published_at';
+  const countries = [...ACTIVE_MARKETS];
+
+  // Prefer the `indexnow_changed_deals` RPC: filters by `content_changed_at`
+  // (never `last_updated` heartbeat) and computes `is_indexable` in SQL
+  // without pulling `description_html` payloads across PostgREST.
   for (let from = 0; ; from += PAGE) {
-    const filter = sinceIso ? `&last_updated=gte.${encodeURIComponent(sinceIso)}` : '';
+    const res = await fetchWithRetry(`${SUPABASE_URL}/rest/v1/rpc/indexnow_changed_deals`, {
+      method: 'POST',
+      headers: {
+        apikey: SRK,
+        Authorization: `Bearer ${SRK}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        p_since: sinceIso,
+        p_countries: countries,
+        p_limit: PAGE,
+        p_offset: from,
+      }),
+    });
+    if (res.status === 404 && from === 0) {
+      // Pre-migration fallback: query content_changed_at directly without pulling HTML.
+      return changedDealsFallback(sinceIso);
+    }
+    if (!res.ok) throw new Error(`PostgREST RPC ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const page = await res.json();
+    rows.push(...page);
+    if (page.length < PAGE) break;
+  }
+  return rows;
+}
+
+async function changedDealsFallback(sinceIso) {
+  const rows = [];
+  const PAGE = 1000;
+  let cols = 'slug,country,hidden,first_published_at';
+  for (let from = 0; ; from += PAGE) {
+    const filter = sinceIso ? `&content_changed_at=gte.${encodeURIComponent(sinceIso)}` : '';
     let res = await fetchWithRetry(
       `${SUPABASE_URL}/rest/v1/deals?select=${cols}${filter}&order=slug.asc`,
       {
@@ -108,7 +145,7 @@ async function changedDeals(sinceIso) {
     );
     if (!res.ok && from === 0 && hasFirstPublished) {
       hasFirstPublished = false;
-      cols = 'slug,hidden,last_updated';
+      cols = 'slug,country,hidden';
       res = await fetchWithRetry(
         `${SUPABASE_URL}/rest/v1/deals?select=${cols}${filter}&order=slug.asc`,
         {
@@ -161,38 +198,32 @@ async function submit(urls) {
   const sinceIso = all ? null : new Date(Date.now() - hours * 3600e3).toISOString();
 
   const rows = await changedDeals(sinceIso);
-  // FR-3.6 split (full, Stage 5.3): NEVER-PUBLISHED rows (hidden since insert,
-  // first_published_at NULL) are never submitted — nothing to refresh, thin
-  // pages would only waste quota. DELISTED rows (hidden but once published)
-  // ARE submitted: their PDPs now serve 200+noindex (Q-1), so engines re-crawl
-  // and drop the stale listing — freshness works in both directions again.
-  // Degrades to visible-only when first_published_at is missing (pre-migration).
-  const submitRows = rows.filter((r) =>
-    !r.hidden || (hasFirstPublished && r.first_published_at != null));
-  const excludedHidden = rows.length - submitRows.length;
-  const urls = submitRows.map((r) => `${SITE}/en/deal/${r.slug}`);
-  // Homepage content shifts with ANY deal change — including hide-only runs
-  // (delistings change the homepage/listings even though the hidden PDPs
-  // themselves are excluded by policy). Gate on rows, not on the filtered set.
-  if (rows.length > 0) urls.push(`${SITE}/en`);
+  const {
+    urls,
+    activeMarketChanges,
+    excludedNeverPublished,
+    excludedNoindexVisible,
+    excludedInactiveMarket,
+  } = buildIndexNowUrls({ rows, site: SITE, hasFirstPublished });
 
   console.log(
     `[indexnow] ${all ? 'ALL deals' : `changed since ${sinceIso}`}: ${rows.length} deals ` +
-      `(excluded_never_published=${excludedHidden}) → ${urls.length} URLs`,
+      `(active=${activeMarketChanges}, excluded_never_published=${excludedNeverPublished}, ` +
+      `excluded_noindex=${excludedNoindexVisible}, excluded_inactive=${excludedInactiveMarket}) → ${urls.length} URLs`,
   );
-  if (rows.length === 0) {
-    console.log('[indexnow] nothing changed — no submission (protocol: only ping real changes).');
+  if (activeMarketChanges === 0) {
+    console.log('[indexnow] nothing changed in active markets — no submission (protocol: only ping real changes).');
     return;
   }
-  if (urls.length === 1 && excludedHidden > 0) {
-    console.log('[indexnow] all changed deals never-published — submitting homepage only.');
+  if (urls.length === 1 && (excludedNeverPublished > 0 || excludedNoindexVisible > 0)) {
+    console.log('[indexnow] no indexable/delisted deal URLs — submitting homepage only.');
   }
   if (flag('--dry-run')) {
     console.log('[indexnow] dry-run — first 3 URLs:', urls.slice(0, 3));
     return;
   }
   const n = await submit(urls);
-  console.log(`[indexnow] DONE — submitted=${n} excluded_never_published=${excludedHidden} (endpoint propagates to all IndexNow engines).`);
+  console.log(`[indexnow] DONE — submitted=${n} excluded_never_published=${excludedNeverPublished} (endpoint propagates to all IndexNow engines).`);
 })().catch((e) => {
   console.error(`[indexnow] FAILED: ${e.message}`);
   process.exit(1);

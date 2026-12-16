@@ -131,3 +131,27 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: node scripts/indexnow-submit.cjs --since 3
+
+      # Reconcile price alerts & 90-day historical lows after live verification
+      # via /api/refresh-alerts (lightweight active-market route; replaces the
+      # retired Netlify scheduled function without triggering a 16-country 524).
+      - name: Refresh historical lows & dispatch price-drop alerts
+        if: ${{ !cancelled() && github.event.inputs.dry_run != 'true' }}
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$APP_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "::warning::APP_URL or CRON_SECRET not set — skipping /api/refresh-alerts."
+            exit 0
+          fi
+          body=$(curl -sS --max-time 90 -w '\n%{http_code}' -X POST \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            "${APP_URL%/}/api/refresh-alerts")
+          code=$(printf '%s' "$body" | tail -n1)
+          payload=$(printf '%s' "$body" | sed '$d')
+          echo "HTTP $code: $payload"
+          if [ "$code" != "200" ]; then
+            echo "::error::POST /api/refresh-alerts failed with HTTP $code"
+            exit 1
+          fi

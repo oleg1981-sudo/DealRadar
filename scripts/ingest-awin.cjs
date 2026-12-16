@@ -30,6 +30,7 @@ const { normalizeEnhancedRow } = require('./lib/enhanced-feed.cjs');
 const { makeAttrCollector, FillRates } = require('./lib/feed-attrs.cjs');
 const { normalizeBrand } = require('./lib/brand-normalize.cjs');
 const { repairMojibake } = require('./lib/text-encoding.cjs');
+const { classifyCategory } = require('./lib/awin-category.cjs');
 
 // ── args & env ───────────────────────────────────────────────────────────────
 const args = process.argv.slice(2);
@@ -79,137 +80,7 @@ function normalizeBaseUrl(u) {
 const SUPABASE_URL = normalizeBaseUrl(process.env.SUPABASE_URL);
 const KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
-// ── category mapping: AWIN `category_name` (clean English taxonomy) → our slug ──
-// Exact matches first (precise for the high-volume categories), regex fallback
-// after. Keep in sync with src/lib/providers/types.ts CATEGORY_SLUGS.
-const CATEGORY_EXACT = {
-  // fashion
-  "Men's Outerwear": 'fashion', "Women's Outerwear": 'fashion', "Men's Tops": 'fashion',
-  "Women's Tops": 'fashion', "Men's Trousers": 'fashion', "Women's Trousers": 'fashion',
-  "Men's Footwear": 'fashion', "Women's Footwear": 'fashion', "Men's Underwear": 'fashion',
-  "Women's Underwear": 'fashion', "Women's Accessories": 'fashion', "Men's Accessories": 'fashion',
-  "Women's Jewellery": 'fashion', "Men's Jewellery": 'fashion', 'Jewellery': 'fashion',
-  'Bags': 'fashion', 'Socks & Hosiery': 'fashion', 'Watches': 'fashion', 'Dresses': 'fashion',
-  // electronics
-  'Cables': 'electronics', 'Cables, Parts & Power Supplies': 'electronics', 'Headsets': 'electronics',
-  'Input Devices': 'electronics', 'Mobile Phone Accessories': 'electronics', 'Printers': 'electronics',
-  'Printer Consumables': 'electronics', 'Peripherals': 'electronics', 'RAM': 'electronics',
-  'Software': 'electronics', 'Power Supplies': 'electronics', 'Cameras': 'electronics',
-  'Monitors': 'electronics', 'Storage': 'electronics', 'Networking': 'electronics',
-  // home & garden
-  'Bathrooms & Accessories': 'home-garden', 'Lighting': 'home-garden', 'Tables': 'home-garden',
-  'House Accessories': 'home-garden', 'Power Tools': 'home-garden', 'Tools': 'home-garden',
-  'Furniture': 'home-garden', 'Kitchen': 'home-garden', 'Garden': 'home-garden',
-  'Office Supplies': 'home-garden',
-  // sports / beauty / food / toys / books / auto
-  'Fitness': 'sports', 'Fitness Equipment': 'sports', 'Outdoor': 'sports',
-  'Beauty': 'beauty', 'Cosmetics': 'beauty', 'Fragrance': 'beauty', 'Skincare': 'beauty',
-  'Wine': 'food-grocery', 'Food': 'food-grocery', 'Drinks': 'food-grocery',
-  'Toy Models': 'toys', 'Toys': 'toys', 'Games': 'toys',
-  'Books': 'books',
-  'Automotive': 'automotive', 'Car Parts': 'automotive',
-};
-const CATEGORY_RULES = [
-  [/outerwear|footwear|trouser|underwear|hosiery|jewell|\bbags?\b|dress|\bshoe|clothing|apparel|scarf|\btops?\b/i, 'fashion'],
-  [/bath|lighting|furnitur|kitchen|garden|\btools?\b|table|bedroom|decor|house|office/i, 'home-garden'],
-  [/cable|printer|periph|\bram\b|software|power suppl|camera|headset|input|monitor|storage|network|electronic|computer|phone|laptop|tablet|audio|\btv\b/i, 'electronics'],
-  [/fitness|sport|outdoor|cycl|\bbike/i, 'sports'],
-  [/beaut|cosmetic|skincare|fragrance|perfume|health/i, 'beauty'],
-  [/wine|food|drink|grocer|beverage|coffee/i, 'food-grocery'],
-  [/\btoys?\b|model|\bgame|lego|puzzle/i, 'toys'],
-  [/book|ebook/i, 'books'],
-  [/\bcar\b|auto|tyre|tire|motor/i, 'automotive'],
-];
-// AWIN's own category_name/merchant_category is INCONSISTENT within a single
-// product line — e.g. balcony solar kits get tagged "Power Supplies" for some
-// SKUs and "Power Tools" for others, and the generic `\btools?\b` home-garden
-// rule above then wrongly claims the "Power Tools" ones. Product-NAME keywords
-// are more reliable for these specific, well-known lines; checked before the
-// feed-taxonomy mapping so a bad category_name can't override a clear name match.
-const NAME_CATEGORY_OVERRIDES = [
-  [/balkonkraftwerk|solarmodul|solarpanel|wechselrichter|erweiterungsakku|photovoltaik|\bsolar\b/i, 'electronics'],
-  // Pets (Lyra Pet): German pet-food/care words that occur in the titles.
-  [/lecker\.?pet|lyra\s*pet|lyra\s*horse|katzenfutter|hundefutter|pferdefutter|mineralfutter|fleischmahlzeit|entenhälse|flohspray|katzenstreu|tierfutter/i, 'pets'],
-  // Health (pharmacies): strong, unambiguous pharma signals only — bare words
-  // like "Vitamin"/"Shampoo"/"Salbe" are left out to avoid stealing beauty rows.
-  [/nahrungsergänzung|mikronährstoffe|brausetabletten|\bampullen?\b|\bglobuli\b|homöopath|arznei|orthomol|fresubin|fortimel/i, 'health'],
-  // Household cleaning/care chemicals. The feed taxonomy rules are English-only
-  // ("kitchen|garden|house|…"), so a German chemicals catalogue matched nothing
-  // and fell through to the `electronics` default (Profichemie, 2026-07-19).
-  // Placed LAST so the pharma/pet/solar rules above still win a shared word.
-  [/reiniger|reinigungs|putzmittel|spülmittel|waschmittel|entkalker|enteiser|entfeuchter|scheibenklar|allzweckreiniger/i, 'home-garden'],
-  // Bedding & sleepwear (Zizzz.de) — the SAME failure as Profichemie above, on
-  // 2026-08-20: a German catalogue matched no English feed-taxonomy rule and
-  // fell through to `electronics`, so a child's pyjama was filed under
-  // Elektronik. Third occurrence of this class; see the fallback tracker below,
-  // which now makes it impossible for the next one to pass unnoticed.
-  [/bettdecke|kissenbezug|bettwäsche|spannbettlaken|bettlaken|schafwolldecke|steppdecke/i, 'home-garden'],
-  // `schlafsack` is qualified: a bare match would steal camping sleeping bags
-  // (Outdoor & Camping) from a future outdoor merchant.
-  [/schlafanzug|pyjama|nachthemd|strampler|(baby|sommer|winter)schlafsack/i, 'fashion'],
-];
-function nameOverrideCategory(productName) {
-  for (const [re, slug] of NAME_CATEGORY_OVERRIDES) if (re.test(productName || '')) return slug;
-  return null;
-}
-
-// Whole-merchant category override — the most reliable signal for advertisers
-// that sell a single vertical (a pharmacy is 100% health regardless of how any
-// one product is titled). Matched on the AWIN advertiser name; wins first.
-const ADVERTISER_CATEGORY = [
-  [/lyra\s*pet|lecker\.?pet/i, 'pets'],
-  [/\bapotheke\b|\baliva\b/i, 'health'],
-  [/\bbinu\b|korean\s+cosmetics/i, 'beauty'],
-  [/profichemie/i, 'home-garden'],   // household cleaning chemicals
-  // Mediakos is a food-supplement / natural-wellness distributor (2026-08-27).
-  // Fourth instance of the German-catalogue class: its titles matched no
-  // English feed-taxonomy rule, so 64 rows took the `electronics` default —
-  // CBD and collagen oils, Omega-3 capsules and an ear spray filed under
-  // Elektronik — while another 62 supplements (Magnesium, MSM, NAC, Chlorella,
-  // Vitamin C complexes) were caught by a stray `sports` match. Two wrong
-  // categories, so a name rule would have to enumerate every active ingredient
-  // to be reliable; the merchant IS the vertical, which is what this table is
-  // for. Same call as Aliva above: a pharmacy also sells cosmetics, and we
-  // still classify the whole advertiser as health. Accepted trade-off: ~40
-  // genuine skincare rows (biana, Hemptouch balms) move beauty -> health, which
-  // is far less wrong than 126 supplements sitting under Elektronik.
-  [/mediakos/i, 'health'],
-  // GSMnet is a phone/watch spare-parts retailer — genuinely 100% electronics.
-  // It was ALREADY landing there, but via the default rather than a decision,
-  // so the new tracker (correctly) could not tell it apart from an unreviewed
-  // merchant and failed every run. Stating it explicitly is the fix: the guard
-  // asks "has a human decided?", not "is it electronics?".
-  [/gsmnet/i, 'electronics'],
-  // ── 2026-09-12, fifth and sixth instances of the same German-catalogue class.
-  // Both arrived in the feed on consecutive days and failed the guard twice
-  // (runs #88, #89) before anyone looked.
-  //
-  // VBS Hobby is a Bastelbedarf (craft supplies) retailer: encaustic wax paints,
-  // Raysin/Keraflott casting powder in 1-25 kg sacks, silk squares for painting,
-  // MDF storage kits, paper punches. 18 rows, all filed under Elektronik.
-  // `home-garden` over `toys` because the catalogue is materials for making
-  // decor and the storage to keep it in — the German label for `toys` is
-  // "Spielzeug", which a 25 kg sack of casting powder plainly is not. Same call
-  // as Profichemie above: home-garden is this project's household/DIY bucket.
-  [/vbs[-\s]?hobby/i, 'home-garden'],
-  // Nature's Way is a vitamin and supplement brand. Note the `.` in the pattern:
-  // the feed ships the apostrophe as a raw Windows-1252 byte, so the name
-  // arrives as "Nature<U+0092>s Way DE". repairMojibake() now normalises that to
-  // a typographic apostrophe at read time, and `.?` matches every form the feed
-  // could send next: the stray byte, a real apostrophe, or none at all.
-  [/nature.?s\s*way/i, 'health'],
-  // Sinocare sells blood-glucose meters, test strips and lancets — medical
-  // devices, filed under BEAUTY. Not a fall-through: these rows matched a rule,
-  // so the uncategorised tracker never saw them and the run went green. Found
-  // only by reading the per-merchant split (CLAUDE.md §1), which is the half of
-  // that rule the automation cannot replace. Same shape as Mediakos landing in
-  // `sports`.
-  [/sinocare/i, 'health'],
-];
-function advertiserCategory(advertiserName) {
-  for (const [re, slug] of ADVERTISER_CATEGORY) if (re.test(advertiserName || '')) return slug;
-  return null;
-}
+// ── category mapping (shared pure module in scripts/lib/awin-category.cjs) ──
 
 // Prescription-only (Rx) exclusion — belt-and-suspenders for pharmacy feeds.
 // Advertising prescription-only medicines to the public is prohibited in DE
@@ -259,12 +130,11 @@ function noteFallback(advertiser, productName, categoryName) {
   fallbackByAdvertiser.set(a, e);
 }
 
-function mapCategory(categoryName, merchantCategory, advertiserName, productName) {
-  if (CATEGORY_EXACT[categoryName]) { noteMapped(advertiserName); return CATEGORY_EXACT[categoryName]; }
-  const hay = `${categoryName} ${merchantCategory}`;
-  for (const [re, slug] of CATEGORY_RULES) if (re.test(hay)) { noteMapped(advertiserName); return slug; }
-  noteFallback(advertiserName, productName, categoryName);
-  return 'electronics'; // least-bad default — REPORTED, never silent (see below)
+function classifyAndTrack(categoryName, merchantCategory, advertiserName, productName) {
+  const res = classifyCategory({ categoryName, merchantCategory, advertiserName, productName });
+  if (res.defaulted) noteFallback(advertiserName, productName, categoryName);
+  else noteMapped(advertiserName);
+  return res.slug;
 }
 
 /**
@@ -343,7 +213,7 @@ function normalizeRow(g, collectAttrs) {
     currency,
     // mapCategory now takes the advertiser and product name too — only so it can
     // ATTRIBUTE a fall-through when it happens. They do not affect the mapping.
-    category: advertiserCategory(g('merchant_name')) ?? nameOverrideCategory(g('product_name')) ?? mapCategory(g('category_name').trim(), g('merchant_category').trim(), g('merchant_name').trim(), g('product_name').trim()),
+    category: classifyAndTrack(g('category_name').trim(), g('merchant_category').trim(), g('merchant_name').trim(), g('product_name').trim()),
     brand: normalizeBrand(g('brand_name').trim()) || null, // census-seeded alias → canonical (FR-4.3)
     image_url: g('aw_image_url').trim() || g('merchant_image_url').trim() || null, // productserve proxy first
     gallery: gallery.length ? gallery : null,

@@ -6,9 +6,17 @@ const h = vi.hoisted(() => ({
   rows: [] as any[],
   updates: [] as { id: unknown; vals: any }[],
   emails: [] as any[],
+  dealsByIdsCalls: [] as string[][],
+  pendingRanges: [] as [number, number][],
 }));
 
 vi.mock('server-only', () => ({}));
+vi.mock('./deals.repo', () => ({
+  dealsByIds: vi.fn(async (ids: string[]) => {
+    h.dealsByIdsCalls.push(ids);
+    return [];
+  }),
+}));
 vi.mock('../email/send', () => ({
   sendEmail: vi.fn(async (msg: any) => {
     h.emails.push(msg);
@@ -23,22 +31,30 @@ vi.mock('./supabase', () => ({
     const b: any = {
       _op: 'select',
       _vals: undefined,
+      _range: null as [number, number] | null,
       select() { b._op = 'select'; return b; },
       update(vals: any) { b._op = 'update'; b._vals = vals; return b; },
       in() { return b; },
+      order() { return b; },
+      range(from: number, to: number) { b._range = [from, to]; h.pendingRanges.push([from, to]); return b; },
       eq(col: string, val: unknown) {
         if (b._op === 'update' && col === 'id') h.updates.push({ id: val, vals: b._vals });
         return b;
       },
       then(resolve: (r: any) => void) {
-        resolve(b._op === 'select' ? { data: h.rows, error: null } : { error: null });
+        if (b._op === 'select') {
+          const slice = b._range ? h.rows.slice(b._range[0], b._range[1] + 1) : h.rows;
+          resolve({ data: slice, error: null });
+        } else {
+          resolve({ error: null });
+        }
       },
     };
     return { from: () => b };
   },
 }));
 
-import { notifyPriceDrops } from './alerts.repo';
+import { notifyPendingAlerts, notifyPriceDrops } from './alerts.repo';
 
 function deal(productId: string, salePrice: number): NormalizedDeal {
   return {
@@ -77,6 +93,8 @@ beforeEach(() => {
   h.rows.length = 0;
   h.updates.length = 0;
   h.emails.length = 0;
+  h.dealsByIdsCalls.length = 0;
+  h.pendingRanges.length = 0;
 });
 
 describe('notifyPriceDrops', () => {
@@ -113,5 +131,20 @@ describe('notifyPriceDrops', () => {
     const sent = await notifyPriceDrops([]);
     expect(sent).toBe(0);
     expect(h.emails).toHaveLength(0);
+  });
+});
+
+describe('notifyPendingAlerts', () => {
+  it('pages past 1000 pending alerts instead of silently truncating', async () => {
+    for (let i = 0; i < 1205; i++) {
+      h.rows.push({ id: `a${i}`, product_id: `p${i}` });
+    }
+    await notifyPendingAlerts();
+    expect(h.pendingRanges).toEqual([
+      [0, 999],
+      [1000, 1999],
+    ]);
+    expect(h.dealsByIdsCalls).toHaveLength(1);
+    expect(h.dealsByIdsCalls[0]).toHaveLength(1205);
   });
 });

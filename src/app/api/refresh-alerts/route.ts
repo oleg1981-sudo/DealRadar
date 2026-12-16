@@ -8,8 +8,8 @@
  * Body (optional): { "sinceMinutes": number }  — default 1440 (24h).
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { getRecentlyUpdatedDeals } from '@/lib/db/deals.repo';
-import { notifyPriceDrops } from '@/lib/db/alerts.repo';
+import { getRecentlyUpdatedDeals, updateHistoricalLows } from '@/lib/db/deals.repo';
+import { notifyPendingAlerts, notifyPriceDrops } from '@/lib/db/alerts.repo';
 import { timingSafeEqualStr } from '@/lib/utils/crypto';
 
 export const runtime = 'nodejs';
@@ -31,8 +31,19 @@ export async function POST(req: NextRequest) {
   }
 
   const sinceIso = new Date(Date.now() - sinceMinutes * 60_000).toISOString();
+  const historicalLowsOk = await updateHistoricalLows();
   const deals = await getRecentlyUpdatedDeals(sinceIso);
-  const alertsSent = await notifyPriceDrops(deals);
+  const recentSent = await notifyPriceDrops(deals);
+  const pendingSent = await notifyPendingAlerts();
 
-  return NextResponse.json({ ok: true, scanned: deals.length, alertsSent, at: new Date().toISOString() });
+  return NextResponse.json(
+    {
+      ok: historicalLowsOk,
+      historicalLowsOk,
+      scanned: deals.length,
+      alertsSent: recentSent + pendingSent,
+      at: new Date().toISOString(),
+    },
+    { status: historicalLowsOk ? 200 : 500 },
+  );
 }

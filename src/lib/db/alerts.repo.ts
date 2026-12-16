@@ -156,15 +156,22 @@ export async function notifyPriceDrops(deals: NormalizedDeal[]): Promise<number>
  */
 export async function notifyPendingAlerts(): Promise<number> {
   if (!supabaseConfigured()) return 0;
-  const { data, error } = await supabase()
-    .from(TABLE)
-    .select('product_id')
-    .eq('notified', false)
-    .limit(1000);
-  if (error) throw new Error(`[alerts.repo] pending query failed: ${error.message}`);
-  const ids = [...new Set((data ?? []).map((r) => r.product_id as string))];
-  if (ids.length === 0) return 0;
-  return notifyPriceDrops(await dealsByIds(ids));
+  const REST_PAGE = 1000;
+  const ids = new Set<string>();
+  for (let offset = 0; ; offset += REST_PAGE) {
+    const { data, error } = await supabase()
+      .from(TABLE)
+      .select('product_id')
+      .eq('notified', false)
+      .order('id', { ascending: true })
+      .range(offset, offset + REST_PAGE - 1);
+    if (error) throw new Error(`[alerts.repo] pending query failed: ${error.message}`);
+    const page = data ?? [];
+    for (const r of page) ids.add(r.product_id as string);
+    if (page.length < REST_PAGE) break;
+  }
+  if (ids.size === 0) return 0;
+  return notifyPriceDrops(await dealsByIds([...ids]));
 }
 
 function priceDropEmail(

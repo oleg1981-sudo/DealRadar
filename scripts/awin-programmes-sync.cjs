@@ -288,15 +288,20 @@ async function ensureAlertTestFresh() {
   }
 }
 
+/** Upsert one rolling `awin-join-queue` digest issue instead of opening a
+ *  brand-new issue on every run (mirrors syncAlertIssue above). */
 async function githubIssue(title, body) {
   const gh = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPOSITORY;
   if (!gh || !repo) { console.warn('[awin-sync] no GITHUB_TOKEN/REPOSITORY — digest printed only'); return; }
-  const res = await fetch(`https://api.github.com/repos/${repo}/issues`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${gh}`, Accept: 'application/vnd.github+json' },
-    body: JSON.stringify({ title, body, labels: ['awin-join-queue'] }),
-  });
-  console.log(`[awin-sync] digest issue: HTTP ${res.status}`);
+  const open = await ghApi('GET', '/issues?labels=awin-join-queue&state=open&per_page=1');
+  const existing = Array.isArray(open) && open[0] ? open[0] : null;
+  if (existing) {
+    await ghApi('PATCH', `/issues/${existing.number}`, { title, body });
+    console.log(`[awin-sync] updated digest issue #${existing.number}`);
+    return;
+  }
+  const created = await ghApi('POST', '/issues', { title, body, labels: ['awin-join-queue'] });
+  console.log(`[awin-sync] digest issue: ${created ? `#${created.number}` : 'failed'}`);
 }
 
 (async () => {

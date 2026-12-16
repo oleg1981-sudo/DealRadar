@@ -20,6 +20,10 @@ describe('mapExternalCategory', () => {
     expect(mapExternalCategory('Womens Clothing')).toBe('fashion');
     expect(mapExternalCategory('Garden Furniture')).toBe('home-garden');
     expect(mapExternalCategory('Fitness Equipment')).toBe('sports');
+    expect(mapExternalCategory('Football')).toBe('sports');
+    expect(mapExternalCategory('Pets')).toBe('pets');
+    expect(mapExternalCategory('Health & Supplements')).toBe('health');
+    expect(mapExternalCategory('Suspenders & Garters')).toBe('fashion');
     // Rule ORDER matters and is load-bearing: fashion is checked before sports,
     // so anything matching `shoe` lands in fashion even when it says "Running".
     // Documented rather than "fixed" — changing it would silently recategorise

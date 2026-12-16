@@ -13,7 +13,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { fetchDealsAcrossProviders, initProviders } from '@/lib/providers/registry';
 import { upsertDeals, updateHistoricalLows } from '@/lib/db/deals.repo';
 import { notifyPriceDrops, notifyPendingAlerts } from '@/lib/db/alerts.repo';
-import { SUPPORTED_COUNTRIES, CATEGORY_SLUGS, type CategorySlug, type CountryCode } from '@/lib/providers/types';
+import { CATEGORY_SLUGS, type CategorySlug, type CountryCode } from '@/lib/providers/types';
+import { ACTIVE_COUNTRIES } from '@/lib/geo/countries';
 import { timingSafeEqualStr } from '@/lib/utils/crypto';
 import { rateLimitRefresh } from '@/lib/cache/redis';
 import { clientIp } from '@/lib/utils/request-ip';
@@ -38,7 +39,7 @@ export async function POST(req: NextRequest) {
   let body: { countries?: CountryCode[]; categories?: CategorySlug[] } = {};
   try { body = await req.json(); } catch { /* empty body = full sync */ }
 
-  const countries = body.countries ?? [...SUPPORTED_COUNTRIES];
+  const countries = body.countries ?? [...ACTIVE_COUNTRIES];
   const categories = body.categories ?? [...CATEGORY_SLUGS];
   const summary: Record<string, number> = {};
   let notified = 0;
