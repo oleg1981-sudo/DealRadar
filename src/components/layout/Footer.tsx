@@ -12,6 +12,10 @@ export function Footer() {
         <div>
           <p>© {new Date().getFullYear()} DealRadar · {t('affiliateDisclosure')}</p>
           <div className="mt-2 flex flex-wrap gap-4 text-xs">
+            <Link href={`/${locale}/gutscheine`} className={linkCls}>{t('vouchers')}</Link>
+            <Link href={`/${locale}/solar-speicher-preisindex`} className={linkCls}>{t('solarIndex')}</Link>
+            <Link href={`/${locale}/stuhl-passt-unter-schreibtisch`} className={linkCls}>{t('chairFit')}</Link>
+            <Link href={`/${locale}/setups`} className={linkCls}>{t('setups')}</Link>
             <Link href={`/${locale}/imprint`} className={linkCls}>{t('imprint')}</Link>
             <Link href={`/${locale}/privacy`} className={linkCls}>{t('privacy')}</Link>
             <Link href={`/${locale}/terms`} className={linkCls}>{t('terms')}</Link>

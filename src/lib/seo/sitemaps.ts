@@ -47,7 +47,21 @@ const URLSET_OPEN =
 /** The static child: home + legal + category landing pages. */
 export function staticSitemap(): string {
   const base = siteUrl();
-  const paths = ['', '/imprint', '/privacy', '/terms', ...CATEGORY_SLUGS.map((c) => `/category/${c}`)];
+  const paths = [
+    '',
+    '/gutscheine',
+    '/solar-speicher-preisindex',
+    '/stuhl-passt-unter-schreibtisch',
+    '/setups',
+    '/setups/ugreen-nas-home-server',
+    '/setups/hollyland-creator-audio',
+    '/setups/renogy-camper-lifepo4',
+    '/setups/home-office-ergonomie',
+    '/imprint',
+    '/privacy',
+    '/terms',
+    ...CATEGORY_SLUGS.map((c) => `/category/${c}`),
+  ];
   return URLSET_OPEN + paths.map((p) => urlEntry(base, p)).join('\n') + '\n</urlset>\n';
 }
 

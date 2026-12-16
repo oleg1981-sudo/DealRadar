@@ -1,0 +1,88 @@
+import { describe, it, expect } from 'vitest';
+import { buildSolarIndexRows, parseEnergyWh } from './solar-index';
+import type { NormalizedDeal } from '@/lib/providers/types';
+import type { MerchantPromotion } from '@/lib/db/promotions.repo';
+
+function makeSolarDeal(over: Partial<NormalizedDeal>): NormalizedDeal {
+  return {
+    productId: 'awin:DE:adv127459:bat',
+    productName: 'Renogy LiFePO4 12V 200Ah Batterie',
+    shopName: 'Renogy DE',
+    shopUrl: 'https://www.awin1.com/cread.php?awinmid=127459',
+    shopLogoUrl: null,
+    originalPrice: 699,
+    salePrice: 499,
+    discountPercent: 29,
+    currency: 'EUR',
+    category: 'electronics',
+    brand: 'Renogy',
+    imageUrl: null,
+    gallery: null,
+    description: 'Deep cycle LiFePO4 solar storage.',
+    merchantUrl: 'https://de.renogy.com/p',
+    country: 'DE',
+    city: null,
+    isSponsored: true,
+    source: 'awin',
+    lastUpdated: '2026-12-17T00:00:00Z',
+    slug: 'renogy-200ah',
+    merchantId: '127459',
+    hidden: false,
+    ...over,
+  };
+}
+
+describe('solar €/kWh index', () => {
+  it('parses Wh, kWh, and V x Ah battery ratings accurately', () => {
+    expect(parseEnergyWh('Renogy LiFePO4 12V 100Ah Smart')).toBe(1200);
+    expect(parseEnergyWh('Renogy Core 12,8V 200Ah Batterie')).toBe(2560);
+    expect(parseEnergyWh('Powerstation 1024Wh LiFePO4')).toBe(1024);
+    expect(parseEnergyWh('Solar Speicher 5,12 kWh 48V')).toBe(5120);
+    expect(parseEnergyWh('10m Solarkabel 6mm²')).toBeNull();
+  });
+
+  it('ranks deals by effective €/kWh after applying valid merchant vouchers', () => {
+    const promoMap = new Map<string, MerchantPromotion[]>([
+      [
+        '127459',
+        [
+          {
+            promotionId: 'sol-10',
+            advertiserId: '127459',
+            advertiserName: 'Renogy DE',
+            code: 'SOLAR10',
+            title: '10% Solar Code',
+            description: null,
+            discountType: 'percentage',
+            discountValue: 10,
+            minSpend: null,
+            currency: 'EUR',
+            attributable: true,
+            deeplink: null,
+            terms: null,
+            startsAt: null,
+            endsAt: '2026-12-31T23:59:59Z',
+            status: 'active',
+            source: 'awin_api',
+          },
+        ],
+      ],
+    ]);
+
+    const rows = buildSolarIndexRows(
+      [
+        makeSolarDeal({ productId: 'b1', slug: 'b1', productName: 'Renogy 12V 100Ah LiFePO4', salePrice: 250 }), // 225 / 1.2 = 187.50 €/kWh
+        makeSolarDeal({ productId: 'b2', slug: 'b2', productName: 'Renogy 12V 200Ah LiFePO4', salePrice: 400 }), // 360 / 2.4 = 150.00 €/kWh
+        makeSolarDeal({ productId: 'cable', slug: 'cable', productName: 'Solarkabel 5m', salePrice: 15 }),
+      ],
+      promoMap,
+    );
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0].deal.slug).toBe('b2');
+    expect(rows[0].effectivePrice).toBe(360);
+    expect(rows[0].eurPerKwh).toBe(150);
+    expect(rows[0].voucherCode).toBe('SOLAR10');
+    expect(rows[0].goUrl).toBe('https://dealradar.me/go/b2?c=tool');
+  });
+});

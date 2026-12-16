@@ -67,5 +67,9 @@ describe('staticSitemap', () => {
     const xml = staticSitemap();
     expect(xml).toContain('hreflang="de"');
     expect(xml).toContain('hreflang="x-default"');
+    expect(xml).toContain('/de/gutscheine');
+    expect(xml).toContain('/de/solar-speicher-preisindex');
+    expect(xml).toContain('/de/stuhl-passt-unter-schreibtisch');
+    expect(xml).toContain('/de/setups/ugreen-nas-home-server');
   });
 });

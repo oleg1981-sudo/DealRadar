@@ -41,7 +41,13 @@ describe('Affiliate disclosure badge presence', () => {
     const callSites: string[] = [];
     for (const f of filesToCheck) {
       const code = fs.readFileSync(f, 'utf8');
-      if (code.includes('decorateAffiliateUrl') && !f.endsWith('.test.ts') && !f.endsWith('affiliate.ts')) {
+      const rendersOutboundLink =
+        code.includes('decorateAffiliateUrl') ||
+        code.includes('.goUrl(') ||
+        code.includes('r.goUrl') ||
+        code.includes('item.goUrl') ||
+        code.includes('`/go/');
+      if (rendersOutboundLink && !f.endsWith('.test.ts') && !f.endsWith('affiliate.ts')) {
         callSites.push(f);
         // If it's a component or page rendering an affiliate URL, it must include a SponsoredBadge
         if (f.endsWith('.tsx')) {
