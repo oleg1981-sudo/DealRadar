@@ -33,7 +33,7 @@ function fromHex(hex: string): string {
   const len = hex.length / 2;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return new TextDecoder().decode(bytes);
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 }
 
 /** Build the attribution sub-id. Country/category are sanitized to single, */
@@ -78,6 +78,28 @@ export interface AffiliateDecorationOptions {
   productId?: string;
 }
 
+export const AWIN_MAX_CLICKREF_LEN = 50;
+
+/**
+ * Recover the productId from a postback's primary sub-id and optional
+ * fallback (`clickref2`/`subid2`).
+ *
+ * AWIN caps `clickref` at 50 characters, which on 8 of 12 categories leaves an
+ * EVEN number of valid hex characters after the prefix — decoding cleanly to a
+ * silently truncated productId instead of returning null. Prefer `secondaryId`
+ * whenever `subid` hits the 50-char boundary or `secondaryId` extends `decoded`.
+ */
+export function resolvePostbackProductId(subid: string, secondaryId: string): string | null {
+  const decoded = decodeSubId(subid)?.productId ?? null;
+  const fallback = secondaryId.trim();
+  if (!fallback) return decoded;
+  if (decoded === null) return fallback;
+  if (subid.length >= AWIN_MAX_CLICKREF_LEN || (fallback.startsWith(decoded) && fallback.length > decoded.length)) {
+    return fallback;
+  }
+  return decoded;
+}
+
 export function decorateAffiliateUrl(options: AffiliateDecorationOptions): string {
   const { shopUrl, source, country, category, productId } = options;
   const param = SUBID_PARAM[source];
@@ -85,6 +107,12 @@ export function decorateAffiliateUrl(options: AffiliateDecorationOptions): strin
   try {
     const url = new URL(shopUrl);
     url.searchParams.set(param, buildSubId(country, category, productId));
+    // AWIN caps each clickref* parameter at 50 characters, which hex-encoded
+    // productIds exceed (~75 chars). Mirror raw productId in clickref2 when it
+    // fits within 50 chars so postback attribution survives truncation.
+    if (source === 'awin' && productId && productId.length <= AWIN_MAX_CLICKREF_LEN) {
+      url.searchParams.set('clickref2', productId);
+    }
     return url.toString();
   } catch {
     return shopUrl;

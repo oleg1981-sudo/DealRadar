@@ -111,6 +111,27 @@ describe('POST /api/postbacks (HMAC signature required — no query-secret fallb
     expect(h.upserts[0].transaction_id).toBe('tx-1');
   });
 
+  it('recovers product_id from clickref2 when AWIN truncates clickref at 50 chars (including even-hex-tail categories)', async () => {
+    const pid = 'awin:45548727302';
+    for (const category of ['electronics', 'health', 'sports', 'pets', 'food-grocery']) {
+      h.upserts.length = 0;
+      const truncated = buildSubId('DE', category, pid).slice(0, 50);
+      const res = await POST(
+        signedPostReq({
+          transaction_id: `tx-trunc-${category}`,
+          network: 'awin',
+          commission_earned: 4.0,
+          status: 'approved',
+          clickref: truncated,
+          clickref2: pid,
+        }),
+      );
+      expect(res.status, category).toBe(200);
+      expect(h.upserts, category).toHaveLength(1);
+      expect(h.upserts[0].product_id, category).toBe(pid);
+    }
+  });
+
   it('is idempotent on transaction_id — a duplicate upserts (onConflict), never 500s', async () => {
     const payload = { transaction_id: 'dup', network: 'awin', commission_earned: 1, status: 'pending' };
     const now = Math.floor(Date.now() / 1000);

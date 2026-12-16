@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabase, supabaseConfigured } from '@/lib/db/supabase';
 import { timingSafeEqualStr, verifyPostbackSignature } from '@/lib/utils/crypto';
-import { decodeSubId } from '@/lib/utils/affiliate';
+import { resolvePostbackProductId } from '@/lib/utils/affiliate';
 import { rateLimitPostbacks, claimPostbackSignature } from '@/lib/cache/redis';
 import { clientIp } from '@/lib/utils/request-ip';
 import { canonicalizePostbackQuery } from './canonicalize';
@@ -219,8 +219,10 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
   const subid3 =
     ((tertiaryField ? str(body[tertiaryField]) : '') || str(body.subid3) || str(body.clickref3)) || null;
 
-  // Recover the exact productId we encoded into the sub-id (lossless round-trip).
-  const productId = decodeSubId(subid)?.productId ?? null;
+  // Recover the exact productId from primary sub-id, preferring clickref2/subid2
+  // when AWIN truncated clickref at its 50-char cap (which leaves even hex on 8/12 categories).
+  const secondaryId = str(body.clickref2) || str(body.subid2);
+  const productId = resolvePostbackProductId(subid, secondaryId);
 
   if (!supabaseConfigured()) {
     console.warn('[postback] Supabase unconfigured — logging transaction:', {
