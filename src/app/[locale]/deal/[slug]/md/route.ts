@@ -7,6 +7,9 @@
  * Hidden deals follow Q-1: reachable (200) but X-Robots-Tag: noindex.
  */
 import { getDealBySlug } from '@/lib/db/deals.repo';
+import { queryPriceHistory } from '@/lib/db/price-history.repo';
+import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
+import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { unproxyImage } from '@/lib/utils/product-details';
 import { renderableAttrs } from '@/lib/utils/renderable-attrs';
 import { siteUrl } from '@/lib/utils/site-url';
@@ -31,19 +34,37 @@ export async function GET(_req: Request, { params }: { params: { locale: string;
 
   const base = siteUrl();
   const canonicalUrl = dealCanonicalUrl(base, params.slug, deal.country);
+  const [history, promotions] = await Promise.all([
+    queryPriceHistory(deal.productId).catch(() => []),
+    deal.merchantId ? getPromotionsForMerchant(deal.merchantId).catch(() => []) : Promise.resolve([]),
+  ]);
+  const offer = resolveVerifiedOffer({ deal, history, promotions, baseUrl: base });
   const gallery = [...new Set((deal.gallery?.length ? deal.gallery : [deal.imageUrl]).filter(Boolean).map((u) => unproxyImage(u as string)))];
   const attrs = Object.entries(renderableAttrs(deal.feedAttrs));
   const lines = [
     `# ${deal.productName}`,
     '',
     `Price: ${deal.salePrice.toFixed(2)} ${deal.currency}`,
-    `Was: ${deal.originalPrice.toFixed(2)} ${deal.currency} (-${deal.discountPercent}%)`,
+    ...(deal.discountPercent > 0
+      ? [`Was: ${deal.originalPrice.toFixed(2)} ${deal.currency} (-${deal.discountPercent}%)`]
+      : []),
+    ...(offer.referenceBasis ? [`Reference-Basis: ${offer.referenceBasis}`] : []),
+    `Observed-Days: ${offer.observedDays}`,
+    `Verified-90d-Low: ${offer.isVerifiedHistoricalLow ? 'true' : 'false'}`,
+    `Checked-At: ${offer.checkedAt}`,
+    ...(offer.bestVoucher
+      ? [
+          `Voucher: ${offer.bestVoucher.code} (${offer.bestVoucher.title}${offer.bestVoucher.endsAt ? `, valid until ${offer.bestVoucher.endsAt.slice(0, 10)}` : ''})`,
+          `Effective-Price: ${offer.effectivePrice.toFixed(2)} ${deal.currency}`,
+        ]
+      : []),
     `Availability: ${deal.hidden ? 'unavailable' : 'in_stock'}`,
     `Shop: ${deal.shopName}`,
     ...(deal.brand ? [`Brand: ${deal.brand}`] : []),
     ...(deal.eanCode ? [`GTIN: ${deal.eanCode}`] : []),
     ...(deal.mpn || deal.modelNumber ? [`MPN: ${deal.mpn || deal.modelNumber}`] : []),
     `Page: ${canonicalUrl}`,
+    `Go: ${offer.goUrl('md')}`,
     '',
     ...(deal.description ? ['## Description', '', deal.description, ''] : []),
     ...(attrs.length
@@ -61,6 +82,7 @@ export async function GET(_req: Request, { params }: { params: { locale: string;
     status: 200,
     headers: {
       'Content-Type': 'text/markdown; charset=utf-8',
+      'Cache-Control': `public, s-maxage=${Math.max(60, Math.min(3600, offer.cacheTtlSeconds))}, stale-while-revalidate=3600`,
       // Keep X-Robots-Tag aligned with page.tsx robots metadata.
       ...(deal.hidden || !hasIndexableContent(deal) ? { 'X-Robots-Tag': 'noindex' } : {}),
     },

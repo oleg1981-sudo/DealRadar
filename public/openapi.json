@@ -1,0 +1,43 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "DealRadar Offers & Price Evidence API",
+    "version": "1.0.0",
+    "description": "Read-only verified DACH deal, voucher, and 90-day observed price evidence API. Affiliate disclosure: outbound purchase redirects (/go/{slug}) earn referral commissions at no extra cost to buyers."
+  },
+  "servers": [
+    { "url": "https://dealradar.me" }
+  ],
+  "paths": {
+    "/api/v1/offers": {
+      "get": {
+        "operationId": "findVerifiedOffers",
+        "summary": "Look up verified DE offers by GTIN/EAN, slug, keyword query, category, or merchant",
+        "parameters": [
+          { "name": "market", "in": "query", "schema": { "type": "string", "default": "DE", "enum": ["DE"] } },
+          { "name": "gtin", "in": "query", "schema": { "type": "string" } },
+          { "name": "slug", "in": "query", "schema": { "type": "string" } },
+          { "name": "q", "in": "query", "schema": { "type": "string" } },
+          { "name": "category", "in": "query", "schema": { "type": "string" } },
+          { "name": "merchant", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 } }
+        ],
+        "responses": {
+          "200": { "description": "Matched offers with effective price, voucher, PAngV reference basis, and go_url" },
+          "304": { "description": "Not modified (matching ETag)" },
+          "400": { "description": "Unsupported market or invalid parameters" },
+          "429": { "description": "Rate limit exceeded" }
+        }
+      }
+    },
+    "/api/mcp": {
+      "post": {
+        "operationId": "mcpJsonRpc",
+        "summary": "Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (read-only tools)",
+        "responses": {
+          "200": { "description": "JSON-RPC 2.0 response" }
+        }
+      }
+    }
+  }
+}

@@ -1,28 +1,34 @@
-# DealRadar — machine-readable surfaces (llms.txt)
+# DealRadar
 
-DealRadar is a price-deals catalog (verified genuine discounts, DE market).
+DealRadar is a price-deals and verified-voucher catalog focused on the German (DE) market.
 
 ## Agent markdown surface
 
-Every deal page has a markdown twin with pinned field labels
-(Price:, Was:, Availability:, Shop:, Brand:, GTIN:, MPN:, Attributes, Images,
+Every deal page provides a canonical markdown twin with pinned field labels
+(Price:, Was:, Availability:, Shop:, Brand:, GTIN:, MPN:, Page:, Go:,
+Reference-Basis:, Observed-Days:, Checked-At:, Voucher:, Attributes, Images,
 Disclosure:):
 
-- HTML:     https://dealradar.me/en/deal/<slug>
-- Markdown: https://dealradar.me/en/deal/<slug>/md
+- HTML:     https://dealradar.me/de/deal/<slug>
+- Markdown: https://dealradar.me/de/deal/<slug>/md
+
+## Machine-readable JSON & MCP APIs (Zero-CAPTCHA, Read-Only)
+
+- OpenAPI spec:     https://dealradar.me/openapi.json
+- AI catalog:       https://dealradar.me/.well-known/ai-catalog.json
+- Offers REST API:  https://dealradar.me/api/v1/offers?market=DE&q=<query>
+- MCP server HTTP:  https://dealradar.me/api/mcp
+- DE RSS deal feed: https://dealradar.me/feeds/de/top-deals.xml
 
 ## Discovery
 
-The full enumerable set of deal URLs is the sitemap index:
+The curated indexable subset of deal URLs lives under the sitemap index:
 https://dealradar.me/sitemap.xml — append `/md` to any listed deal URL for its
 markdown document. Hidden/expired deals answer 200 with a noindex signal.
 
-## Structured data
+## Structured data & disclosure
 
 Every deal page embeds schema.org Product JSON-LD (image array, offers,
-gtin/mpn/sku, additionalProperty from real feed attributes only — nothing
-fabricated).
-
-## Contact
-
-Imprint: https://dealradar.me/en/imprint
+availability, itemCondition) and a `<link rel="alternate" type="text/markdown">`
+reference to its `/md` representation. DealRadar earns affiliate commissions on
+qualifying purchases via outbound links (`/go/<slug>`) at no extra cost to buyers.

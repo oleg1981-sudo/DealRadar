@@ -1,0 +1,22 @@
+{
+  "name": "DealRadar",
+  "description": "Verified DACH hardware prices, 90-day observed history, authorized AWIN voucher codes, and vertical specs.",
+  "market": "DE",
+  "currency": "EUR",
+  "disclosure": "DealRadar may earn a commission when users buy through outbound referral links (/go/<slug>), at no extra cost to the buyer.",
+  "surfaces": {
+    "llms_txt": "https://dealradar.me/llms.txt",
+    "openapi": "https://dealradar.me/openapi.json",
+    "offers_rest": "https://dealradar.me/api/v1/offers",
+    "mcp_http": "https://dealradar.me/api/mcp",
+    "rss_de_top": "https://dealradar.me/feeds/de/top-deals.xml",
+    "rss_de_vouchers": "https://dealradar.me/feeds/de/vouchers.xml",
+    "rss_de_high_ticket": "https://dealradar.me/feeds/de/high-ticket.xml"
+  },
+  "tools": [
+    "find_exact_offer",
+    "compare_observed_prices",
+    "check_voucher",
+    "compare_variants"
+  ]
+}
