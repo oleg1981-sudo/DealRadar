@@ -86,7 +86,16 @@
     "shippingTitle": "Verzending & levering",
     "ratingTitle": "Beoordeling",
     "relatedDeals": "Meer deals in {category}",
-    "similarActiveDeals": "Vergelijkbare actieve deals"
+    "similarActiveDeals": "Vergelijkbare actieve deals",
+    "basisUvp": "Adviesprijs",
+    "basisMerchantPrevious": "Vorige winkelprijs",
+    "basisObservedHistory": "30-daagse waargenomen prijs",
+    "voucherHeading": "Geverifieerde kortingscode",
+    "voucherEffectivePrice": "Effectieve prijs met code",
+    "voucherCopyAndGo": "Code kopiëren & naar winkel",
+    "voucherCopied": "Code gekopieerd",
+    "voucherValidUntil": "Geldig tot",
+    "voucherRevokedNote": "Let op: De eerdere code {code} is ingetrokken door de winkel en is niet meer actief."
   },
   "alert": {
     "button": "Ontvang beste-prijsmelding",
@@ -159,7 +168,11 @@
     "imprint": "Colofon",
     "privacy": "Privacybeleid",
     "terms": "Algemene voorwaarden",
-    "cookieSettings": "Cookie-instellingen"
+    "cookieSettings": "Cookie-instellingen",
+    "vouchers": "Kortingscodes",
+    "solarIndex": "Solar EUR/kWh-index",
+    "chairFit": "Stoelmaten-calculator",
+    "setups": "Hardware-setups"
   },
   "consent": {
     "title": "Wij hechten waarde aan uw privacy",

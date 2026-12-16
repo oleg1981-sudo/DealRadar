@@ -3,58 +3,28 @@ import { Link } from '@/i18n/routing';
 import { DealGrid } from '@/components/deals/DealGrid';
 import { queryDeals } from '@/lib/db/deals.repo';
 import { countryName } from '@/lib/geo/countries';
-import { randomInt } from '@/lib/utils/rng';
+import { computeExpectedYieldScore, diversifyByMerchant, isJunkOffer } from '@/lib/utils/deal-yield';
 import type { CountryCode, NormalizedDeal } from '@/lib/providers/types';
 
 const HERO_COUNT = 12;
-// Wider than HERO_COUNT so we can shuffle within a pool of genuinely good,
-// already shop-diversified deals — the homepage varies each visit without
-// ever dropping to weak (low-discount) filler.
-const HERO_CANDIDATES = 40;
-// Pool to diversify from. Large enough to reach lower-discount stores (one store
-// can have hundreds of high-discount items that would otherwise fill the hero).
 const HERO_POOL = 500;
-
-/** Fisher–Yates shuffle. */
-function shuffle<T>(items: T[]): T[] {
-  const arr = [...items];
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = randomInt(i + 1);
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-/**
- * Round-robin a discount-sorted list across shops so a single store can't
- * monopolise the hero: take each shop's best deal, then its 2nd, etc. Shops are
- * ordered by their strongest discount, so the very best deals still lead.
- */
-function diversifyByShop(deals: NormalizedDeal[], limit: number): NormalizedDeal[] {
-  const byShop = new Map<string, NormalizedDeal[]>();
-  for (const d of deals) (byShop.get(d.shopName) ?? byShop.set(d.shopName, []).get(d.shopName)!).push(d);
-  const groups = [...byShop.values()].sort((a, b) => b[0].discountPercent - a[0].discountPercent);
-  const out: NormalizedDeal[] = [];
-  for (let i = 0; out.length < limit; i++) {
-    let advanced = false;
-    for (const g of groups) {
-      if (!g[i]) continue;
-      out.push(g[i]);
-      advanced = true;
-      if (out.length >= limit) break;
-    }
-    if (!advanced) break; // every shop exhausted
-  }
-  return out;
-}
 
 /** Hero: top deals in the user's country, mixed across stores (server-rendered). */
 export async function HeroDeals({ country, city }: { country: CountryCode; city: string | null }) {
   const t = await getTranslations('home');
   const locale = await getLocale();
-  const pool = await queryDeals({ country, city: city ?? undefined, limit: HERO_POOL, sort: 'discount', excludeHomepageHidden: true });
-  const candidates = diversifyByShop(pool, HERO_CANDIDATES);
-  const deals = shuffle(candidates).slice(0, HERO_COUNT);
+  const [highTicketPool, discountPool] = await Promise.all([
+    queryDeals({ country, city: city ?? undefined, limit: 250, minPrice: 40, sort: 'price-desc', excludeHomepageHidden: true }),
+    queryDeals({ country, city: city ?? undefined, limit: Math.min(250, HERO_POOL), sort: 'discount', excludeHomepageHidden: true }),
+  ]);
+  const deduped = new Map<string, NormalizedDeal>();
+  for (const d of [...highTicketPool, ...discountPool]) {
+    if (!isJunkOffer(d) && !deduped.has(d.productId)) deduped.set(d.productId, d);
+  }
+  const ranked = [...deduped.values()].sort(
+    (a, b) => computeExpectedYieldScore(b) - computeExpectedYieldScore(a) || b.discountPercent - a.discountPercent,
+  );
+  const deals = diversifyByMerchant(ranked, { maxPerMerchant: 2, topSlots: HERO_COUNT }).slice(0, HERO_COUNT);
 
   return (
     <section aria-labelledby="hero-heading">

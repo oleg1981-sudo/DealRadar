@@ -91,6 +91,8 @@ export interface NormalizedDeal {
   priceHistory?: number[] | null;
   merchantId?: string | null;
   affiliateSubid?: string | null;
+  lastVerified?: string | null;
+  referencePriceBasis?: 'uvp' | 'merchant_previous' | 'observed_history' | null;
   /**
    * True when the daily live-shop verifier marked this deal gone/sold-out/
    * undiscounted (`scripts/verify-awin.cjs`). Undefined/false for deals from

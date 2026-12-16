@@ -12,7 +12,7 @@ import { supabase, supabaseConfigured } from './supabase';
 import { dealsByIds } from './deals.repo';
 import { sendEmail } from '../email/send';
 import { formatPrice } from '../utils/format';
-import { generateUnsubscribeToken } from '../utils/crypto';
+import { generateConfirmToken, generateUnsubscribeToken } from '../utils/crypto';
 import { decorateAffiliateUrl } from '../utils/affiliate';
 import { siteUrl } from '../utils/site-url';
 import { escapeHtml } from '../utils/escape-html';
@@ -55,9 +55,10 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
     console.warn(`[alerts.repo] Supabase not configured — alert not persisted: ${a.email} → ${a.productId}`);
     return;
   }
+  const normalizedEmail = a.email.toLowerCase().trim();
   const { error } = await supabase().from(TABLE).upsert(
     {
-      email: a.email,
+      email: normalizedEmail,
       product_id: a.productId,
       product_name: a.productName,
       target_price: a.targetPrice,
@@ -65,10 +66,50 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
       locale: a.locale ?? null,
       notified: false,
       notified_at: null,
+      confirmed: false,
+      confirmed_at: null,
     },
     { onConflict: 'email,product_id' },
   );
   if (error) throw new Error(`[alerts.repo] upsert failed: ${error.message}`);
+
+  const locale = a.locale || 'de';
+  const token = generateConfirmToken(normalizedEmail, a.productId);
+  const confirmUrl = `${siteUrl()}/api/alerts/confirm?email=${encodeURIComponent(normalizedEmail)}&productId=${encodeURIComponent(a.productId)}&token=${token}&locale=${encodeURIComponent(locale)}`;
+  const isDe = locale.startsWith('de');
+  const safeName = escapeHtml(a.productName);
+  const targetFormatted = escapeHtml(formatPrice(a.targetPrice, a.currency, locale));
+
+  await sendEmail({
+    to: normalizedEmail,
+    subject: isDe
+      ? `Bitte bestätige deinen Preisalarm: ${a.productName}`
+      : `Confirm your price alert: ${a.productName}`,
+    html: isDe
+      ? `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
+  <h2 style="margin:0 0 12px">Preisalarm bestätigen</h2>
+  <p style="margin:0 0 12px">Bitte bestätige deine E-Mail-Adresse für den Preisalarm zu <strong>${safeName}</strong> (aktuell ${targetFormatted}).</p>
+  <p style="margin:0 0 20px"><a href="${escapeHtml(confirmUrl)}" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">Preisalarm aktivieren</a></p>
+  <p style="color:#71717a;font-size:12px;margin:0">Falls du diesen Preisalarm nicht angefordert hast, kannst du diese E-Mail ignorieren.</p>
+</div>`
+      : `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
+  <h2 style="margin:0 0 12px">Confirm your price alert</h2>
+  <p style="margin:0 0 12px">Click below to activate your price-drop alert for <strong>${safeName}</strong> (target below ${targetFormatted}).</p>
+  <p style="margin:0 0 20px"><a href="${escapeHtml(confirmUrl)}" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">Activate price alert</a></p>
+  <p style="color:#71717a;font-size:12px;margin:0">If you didn't request this alert, you can safely ignore this email.</p>
+</div>`,
+  }).catch(() => false);
+}
+
+export async function confirmPriceAlert(email: string, productId: string): Promise<boolean> {
+  if (!supabaseConfigured()) return true;
+  const { error } = await supabase()
+    .from(TABLE)
+    .update({ confirmed: true, confirmed_at: new Date().toISOString() })
+    .eq('email', email.toLowerCase().trim())
+    .eq('product_id', productId);
+  if (error) throw new Error(`[alerts.repo] confirm failed: ${error.message}`);
+  return true;
 }
 
 /**
@@ -104,6 +145,7 @@ export async function notifyPriceDrops(deals: NormalizedDeal[]): Promise<number>
       .from(TABLE)
       .select('id, email, target_price, product_id, locale')
       .in('product_id', ids.slice(i, i + IN_CHUNK))
+      .eq('confirmed', true)
       .eq('notified', false);
     if (error) throw new Error(`[alerts.repo] query failed: ${error.message}`);
     if (rows) data.push(...rows);
@@ -121,17 +163,21 @@ export async function notifyPriceDrops(deals: NormalizedDeal[]): Promise<number>
     const unsubUrl = `${appUrl}/api/alerts/unsubscribe?email=${encodeURIComponent(recipientEmail)}&productId=${encodeURIComponent(deal.productId)}&token=${token}&locale=${encodeURIComponent(locale)}`;
     // Monetized outbound CTA — the price-drop click is the highest-value click,
     // so it must carry our affiliate sub-id like every other deal link.
-    const ctaUrl = decorateAffiliateUrl({
-      shopUrl: deal.shopUrl,
-      source: deal.source,
-      country: deal.country,
-      category: deal.category,
-      productId: deal.productId,
-    });
+    const ctaUrl = deal.slug
+      ? `${appUrl}/go/${encodeURIComponent(deal.slug)}?c=alert`
+      : decorateAffiliateUrl({
+          shopUrl: deal.shopUrl,
+          source: deal.source,
+          country: deal.country,
+          category: deal.category,
+          productId: deal.productId,
+          channel: 'alert',
+        });
 
+    const isDe = locale.startsWith('de');
     const ok = await sendEmail({
       to: recipientEmail,
-      subject: `Price drop: ${deal.productName}`,
+      subject: isDe ? `Preissenkung: ${deal.productName}` : `Price drop: ${deal.productName}`,
       html: priceDropEmail(deal, Number(row.target_price), unsubUrl, ctaUrl, locale),
       headers: unsubUrl
         ? { 'List-Unsubscribe': `<${unsubUrl}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }
@@ -162,6 +208,7 @@ export async function notifyPendingAlerts(): Promise<number> {
     const { data, error } = await supabase()
       .from(TABLE)
       .select('product_id')
+      .eq('confirmed', true)
       .eq('notified', false)
       .order('id', { ascending: true })
       .range(offset, offset + REST_PAGE - 1);
@@ -185,9 +232,18 @@ function priceDropEmail(
   const was = formatPrice(targetPrice, deal.currency, locale);
   const name = escapeHtml(deal.productName);
   const shop = escapeHtml(deal.shopName);
+  const isDe = locale.startsWith('de');
   const unsubFooter = unsubUrl
-    ? ` · <a href="${escapeHtml(unsubUrl)}" style="color:#71717a">Unsubscribe</a>`
+    ? ` · <a href="${escapeHtml(unsubUrl)}" style="color:#71717a">${isDe ? 'Abmelden' : 'Unsubscribe'}</a>`
     : '';
+  if (isDe) {
+    return `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
+  <h2 style="margin:0 0 12px">Gute Nachrichten — der Preis ist gefallen</h2>
+  <p style="margin:0 0 12px"><strong>${name}</strong> kostet jetzt <strong>${now}</strong> (zuvor ${was}) bei ${shop}.</p>
+  <p style="margin:0 0 20px"><a href="${escapeHtml(ctaUrl)}" rel="noopener noreferrer nofollow sponsored" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">Zum Angebot</a></p>
+  <p style="color:#71717a;font-size:12px;margin:0">Du erhältst diese Nachricht wegen deines bestätigten Preisalarms auf DealRadar.${unsubFooter}</p>
+</div>`;
+  }
   return `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
   <h2 style="margin:0 0 12px">Good news — the price dropped 🎉</h2>
   <p style="margin:0 0 12px"><strong>${name}</strong> is now <strong>${now}</strong> (was ${was}) at ${shop}.</p>

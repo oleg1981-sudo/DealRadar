@@ -86,13 +86,22 @@
     "shippingTitle": "Shipping & delivery",
     "ratingTitle": "Rating",
     "relatedDeals": "More {category} deals",
-    "similarActiveDeals": "Similar deals available now"
+    "similarActiveDeals": "Similar deals available now",
+    "basisUvp": "RRP",
+    "basisMerchantPrevious": "Previous shop price",
+    "basisObservedHistory": "30-day observed price",
+    "voucherHeading": "Verified voucher code",
+    "voucherEffectivePrice": "Effective price with code",
+    "voucherCopyAndGo": "Copy code & go to shop",
+    "voucherCopied": "Code copied",
+    "voucherValidUntil": "Valid until",
+    "voucherRevokedNote": "Note: The earlier merchant code {code} has been cancelled and is no longer active."
   },
   "alert": {
     "button": "Receive best price alert",
     "emailPlaceholder": "your@email.com",
     "submit": "Notify me",
-    "success": "Done! We'll email you when the price drops.",
+    "success": "Almost done! Please click the confirmation link in your email to activate this price alert.",
     "invalidEmail": "Please enter a valid email address.",
     "errorGeneric": "Something went wrong. Please try again."
   },
@@ -174,7 +183,11 @@
     "imprint": "Imprint",
     "privacy": "Privacy Policy",
     "terms": "Terms of Service",
-    "cookieSettings": "Cookie settings"
+    "cookieSettings": "Cookie settings",
+    "vouchers": "Voucher Codes",
+    "solarIndex": "Solar EUR/kWh Index",
+    "chairFit": "Chair Fit Calculator",
+    "setups": "Hardware Setups"
   },
   "imprint": {
     "title": "Imprint (Impressum)",

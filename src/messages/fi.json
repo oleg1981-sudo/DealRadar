@@ -86,7 +86,16 @@
     "shippingTitle": "Toimitus",
     "ratingTitle": "Arvosana",
     "relatedDeals": "Lisää {category}-tarjouksia",
-    "similarActiveDeals": "Samankaltaisia saatavilla olevia tarjouksia"
+    "similarActiveDeals": "Samankaltaisia saatavilla olevia tarjouksia",
+    "basisUvp": "OVH",
+    "basisMerchantPrevious": "Kaupan aiempi hinta",
+    "basisObservedHistory": "30 pv:n seurattu hinta",
+    "voucherHeading": "Vahvistettu alennuskoodi",
+    "voucherEffectivePrice": "Lopullinen hinta koodilla",
+    "voucherCopyAndGo": "Kopioi koodi & siirry kauppaan",
+    "voucherCopied": "Koodi kopioitu",
+    "voucherValidUntil": "Voimassa asti",
+    "voucherRevokedNote": "Huomio: Aiempi alennuskoodi {code} on peruutettu eikä ole enää voimassa."
   },
   "alert": {
     "button": "Saa ilmoitus parhaasta hinnasta",
@@ -159,7 +168,11 @@
     "imprint": "Oikeudelliset tiedot",
     "privacy": "Tietosuojaseloste",
     "terms": "Käyttöehdot",
-    "cookieSettings": "Evästeasetukset"
+    "cookieSettings": "Evästeasetukset",
+    "vouchers": "Alennuskoodit",
+    "solarIndex": "Solar EUR/kWh -indeksi",
+    "chairFit": "Tuolilaskuri",
+    "setups": "Laitteistopaketit"
   },
   "consent": {
     "title": "Arvostamme yksityisyyttäsi",

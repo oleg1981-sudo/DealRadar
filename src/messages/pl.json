@@ -86,7 +86,16 @@
     "shippingTitle": "Wysyłka i dostawa",
     "ratingTitle": "Ocena",
     "relatedDeals": "Więcej okazji: {category}",
-    "similarActiveDeals": "Podobne dostępne teraz oferty"
+    "similarActiveDeals": "Podobne dostępne teraz oferty",
+    "basisUvp": "Cena katalogowa",
+    "basisMerchantPrevious": "Poprzednia cena sklepu",
+    "basisObservedHistory": "Cena z ostatnich 30 dni",
+    "voucherHeading": "Zweryfikowany kod rabatowy",
+    "voucherEffectivePrice": "Cena końcowa z kodem",
+    "voucherCopyAndGo": "Skopiuj kod i przejdź do sklepu",
+    "voucherCopied": "Kod skopiowany",
+    "voucherValidUntil": "Ważny do",
+    "voucherRevokedNote": "Uwaga: Poprzedni kod {code} został wycofany przez sklep i nie jest już aktywny."
   },
   "alert": {
     "button": "Otrzymuj alert o najlepszej cenie",
@@ -159,7 +168,11 @@
     "imprint": "Nota prawna",
     "privacy": "Polityka prywatności",
     "terms": "Regulamin",
-    "cookieSettings": "Ustawienia plików cookie"
+    "cookieSettings": "Ustawienia plików cookie",
+    "vouchers": "Kody rabatowe",
+    "solarIndex": "Indeks Solar EUR/kWh",
+    "chairFit": "Kalkulator fotela",
+    "setups": "Zestawy sprzętowe"
   },
   "consent": {
     "title": "Szanujemy Twoją prywatność",

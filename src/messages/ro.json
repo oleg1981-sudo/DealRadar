@@ -86,7 +86,16 @@
     "shippingTitle": "Expediere și livrare",
     "ratingTitle": "Evaluare",
     "relatedDeals": "Mai multe oferte din {category}",
-    "similarActiveDeals": "Oferte similare disponibile acum"
+    "similarActiveDeals": "Oferte similare disponibile acum",
+    "basisUvp": "Preț recomandat",
+    "basisMerchantPrevious": "Preț anterior magazin",
+    "basisObservedHistory": "Preț observat 30 de zile",
+    "voucherHeading": "Cod promoțional verificat",
+    "voucherEffectivePrice": "Preț final cu cod",
+    "voucherCopyAndGo": "Copiază codul și mergi la magazin",
+    "voucherCopied": "Cod copiat",
+    "voucherValidUntil": "Valabil până la",
+    "voucherRevokedNote": "Notă: Codul anterior {code} a fost anulat de comerciant și nu mai este activ."
   },
   "alert": {
     "button": "Primește alertă de preț",
@@ -159,7 +168,11 @@
     "imprint": "Informații legale",
     "privacy": "Politica de confidențialitate",
     "terms": "Termeni și condiții",
-    "cookieSettings": "Setări cookie-uri"
+    "cookieSettings": "Setări cookie-uri",
+    "vouchers": "Coduri reducere",
+    "solarIndex": "Indice Solar EUR/kWh",
+    "chairFit": "Calculator scaun",
+    "setups": "Configurații hardware"
   },
   "consent": {
     "title": "Respectăm confidențialitatea dumneavoastră",

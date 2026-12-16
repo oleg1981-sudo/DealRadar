@@ -72,6 +72,8 @@ function fromRow(r: Record<string, unknown>): NormalizedDeal {
     merchantSku: (r.merchant_sku as string) ?? null,
     historicalLowPrice: r.historical_low_price == null ? null : Number(r.historical_low_price),
     merchantId: (r.merchant_id as string) ?? null, affiliateSubid: (r.affiliate_subid as string) ?? null,
+    lastVerified: (r.last_verified as string) ?? null,
+    referencePriceBasis: (r.reference_price_basis as NormalizedDeal['referencePriceBasis']) ?? null,
     hidden: Boolean(r.hidden),
   };
 }
@@ -101,6 +103,8 @@ export interface DealFilters extends DealQuery {
    *  page whose displayed price changes after JS runs). Category/search pages
    *  leave this unset so those deals stay findable there. */
   excludeHomepageHidden?: boolean;
+  /** Browse-grid hygiene: unset excludes <2 EUR & unverified >85% discount junk. */
+  includeLowTicket?: boolean;
   /** OR-any match: a product matches if its name contains ANY of these terms.
    *  Used for a mega-menu DEPARTMENT click ("show everything under Fix It
    *  Yourself") — the union of its leaf terms, which no single `q` can express.
@@ -163,6 +167,12 @@ function applyDealFilters(q: any, filters: DealFilters): any {
   if (filters.minDiscountPercent) q = q.gte('discount_percent', filters.minDiscountPercent);
   if (filters.minPrice !== undefined) q = q.gte('sale_price', filters.minPrice);
   if (filters.maxPrice !== undefined) q = q.lte('sale_price', filters.maxPrice);
+  if (!filters.q && filters.minPrice === undefined && !filters.includeLowTicket) {
+    q = q.gte('sale_price', 2);
+  }
+  if (!filters.q && !filters.includeLowTicket) {
+    q = q.or('discount_percent.lte.85,last_verified.not.is.null');
+  }
   return q;
 }
 
@@ -185,6 +195,13 @@ async function runQuery(filters: DealFilters, withTotal: boolean): Promise<Paged
     if (filters.shop) deals = deals.filter((d) => d.shopName === filters.shop);
     if (filters.minPrice !== undefined) deals = deals.filter((d) => d.salePrice >= filters.minPrice!);
     if (filters.maxPrice !== undefined) deals = deals.filter((d) => d.salePrice <= filters.maxPrice!);
+    if (!filters.q && !filters.includeLowTicket) {
+      deals = deals.filter(
+        (d) =>
+          (filters.minPrice !== undefined || d.salePrice >= 2) &&
+          (d.discountPercent <= 85 || Boolean(d.lastVerified) || Boolean(d.referencePriceBasis)),
+      );
+    }
     const sorted = filters.sort === 'random'
       ? seededShuffle(deals, filters.seed ?? newSeed())
       : sortDeals(deals, filters.sort);
@@ -419,7 +436,7 @@ export async function getDealBySlug(slug: string, country?: CountryCode): Promis
 }
 
 const CARD_COLUMNS =
-  'product_id,product_name,shop_name,shop_url,shop_logo_url,original_price,sale_price,discount_percent,currency,category,brand,image_url,country,city,is_sponsored,source,last_updated,slug,historical_low_price,merchant_id,hidden' as const;
+  'product_id,product_name,shop_name,shop_url,shop_logo_url,original_price,sale_price,discount_percent,currency,category,brand,image_url,country,city,is_sponsored,source,last_updated,last_verified,reference_price_basis,slug,historical_low_price,merchant_id,hidden' as const;
 
 function stripToCardDeal(d: NormalizedDeal): NormalizedDeal {
   return { ...d, description: null, descriptionHtml: null, feedAttrs: null, gallery: null };

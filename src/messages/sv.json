@@ -86,7 +86,16 @@
     "shippingTitle": "Frakt & leverans",
     "ratingTitle": "Betyg",
     "relatedDeals": "Fler erbjudanden inom {category}",
-    "similarActiveDeals": "Liknande tillgängliga erbjudanden"
+    "similarActiveDeals": "Liknande tillgängliga erbjudanden",
+    "basisUvp": "Rek. pris",
+    "basisMerchantPrevious": "Tidigare butikspris",
+    "basisObservedHistory": "30 dagars observerat pris",
+    "voucherHeading": "Verifierad rabattkod",
+    "voucherEffectivePrice": "Effektivt pris med kod",
+    "voucherCopyAndGo": "Kopiera kod & gå till butik",
+    "voucherCopied": "Kod kopierad",
+    "voucherValidUntil": "Giltig till",
+    "voucherRevokedNote": "Obs: Den tidigare koden {code} har återkallats och är inte längre aktiv."
   },
   "alert": {
     "button": "Få prisbevakning",
@@ -159,7 +168,11 @@
     "imprint": "Imprint",
     "privacy": "Integritetspolicy",
     "terms": "Användarvillkor",
-    "cookieSettings": "Cookie-inställningar"
+    "cookieSettings": "Cookie-inställningar",
+    "vouchers": "Rabattkoder",
+    "solarIndex": "Solar EUR/kWh-index",
+    "chairFit": "Stolsanpassning",
+    "setups": "Hårdvarupaket"
   },
   "consent": {
     "title": "Vi värnar om din integritet",

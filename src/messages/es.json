@@ -86,7 +86,16 @@
     "shippingTitle": "Envío y entrega",
     "ratingTitle": "Valoración",
     "relatedDeals": "Más ofertas de {category}",
-    "similarActiveDeals": "Ofertas similares disponibles ahora"
+    "similarActiveDeals": "Ofertas similares disponibles ahora",
+    "basisUvp": "PVPR",
+    "basisMerchantPrevious": "Precio anterior en tienda",
+    "basisObservedHistory": "Precio observado 30 días",
+    "voucherHeading": "Código promocional verificado",
+    "voucherEffectivePrice": "Precio final con código",
+    "voucherCopyAndGo": "Copiar código e ir a la tienda",
+    "voucherCopied": "Código copiado",
+    "voucherValidUntil": "Válido hasta",
+    "voucherRevokedNote": "Nota: El código anterior {code} ha sido cancelado y ya no está activo."
   },
   "alert": {
     "button": "Recibir alerta del mejor precio",
@@ -159,7 +168,11 @@
     "imprint": "Aviso legal",
     "privacy": "Política de privacidad",
     "terms": "Términos del servicio",
-    "cookieSettings": "Configuración de cookies"
+    "cookieSettings": "Configuración de cookies",
+    "vouchers": "Códigos descuento",
+    "solarIndex": "Índice Solar EUR/kWh",
+    "chairFit": "Calculadora de silla",
+    "setups": "Configuraciones"
   },
   "consent": {
     "title": "Valoramos su privacidad",

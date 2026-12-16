@@ -86,13 +86,22 @@
     "shippingTitle": "Versand & Lieferung",
     "ratingTitle": "Bewertung",
     "relatedDeals": "Weitere {category}-Angebote",
-    "similarActiveDeals": "Ähnliche verfügbare Angebote"
+    "similarActiveDeals": "Ähnliche verfügbare Angebote",
+    "basisUvp": "UVP",
+    "basisMerchantPrevious": "Vorheriger Shop-Preis",
+    "basisObservedHistory": "30-Tage-Beobachtung",
+    "voucherHeading": "Geprüfter Gutscheincode",
+    "voucherEffectivePrice": "Effektivpreis mit Code",
+    "voucherCopyAndGo": "Code kopieren & zum Shop",
+    "voucherCopied": "Code kopiert",
+    "voucherValidUntil": "Gültig bis",
+    "voucherRevokedNote": "Hinweis: Der frühere Code {code} wurde vom Anbieter widerrufen und ist nicht mehr aktiv."
   },
   "alert": {
     "button": "Preisalarm erhalten",
     "emailPlaceholder": "deine@email.de",
     "submit": "Benachrichtigen",
-    "success": "Erledigt! Wir benachrichtigen dich, sobald der Preis fällt.",
+    "success": "Fast geschafft! Bitte bestätige deinen Preisalarm über den Link in deiner E-Mail.",
     "invalidEmail": "Bitte gib eine gültige E-Mail-Adresse ein.",
     "errorGeneric": "Etwas ist schiefgelaufen. Bitte versuche es erneut."
   },
@@ -159,7 +168,11 @@
     "imprint": "Impressum",
     "privacy": "Datenschutzerklärung",
     "terms": "Nutzungsbedingungen",
-    "cookieSettings": "Cookie-Einstellungen"
+    "cookieSettings": "Cookie-Einstellungen",
+    "vouchers": "Gutscheincodes",
+    "solarIndex": "Solar-€/kWh-Index",
+    "chairFit": "Stuhl-Größenrechner",
+    "setups": "Hardware-Setups"
   },
   "consent": {
     "title": "Wir schätzen Ihre Privatsphäre",

@@ -4,7 +4,9 @@ import type { NormalizedDeal } from '../providers/types';
 // Shared capture across the hoisted mocks.
 const h = vi.hoisted(() => ({
   rows: [] as any[],
-  updates: [] as { id: unknown; vals: any }[],
+  upserts: [] as any[],
+  updates: [] as { id: unknown; vals: any; eqs: [string, unknown][] }[],
+  eqCalls: [] as [string, unknown][],
   emails: [] as any[],
   dealsByIdsCalls: [] as string[][],
   pendingRanges: [] as [number, number][],
@@ -32,13 +34,17 @@ vi.mock('./supabase', () => ({
       _op: 'select',
       _vals: undefined,
       _range: null as [number, number] | null,
-      select() { b._op = 'select'; return b; },
-      update(vals: any) { b._op = 'update'; b._vals = vals; return b; },
+      select() { b._op = 'select'; b._eqs = []; return b; },
+      upsert(vals: any) { h.upserts.push(vals); return Promise.resolve({ error: null }); },
+      update(vals: any) { b._op = 'update'; b._vals = vals; b._eqs = []; return b; },
       in() { return b; },
       order() { return b; },
       range(from: number, to: number) { b._range = [from, to]; h.pendingRanges.push([from, to]); return b; },
       eq(col: string, val: unknown) {
-        if (b._op === 'update' && col === 'id') h.updates.push({ id: val, vals: b._vals });
+        h.eqCalls.push([col, val]);
+        b._eqs = b._eqs || [];
+        b._eqs.push([col, val]);
+        if (b._op === 'update' && col === 'id') h.updates.push({ id: val, vals: b._vals, eqs: b._eqs });
         return b;
       },
       then(resolve: (r: any) => void) {
@@ -54,7 +60,7 @@ vi.mock('./supabase', () => ({
   },
 }));
 
-import { notifyPendingAlerts, notifyPriceDrops } from './alerts.repo';
+import { createPriceAlert, confirmPriceAlert, notifyPendingAlerts, notifyPriceDrops } from './alerts.repo';
 
 function deal(productId: string, salePrice: number): NormalizedDeal {
   return {
@@ -91,7 +97,9 @@ function deal(productId: string, salePrice: number): NormalizedDeal {
 
 beforeEach(() => {
   h.rows.length = 0;
+  h.upserts.length = 0;
   h.updates.length = 0;
+  h.eqCalls.length = 0;
   h.emails.length = 0;
   h.dealsByIdsCalls.length = 0;
   h.pendingRanges.length = 0;
@@ -146,5 +154,35 @@ describe('notifyPendingAlerts', () => {
     ]);
     expect(h.dealsByIdsCalls).toHaveLength(1);
     expect(h.dealsByIdsCalls[0]).toHaveLength(1205);
+    expect(h.eqCalls).toContainEqual(['confirmed', true]);
+  });
+
+  it('requires German Double-Opt-In confirmation before alerting and uses /go/[slug]?c=alert CTA', async () => {
+    await createPriceAlert({
+      email: 'Kunde@Example.DE',
+      productId: 'awin:DE:adv127459:1',
+      productName: 'Renogy LiFePO4 200Ah',
+      targetPrice: 499,
+      currency: 'EUR',
+      locale: 'de',
+    });
+    expect(h.upserts[0]).toMatchObject({
+      email: 'kunde@example.de',
+      confirmed: false,
+      confirmed_at: null,
+    });
+    expect(h.emails).toHaveLength(1);
+    expect(h.emails[0].subject).toContain('bestätige deinen Preisalarm');
+    expect(h.emails[0].html).toContain('/api/alerts/confirm?');
+
+    await confirmPriceAlert('Kunde@Example.DE', 'awin:DE:adv127459:1');
+    expect(h.eqCalls).toContainEqual(['email', 'kunde@example.de']);
+
+    h.emails.length = 0;
+    h.rows.push({ id: 'a-doi', email: 'kunde@example.de', target_price: 499, product_id: 'awin:DE:adv127459:1', locale: 'de' });
+    const sent = await notifyPriceDrops([deal('awin:DE:adv127459:1', 399)]);
+    expect(sent).toBe(1);
+    expect(h.eqCalls).toContainEqual(['confirmed', true]);
+    expect(h.emails[0].html).toContain('/go/product-awin%3ADE%3Aadv127459%3A1?c=alert');
   });
 });

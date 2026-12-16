@@ -1,0 +1,94 @@
+'use client';
+
+import { useState } from 'react';
+import { Check, Copy, ExternalLink, Ticket } from 'lucide-react';
+import { formatPrice } from '@/lib/utils/format';
+import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
+
+export interface VoucherBoxProps {
+  code: string;
+  title: string;
+  effectivePrice: number;
+  savingsEur: number;
+  currency: string;
+  locale: string;
+  goHref: string;
+  shopName: string;
+  endsAt: string | null;
+  terms: string | null;
+  labels: {
+    heading: string;
+    effectivePrice: string;
+    copyAndGo: string;
+    copied: string;
+    validUntil: string;
+  };
+}
+
+export function VoucherBox({
+  code,
+  title,
+  effectivePrice,
+  savingsEur,
+  currency,
+  locale,
+  goHref,
+  endsAt,
+  terms,
+  labels,
+}: VoucherBoxProps) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyAndGo = async () => {
+    try {
+      await navigator.clipboard?.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
+      // Clipboard API may be blocked in restricted contexts; navigation still proceeds.
+    }
+  };
+
+  const formattedExpiry = endsAt
+    ? new Date(endsAt).toLocaleDateString(locale, { day: '2-digit', month: '2-digit', year: 'numeric' })
+    : null;
+
+  return (
+    <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50/80 p-4 text-sm text-zinc-800">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 font-semibold text-amber-900">
+          <Ticket className="h-4 w-4 text-amber-700" aria-hidden />
+          <span>{labels.heading}</span>
+        </div>
+        <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900">
+          -{formatPrice(savingsEur, currency, locale)}
+        </span>
+        <SponsoredBadge />
+      </div>
+      <p className="mt-1 font-medium text-zinc-900">{title}</p>
+      <p className="mt-1 text-xs text-zinc-700">
+        {labels.effectivePrice}: <strong>{formatPrice(effectivePrice, currency, locale)}</strong>
+        {formattedExpiry ? ` · ${labels.validUntil} ${formattedExpiry}` : ''}
+      </p>
+      {terms && <p className="mt-1 text-xs text-zinc-600">{terms}</p>}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <code className="rounded-lg border border-dashed border-amber-400 bg-white px-3 py-1.5 font-mono text-sm font-bold tracking-wide text-zinc-900">
+          {code}
+        </code>
+        <a
+          href={goHref}
+          onClick={() => {
+            void handleCopyAndGo();
+          }}
+          target="_blank"
+          rel="noopener noreferrer nofollow sponsored"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-amber-800"
+        >
+          {copied ? <Check className="h-3.5 w-3.5" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
+          <span>{copied ? labels.copied : labels.copyAndGo}</span>
+          <ExternalLink className="h-3 w-3 opacity-80" aria-hidden />
+        </a>
+      </div>
+    </div>
+  );
+}

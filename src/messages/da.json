@@ -86,7 +86,16 @@
     "shippingTitle": "Forsendelse & levering",
     "ratingTitle": "Bedømmelse",
     "relatedDeals": "Flere tilbud inden for {category}",
-    "similarActiveDeals": "Lignende tilgængelige tilbud"
+    "similarActiveDeals": "Lignende tilgængelige tilbud",
+    "basisUvp": "Vejl. pris",
+    "basisMerchantPrevious": "Tidligere butikspris",
+    "basisObservedHistory": "30-dages observeret pris",
+    "voucherHeading": "Verificeret rabatkode",
+    "voucherEffectivePrice": "Effektiv pris med kode",
+    "voucherCopyAndGo": "Kopiér kode & gå til butik",
+    "voucherCopied": "Kode kopieret",
+    "voucherValidUntil": "Gyldig indtil",
+    "voucherRevokedNote": "Bemærk: Den tidligere rabatkode {code} er annulleret og ikke længere aktiv."
   },
   "alert": {
     "button": "Få besked om bedste pris",
@@ -159,7 +168,11 @@
     "imprint": "Juridiske oplysninger",
     "privacy": "Privatlivspolitik",
     "terms": "Servicevilkår",
-    "cookieSettings": "Cookieindstillinger"
+    "cookieSettings": "Cookieindstillinger",
+    "vouchers": "Rabatkoder",
+    "solarIndex": "Solar EUR/kWh-indeks",
+    "chairFit": "Stolpasform-beregner",
+    "setups": "Hardware-opsætninger"
   },
   "consent": {
     "title": "Vi værner om dit privatliv",

@@ -5,9 +5,10 @@ import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getDealBySlug, getRelatedDealPool } from '@/lib/db/deals.repo';
 import { enrichDealCards } from '@/lib/db/deal-index.repo';
+import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
+import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import type { CategorySlug, CountryCode, NormalizedDeal } from '@/lib/providers/types';
 import { formatPrice, formatDiscount } from '@/lib/utils/format';
-import { decorateAffiliateUrl } from '@/lib/utils/affiliate';
 import { priceWindow, priceSeries } from '@/lib/utils/price-history';
 import { findLastDeal } from '@/lib/utils/deal-index';
 import { hasIndexableContent } from '@/lib/utils/indexable';
@@ -20,6 +21,8 @@ import { DealDescription } from '@/components/deals/DealDescription';
 import { DealAttributes } from '@/components/deals/DealAttributes';
 import { RelatedDeals } from '@/components/deals/RelatedDeals';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
+import { VoucherBox } from '@/components/deals/VoucherBox';
+import { WebMcpBridge } from '@/components/deals/WebMcpBridge';
 import { productGallery } from '@/lib/utils/product-details';
 import { sanitizeDescriptionHtml } from '@/lib/utils/description-render';
 import { renderableAttrs } from '@/lib/utils/renderable-attrs';
@@ -68,6 +71,11 @@ const getRelatedPoolCached = unstable_cache(
     enrichDealCards(await getRelatedDealPool(country, category, brand || null, 9)),
   ['deal-related-pool'],
   { revalidate: 3600 },
+);
+const getMerchantPromotionsCached = unstable_cache(
+  (merchantId: string) => getPromotionsForMerchant(merchantId),
+  ['merchant-promotions'],
+  { revalidate: 900 },
 );
 
 /** [FR-SEO-2] JSON-LD `availability` must derive from deal state, never a
@@ -126,6 +134,9 @@ export async function generateMetadata({ params }: Props) {
     // canonical target is noindex too — the two signals agree.
     alternates: {
       canonical: dealCanonicalUrl(BASE_URL, params.slug, deal.country),
+      types: {
+        'text/markdown': `${dealCanonicalUrl(BASE_URL, params.slug, deal.country)}/md`,
+      },
     },
   };
 }
@@ -137,21 +148,12 @@ export default async function DealDetailPage({ params }: Props) {
   const t = await getTranslations('deal');
   const tCat = await getTranslations('categories');
 
-  const affiliateUrl = decorateAffiliateUrl({
-    shopUrl: deal.shopUrl,
-    source: deal.source,
-    country: deal.country,
-    category: deal.category,
-    productId: deal.productId,
-  });
-  // Recorded daily prices widen the window: low = recorded minimum, so the
-  // today-dot sits at its true position instead of pinned at the green end.
-  // Best-effort — on any DB error the graph keeps its honest two-point fallback.
-  // Parallelize price history and related-deals lookups (both cached hourly).
-  const [history, relatedPool] = await Promise.all([
+  const [history, relatedPool, promotions] = await Promise.all([
     getHistory(deal.productId).catch(() => []),
     getRelatedPoolCached(deal.country, deal.category, deal.brand ?? '').catch(() => []),
+    deal.merchantId ? getMerchantPromotionsCached(deal.merchantId).catch(() => []) : Promise.resolve([]),
   ]);
+  const offer = resolveVerifiedOffer({ deal, history, promotions, baseUrl: BASE_URL });
   const relatedDeals = relatedPool.filter((d) => d.productId !== deal.productId).slice(0, 8);
   const recorded = history.map((p) => p.salePrice);
   // "Last deal" context for regular-price rows — from recorded history only.
@@ -225,16 +227,29 @@ export default async function DealDetailPage({ params }: Props) {
   };
 
   // [FR-GEO-2 / P-5] AI-scrapable proof fields — visible text, per-item, dynamic.
-  const isLowest = deal.historicalLowPrice != null && deal.salePrice <= deal.historicalLowPrice;
+  const isLowest = offer.isVerifiedHistoricalLow;
   let lowText: string | null = null;
-  if (deal.historicalLowPrice != null) {
+  if (deal.historicalLowPrice != null && offer.observedDays >= 21) {
     lowText = isLowest
       ? t('ninetyDayLow')
       : t('notLowestNote', { price: formatPrice(deal.historicalLowPrice, deal.currency, params.locale) });
   }
-  const verifiedTime = new Date(deal.lastUpdated).toLocaleTimeString(params.locale, {
-    timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit',
+  const verifiedTime = new Date(offer.checkedAt).toLocaleString(params.locale, {
+    timeZone: 'Europe/Berlin',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
   });
+  const basisLabel =
+    offer.referenceBasis === 'uvp'
+      ? t('basisUvp')
+      : offer.referenceBasis === 'merchant_previous'
+        ? t('basisMerchantPrevious')
+        : offer.referenceBasis === 'observed_history'
+          ? t('basisObservedHistory')
+          : null;
 
   // Breadcrumb trail: Home › category › subcategory (no product-name crumb) —
   // the visible answer to "which category is this deal in". The subcategory is
@@ -271,6 +286,22 @@ export default async function DealDetailPage({ params }: Props) {
     <div className="mx-auto max-w-4xl px-4 py-8">
       {deal.category === 'health' && <HealthDisclaimer />}
       <TrackViewItem item={gaItem(deal)} currency={deal.currency} />
+      <WebMcpBridge
+        productId={deal.productId}
+        slug={deal.slug ?? params.slug}
+        productName={deal.productName}
+        shopName={deal.shopName}
+        salePrice={deal.salePrice}
+        originalPrice={deal.originalPrice}
+        effectivePrice={offer.effectivePrice}
+        currency={deal.currency}
+        referenceBasis={offer.referenceBasis}
+        observedDays={offer.observedDays}
+        isVerifiedHistoricalLow={offer.isVerifiedHistoricalLow}
+        checkedAt={offer.checkedAt}
+        voucherCode={offer.bestVoucher?.code ?? null}
+        goUrl={offer.goUrl('web')}
+      />
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLdHtml }} />
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: breadcrumbJsonLdHtml }} />
       <nav aria-label="Breadcrumb" className="mb-4 text-sm text-zinc-500">
@@ -342,7 +373,39 @@ export default async function DealDetailPage({ params }: Props) {
                   {formatPrice(deal.originalPrice, deal.currency, params.locale)}
                 </span>
               )}
+              {basisLabel && (
+                <span className="text-xs font-medium text-zinc-500">
+                  ({basisLabel})
+                </span>
+              )}
             </div>
+
+            {!deal.hidden && offer.bestVoucher && (
+              <VoucherBox
+                code={offer.bestVoucher.code}
+                title={offer.bestVoucher.title}
+                effectivePrice={offer.effectivePrice}
+                savingsEur={offer.bestVoucher.savingsEur}
+                currency={deal.currency}
+                locale={params.locale}
+                goHref={offer.goUrl('voucher')}
+                shopName={deal.shopName}
+                endsAt={offer.bestVoucher.endsAt}
+                terms={offer.bestVoucher.terms}
+                labels={{
+                  heading: t('voucherHeading'),
+                  effectivePrice: t('voucherEffectivePrice'),
+                  copyAndGo: t('voucherCopyAndGo'),
+                  copied: t('voucherCopied'),
+                  validUntil: t('voucherValidUntil'),
+                }}
+              />
+            )}
+            {!deal.hidden && offer.revokedPromotions.length > 0 && (
+              <p className="mb-4 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-600">
+                {t('voucherRevokedNote', { code: offer.revokedPromotions[0].code || '—' })}
+              </p>
+            )}
 
             {/* Regular-price state (2026-08-02 policy): the offer is live but
                 not discounted — say so, point at the alert as the "wait for
@@ -403,7 +466,7 @@ export default async function DealDetailPage({ params }: Props) {
                   <SponsoredBadge />
                 </div>
                 <a
-                  href={affiliateUrl}
+                  href={offer.goUrl('web')}
                   target="_blank"
                   rel="noopener noreferrer nofollow sponsored"
                   data-analytics-event="cta_go_to_deal"

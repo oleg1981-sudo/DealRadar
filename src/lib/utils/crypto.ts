@@ -45,6 +45,33 @@ export function verifyUnsubscribeToken(email: string, productId: string, token: 
 }
 
 /**
+ * Generates an HMAC SHA-256 token for German Double-Opt-In alert confirmation.
+ */
+export function generateConfirmToken(email: string, productId: string): string {
+  const data = `confirm:${email.toLowerCase().trim()}:${productId}`;
+  return crypto.createHmac('sha256', signingSecret()).update(data).digest('hex');
+}
+
+/**
+ * Timing-safe verification of Double-Opt-In confirmation tokens.
+ */
+export function verifyConfirmToken(email: string, productId: string, token: string): boolean {
+  if (!token || typeof token !== 'string') return false;
+  let expected: string;
+  try {
+    expected = generateConfirmToken(email, productId);
+  } catch {
+    return false;
+  }
+  if (expected.length !== token.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(token, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Constant-time comparison of two arbitrary UTF-8 strings (length-guarded).
  * Used for shared-secret checks on cron/webhook endpoints (R-SEC-5).
  */
