@@ -33,4 +33,14 @@ describe('robots', () => {
     const gpt = rules.find((r) => r.userAgent === 'GPTBot')!;
     expect(gpt.disallow).toBe('/');
   });
+
+  it('keeps public /api/v1/offers and /api/mcp crawlable while blocking /go/ and internal APIs', () => {
+    const star = rules.find((r) => r.userAgent === '*')!;
+    const dis = asList(star.disallow);
+    expect(dis).toContain('/go/');
+    expect(dis).toContain('/api/postbacks');
+    expect(dis).not.toContain('/api/');
+    expect(dis).not.toContain('/api/v1/offers');
+    expect(dis).not.toContain('/api/mcp');
+  });
 });

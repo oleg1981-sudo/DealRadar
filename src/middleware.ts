@@ -83,6 +83,6 @@ export default function middleware(req: NextRequest) {
 }
 
 export const config = {
-  // Skip API routes, Next internals and static files.
-  matcher: ['/((?!api|_next|_vercel|.*\\..*).*)'],
+  // Skip API routes, outbound /go redirector, RSS feeds, Next internals, and static files.
+  matcher: ['/((?!api|go|feeds|_next|_vercel|.*\\..*).*)'],
 };

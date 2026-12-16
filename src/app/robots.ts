@@ -28,7 +28,21 @@ import { siteUrl } from '@/lib/utils/site-url';
  */
 
 const DISALLOW = [
-  '/api/',        // machine endpoints, never content
+  '/go/',         // first-party affiliate redirector, never indexed
+  '/api/refresh',
+  '/api/refresh-alerts',
+  '/api/postbacks',
+  '/api/alerts',
+  '/api/purge-alerts',
+  '/api/health',
+  '/api/deals',
+  '/api/price-history',
+  '/api/search',
+  '/api/brands',
+  '/api/geo',
+  '/api/travel-launch',
+  '/api/travel-notify',
+  '/api/widget',
   '/*/search',    // internal search results (noindex'd as belt; blocked as suspenders)
   '/*?*seed=',    // random-shuffle seed → infinite unique-URL space
   // Facet/sort params (?brand=, ?shop=, ?sort=, ?minPrice=, ?maxPrice=, ?minDiscount=)

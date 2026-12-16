@@ -758,3 +758,78 @@ as $$
   limit greatest(p_limit, 0)
   offset greatest(p_offset, 0);
 $$;
+
+-- ── Commercial ledger, voucher engine, click tracking & DOI alerts ──────────
+alter table public.deals
+  add column if not exists reference_price_basis text;
+
+alter table public.affiliate_programmes
+  add column if not exists commission_min_pct numeric(6,2),
+  add column if not exists commission_max_pct numeric(6,2),
+  add column if not exists validation_days integer,
+  add column if not exists approval_rate numeric(5,2),
+  add column if not exists epc_eur numeric(8,4);
+
+alter table public.transactions
+  add column if not exists advertiser_id text,
+  add column if not exists sale_amount numeric(10,2),
+  add column if not exists currency text,
+  add column if not exists clickref text,
+  add column if not exists clickref2 text,
+  add column if not exists clickref4 text,
+  add column if not exists transaction_date timestamptz,
+  add column if not exists validation_date timestamptz,
+  add column if not exists sync_source text not null default 'postback';
+
+alter table public.price_alerts
+  add column if not exists confirmed boolean not null default false,
+  add column if not exists confirmed_at timestamptz;
+
+-- Existing pre-DOI alerts preserve delivery continuity; new inserts start unconfirmed.
+update public.price_alerts
+set confirmed = true, confirmed_at = coalesce(confirmed_at, created_at)
+where confirmed = false and created_at < now() - interval '1 minute';
+
+create index if not exists price_alerts_confirmed_pending_idx
+  on public.price_alerts (product_id) where notified = false and confirmed = true;
+
+-- Operational anonymous click ledger (zero PII, IPs, or cookies).
+create table if not exists public.outbound_clicks (
+  id             bigint generated always as identity primary key,
+  click_id       text not null unique,
+  product_id     text,
+  slug           text not null,
+  advertiser_id  text,
+  channel        text not null default 'web',
+  created_at     timestamptz not null default now()
+);
+create index if not exists outbound_clicks_created_idx
+  on public.outbound_clicks (created_at desc);
+create index if not exists outbound_clicks_advertiser_idx
+  on public.outbound_clicks (advertiser_id, created_at desc);
+alter table public.outbound_clicks enable row level security;
+
+-- Authorized vouchers & explicit cancellation tombstones.
+create table if not exists public.merchant_promotions (
+  promotion_id     text primary key,
+  advertiser_id    text not null,
+  advertiser_name  text,
+  code             text,
+  title            text not null,
+  description      text,
+  discount_type    text,
+  discount_value   numeric(10,2),
+  min_spend        numeric(10,2),
+  currency         text default 'EUR',
+  attributable     boolean not null default false,
+  deeplink         text,
+  terms            text,
+  starts_at        timestamptz,
+  ends_at          timestamptz,
+  status           text not null default 'active',
+  source           text not null default 'awin_api',
+  updated_at       timestamptz not null default now()
+);
+create index if not exists merchant_promotions_adv_idx
+  on public.merchant_promotions (advertiser_id, status, ends_at);
+alter table public.merchant_promotions enable row level security;

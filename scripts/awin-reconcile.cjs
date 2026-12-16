@@ -1,0 +1,262 @@
+#!/usr/bin/env node
+/**
+ * AWIN Commercial Truth & Ledger Reconciler.
+ *
+ * Fetches up to 180 days of historical transactions (across <=31-day API
+ * windows) plus commission groups / programme terms for joined advertisers,
+ * persists reconciled records to Supabase, and prints an advertiser P&L
+ * summary (clicks, pending/approved/declined EUR, realized EPC).
+ *
+ * Usage:
+ *   node scripts/awin-reconcile.cjs [--days=180] [--dry-run]
+ */
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const IS_MAIN = require.main === module;
+
+function loadEnvLocal() {
+  const p = path.join(process.cwd(), '.env.local');
+  if (!fs.existsSync(p)) return;
+  for (const line of fs.readFileSync(p, 'utf8').split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const eq = t.indexOf('=');
+    if (eq < 0) continue;
+    const k = t.slice(0, eq).trim();
+    let v = t.slice(eq + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    if (!(k in process.env)) process.env[k] = v;
+  }
+}
+
+function splitDateWindows(startDate, endDate, maxDays = 31) {
+  const out = [];
+  const startMs = new Date(startDate).getTime();
+  const endMs = new Date(endDate).getTime();
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs) return out;
+  const stepMs = maxDays * 86400_000;
+  for (let cur = startMs; cur < endMs; cur += stepMs) {
+    const next = Math.min(cur + stepMs - 1000, endMs);
+    out.push({
+      start: new Date(cur).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      end: new Date(next).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    });
+  }
+  return out;
+}
+
+function mapStatus(raw) {
+  const s = String(raw || '').toLowerCase();
+  if (s === 'approved') return 'approved';
+  if (s === 'declined' || s === 'deleted') return 'rejected';
+  if (s === 'paid') return 'paid';
+  return 'pending';
+}
+
+function normalizeAwinTransaction(tx) {
+  const txId = String(tx.id ?? tx.transactionId ?? '').trim();
+  if (!txId) return null;
+  const parts = tx.transactionParts || [];
+  const firstAmount = tx.commissionAmount?.amount
+    ?? parts.reduce((sum, p) => sum + Number(p?.commissionAmount?.amount || 0), 0);
+  const saleAmount = tx.saleAmount?.amount
+    ?? parts.reduce((sum, p) => sum + Number(p?.amount?.amount || 0), 0);
+  const currency = tx.commissionAmount?.currency || tx.saleAmount?.currency || 'EUR';
+  const clickRefs = tx.clickRefs || {};
+  const clickref = clickRefs.clickRef ? String(clickRefs.clickRef) : null;
+  const clickref2 = clickRefs.clickRef2 ? String(clickRefs.clickRef2) : null;
+  const clickref4 = clickRefs.clickRef4 ? String(clickRefs.clickRef4) : null;
+
+  return {
+    transaction_id: txId,
+    product_id: clickref2 && clickref2.startsWith('awin:') ? clickref2 : null,
+    network: 'awin',
+    commission_earned: Number(Number(firstAmount || 0).toFixed(2)),
+    status: mapStatus(tx.commissionStatus),
+    advertiser_id: tx.advertiserId != null ? String(tx.advertiserId) : null,
+    sale_amount: Number(Number(saleAmount || 0).toFixed(2)),
+    currency,
+    clickref,
+    clickref2,
+    clickref4,
+    transaction_date: tx.transactionDate || null,
+    validation_date: tx.validationDate || null,
+    sync_source: 'awin_api',
+  };
+}
+
+function summarizeLedger(transactions, clicksByAdvertiser = new Map()) {
+  const byAdv = new Map();
+  const ensure = (advId) => {
+    const key = String(advId || 'unknown');
+    if (!byAdv.has(key)) {
+      byAdv.set(key, {
+        advertiserId: key,
+        clicks: Number(clicksByAdvertiser.get(key) || 0),
+        pendingEur: 0,
+        approvedEur: 0,
+        declinedEur: 0,
+        count: 0,
+      });
+    }
+    return byAdv.get(key);
+  };
+  for (const [advId, clicks] of clicksByAdvertiser.entries()) {
+    const row = ensure(advId);
+    row.clicks = Number(clicks || 0);
+  }
+  for (const tx of transactions) {
+    const row = ensure(tx.advertiser_id);
+    row.count++;
+    const amt = Number(tx.commission_earned || 0);
+    if (tx.status === 'approved' || tx.status === 'paid') row.approvedEur += amt;
+    else if (tx.status === 'rejected') row.declinedEur += amt;
+    else row.pendingEur += amt;
+  }
+  return [...byAdv.values()]
+    .map((r) => ({
+      ...r,
+      pendingEur: Number(r.pendingEur.toFixed(2)),
+      approvedEur: Number(r.approvedEur.toFixed(2)),
+      declinedEur: Number(r.declinedEur.toFixed(2)),
+      epcEur: r.clicks > 0 ? Number(((r.approvedEur + r.pendingEur * 0.7) / r.clicks).toFixed(4)) : 0,
+    }))
+    .sort((a, b) => (b.approvedEur + b.pendingEur) - (a.approvedEur + a.pendingEur));
+}
+
+async function awinFetch(url, token) {
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) throw new Error(`AWIN API HTTP ${res.status} on ${url.split('?')[0]}`);
+  return res.json();
+}
+
+async function main() {
+  loadEnvLocal();
+  const argv = process.argv.slice(2);
+  const dryRun = argv.includes('--dry-run');
+  const daysArg = argv.find((a) => a.startsWith('--days='));
+  const days = Math.min(365, Math.max(1, Number.parseInt((daysArg || '--days=180').split('=')[1], 10) || 180));
+
+  const token = process.env.AWIN_API_TOKEN || '';
+  const publisherId = (process.env.AWIN_PUBLISHER_ID || '2951525').trim();
+  const supaUrl = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+  const srk = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+
+  if (!token) {
+    console.warn('[reconcile] AWIN_API_TOKEN not set — exiting cleanly with no API sync.');
+    return;
+  }
+
+  const end = new Date();
+  const start = new Date(end.getTime() - days * 86400_000);
+  const windows = splitDateWindows(start, end, 31);
+  const deduped = new Map();
+
+  for (const dateType of ['transaction', 'validation']) {
+    for (const w of windows) {
+      const url =
+        `https://api.awin.com/publishers/${publisherId}/transactions/` +
+        `?startDate=${encodeURIComponent(w.start)}&endDate=${encodeURIComponent(w.end)}` +
+        `&timezone=UTC&dateType=${dateType}`;
+      const rows = await awinFetch(url, token);
+      for (const raw of Array.isArray(rows) ? rows : []) {
+        const norm = normalizeAwinTransaction(raw);
+        if (norm) deduped.set(norm.transaction_id, norm);
+      }
+    }
+  }
+
+  const transactions = [...deduped.values()];
+  console.log(`[reconcile] fetched ${transactions.length} unique AWIN transactions over ${days}d`);
+
+  const joined = await awinFetch(
+    `https://api.awin.com/publishers/${publisherId}/programmes?relationship=joined`,
+    token,
+  );
+  const joinedList = Array.isArray(joined) ? joined : [];
+  console.log(`[reconcile] inspecting commission groups for ${joinedList.length} joined programmes`);
+
+  const programmeMetrics = [];
+  for (const prog of joinedList) {
+    try {
+      const [groups, details] = await Promise.all([
+        awinFetch(`https://api.awin.com/publishers/${publisherId}/commissiongroups?advertiserId=${prog.id}`, token).catch(() => null),
+        awinFetch(`https://api.awin.com/publishers/${publisherId}/programmedetails?advertiserId=${prog.id}`, token).catch(() => null),
+      ]);
+      const pcts = (Array.isArray(groups?.commissionGroups) ? groups.commissionGroups : [])
+        .map((g) => Number(g.percentage))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const minPct = pcts.length ? Math.min(...pcts) : null;
+      const maxPct = pcts.length ? Math.max(...pcts) : null;
+      const kpi = details?.kpi || {};
+      programmeMetrics.push({
+        programme_id: prog.id,
+        commission_min_pct: minPct,
+        commission_max_pct: maxPct,
+        validation_days: Number.isFinite(Number(kpi.validationDays)) ? Number(kpi.validationDays) : null,
+        approval_rate: Number.isFinite(Number(kpi.approvalPercentage)) ? Number(kpi.approvalPercentage) : null,
+        epc_eur: Number.isFinite(Number(kpi.epc)) ? Number(kpi.epc) : null,
+      });
+    } catch (e) {
+      console.warn(`[reconcile] skipped commissiongroups for ${prog.id}: ${e.message}`);
+    }
+  }
+
+  const clicksByAdv = new Map();
+  if (supaUrl && srk) {
+    const pgHeaders = { apikey: srk, Authorization: `Bearer ${srk}` };
+    const clkRes = await fetch(`${supaUrl}/rest/v1/outbound_clicks?select=advertiser_id`, { headers: pgHeaders });
+    if (clkRes.ok) {
+      for (const r of await clkRes.json()) {
+        const k = r.advertiser_id ? String(r.advertiser_id) : 'unknown';
+        clicksByAdv.set(k, (clicksByAdv.get(k) || 0) + 1);
+      }
+    }
+
+    if (!dryRun && transactions.length > 0) {
+      for (let i = 0; i < transactions.length; i += 200) {
+        const chunk = transactions.slice(i, i + 200);
+        const upRes = await fetch(`${supaUrl}/rest/v1/transactions?on_conflict=transaction_id`, {
+          method: 'POST',
+          headers: { ...pgHeaders, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
+          body: JSON.stringify(chunk),
+        });
+        if (!upRes.ok) throw new Error(`transactions upsert failed: HTTP ${upRes.status} ${await upRes.text()}`);
+      }
+    }
+
+    if (!dryRun && programmeMetrics.length > 0) {
+      for (const m of programmeMetrics) {
+        await fetch(`${supaUrl}/rest/v1/affiliate_programmes?programme_id=eq.${m.programme_id}`, {
+          method: 'PATCH',
+          headers: { ...pgHeaders, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            commission_min_pct: m.commission_min_pct,
+            commission_max_pct: m.commission_max_pct,
+            validation_days: m.validation_days,
+            approval_rate: m.approval_rate,
+            epc_eur: m.epc_eur,
+          }),
+        });
+      }
+    }
+  }
+
+  const ledger = summarizeLedger(transactions, clicksByAdv);
+  console.log('\n[reconcile] Advertiser P&L Summary:');
+  for (const r of ledger.slice(0, 25)) {
+    console.log(`  adv=${r.advertiserId.padEnd(8)} clicks=${String(r.clicks).padStart(4)} approved=€${r.approvedEur.toFixed(2)} pending=€${r.pendingEur.toFixed(2)} declined=€${r.declinedEur.toFixed(2)} epc=€${r.epcEur.toFixed(3)}`);
+  }
+}
+
+if (IS_MAIN) {
+  main().catch((e) => {
+    console.error('[reconcile] FAILED:', e.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { splitDateWindows, normalizeAwinTransaction, summarizeLedger };

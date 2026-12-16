@@ -113,4 +113,13 @@ describe('middleware — uncached paths set cookies without HTTP Link header con
     const cookie = middleware(r).headers.get('set-cookie') ?? '';
     expect(cookie).not.toContain('dr_location=');
   });
+
+  it('excludes /go, /feeds, and /api from locale rewriting in middleware matcher', async () => {
+    const { config } = await import('./middleware');
+    const matcherRe = new RegExp(`^${config.matcher[0]}$`);
+    expect(matcherRe.test('/go/some-deal-slug')).toBe(false);
+    expect(matcherRe.test('/feeds/de/top-deals.xml')).toBe(false);
+    expect(matcherRe.test('/api/mcp')).toBe(false);
+    expect(matcherRe.test('/de/gutscheine')).toBe(true);
+  });
 });

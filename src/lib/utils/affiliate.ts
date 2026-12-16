@@ -76,6 +76,7 @@ export interface AffiliateDecorationOptions {
   country?: string;
   category?: string;
   productId?: string;
+  channel?: string;
 }
 
 export const AWIN_MAX_CLICKREF_LEN = 50;
@@ -101,7 +102,7 @@ export function resolvePostbackProductId(subid: string, secondaryId: string): st
 }
 
 export function decorateAffiliateUrl(options: AffiliateDecorationOptions): string {
-  const { shopUrl, source, country, category, productId } = options;
+  const { shopUrl, source, country, category, productId, channel } = options;
   const param = SUBID_PARAM[source];
   if (!param || !shopUrl) return shopUrl;
   try {
@@ -112,6 +113,10 @@ export function decorateAffiliateUrl(options: AffiliateDecorationOptions): strin
     // fits within 50 chars so postback attribution survives truncation.
     if (source === 'awin' && productId && productId.length <= AWIN_MAX_CLICKREF_LEN) {
       url.searchParams.set('clickref2', productId);
+    }
+    if (source === 'awin' && channel) {
+      const sanitized = channel.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, AWIN_MAX_CLICKREF_LEN);
+      if (sanitized) url.searchParams.set('clickref4', sanitized);
     }
     return url.toString();
   } catch {

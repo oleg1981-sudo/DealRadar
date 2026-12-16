@@ -144,6 +144,7 @@ function normalizeEnhancedRow(g, ctx) {
     original_price: originalPrice,
     sale_price: salePrice,
     discount_percent: discountPercent,
+    reference_price_basis: genuine ? 'merchant_previous' : null,
     currency: price.currency,
     // Advertiser identity is the strongest signal for single-vertical
     // merchants (a pharmacy's product titles vary wildly but the shop is 100%

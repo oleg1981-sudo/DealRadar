@@ -182,6 +182,9 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false } = {}) {
   // A "deal" needs a genuine higher original price. AWIN's `saving`/
   // `savings_percent` columns are empty in this feed, so derive it ourselves.
   const rawOriginal = (rrp !== null && rrp > sale) ? rrp : ((oldPrice !== null && oldPrice > sale) ? oldPrice : null);
+  const rawBasis = (rrp !== null && rrp > sale)
+    ? 'uvp'
+    : ((oldPrice !== null && oldPrice > sale) ? 'merchant_previous' : null);
   if (sale === null || sale <= 0) return null;
   const allowZero = allowZeroDiscount && rawOriginal === null && sale >= 80;
   const original = allowZero ? sale : rawOriginal;
@@ -213,6 +216,7 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false } = {}) {
     original_price: original,
     sale_price: sale,
     discount_percent: discountPercent,
+    reference_price_basis: allowZero ? null : rawBasis,
     currency,
     // mapCategory now takes the advertiser and product name too — only so it can
     // ATTRIBUTE a fall-through when it happens. They do not affect the mapping.

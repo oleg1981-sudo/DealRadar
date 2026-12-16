@@ -1,0 +1,84 @@
+import crypto from 'node:crypto';
+import { NextRequest, NextResponse } from 'next/server';
+import { getDealBySlug } from '@/lib/db/deals.repo';
+import { supabase, supabaseConfigured } from '@/lib/db/supabase';
+import { decorateAffiliateUrl } from '@/lib/utils/affiliate';
+import { isAutomatedBotUserAgent } from '@/lib/utils/bot-ua';
+import { dealCanonicalUrl } from '@/lib/seo/deal-url';
+import { siteUrl } from '@/lib/utils/site-url';
+
+export const runtime = 'nodejs';
+
+const ALLOWED_CHANNELS = new Set(['web', 'voucher', 'mcp', 'md', 'alert', 'tool', 'widget', 'api']);
+
+const SAFE_RESPONSE_HEADERS = {
+  'Cache-Control': 'private, no-store',
+  'CDN-Cache-Control': 'no-store',
+  'Netlify-CDN-Cache-Control': 'no-store',
+  'X-Robots-Tag': 'noindex, nofollow',
+};
+
+export async function GET(req: NextRequest, context: { params: { slug: string } }) {
+  const slug = context.params?.slug ?? '';
+  if (!slug || slug.length > 200) {
+    return NextResponse.json({ error: 'invalid_slug' }, { status: 400, headers: SAFE_RESPONSE_HEADERS });
+  }
+
+  const deal = await getDealBySlug(slug);
+  if (!deal) {
+    return NextResponse.json({ error: 'not_found' }, { status: 404, headers: SAFE_RESPONSE_HEADERS });
+  }
+
+  const resolvedSlug = deal.slug || slug;
+  const canonicalUrl = dealCanonicalUrl(siteUrl(), resolvedSlug, deal.country);
+  const ua = req.headers.get('user-agent') ?? '';
+  const purpose = (req.headers.get('purpose') ?? req.headers.get('x-purpose') ?? '').toLowerCase();
+
+  // Never send automated crawlers, preview bots, or unavailable offers to merchant affiliate links.
+  if (deal.hidden || isAutomatedBotUserAgent(ua) || purpose === 'prefetch' || purpose === 'preview') {
+    return NextResponse.redirect(canonicalUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
+  }
+
+  const rawChannel = (req.nextUrl.searchParams.get('c') ?? 'web').trim().toLowerCase();
+  const channel = ALLOWED_CHANNELS.has(rawChannel) ? rawChannel : 'web';
+
+  if (supabaseConfigured()) {
+    try {
+      await supabase().from('outbound_clicks').insert({
+        click_id: crypto.randomUUID(),
+        product_id: deal.productId,
+        slug: resolvedSlug,
+        advertiser_id: deal.merchantId ?? null,
+        channel,
+      });
+    } catch (err) {
+      console.warn('[go] click log failed:', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const target = decorateAffiliateUrl({
+    shopUrl: deal.shopUrl,
+    source: deal.source,
+    country: deal.country,
+    category: deal.category,
+    productId: deal.productId,
+    channel,
+  });
+
+  try {
+    const parsed = new URL(target);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return NextResponse.redirect(canonicalUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
+    }
+  } catch {
+    return NextResponse.redirect(canonicalUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
+  }
+
+  return NextResponse.redirect(target, {
+    status: 302,
+    headers: {
+      ...SAFE_RESPONSE_HEADERS,
+      'Referrer-Policy': 'origin-when-cross-origin',
+    },
+  });
+}

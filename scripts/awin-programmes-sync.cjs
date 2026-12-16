@@ -37,13 +37,12 @@ const CATEGORY_KEYWORDS = [
   'book', 'reise', 'travel', 'werkzeug', 'tool', 'baumarkt', 'haushalt',
 ];
 
+const IS_MAIN = require.main === module;
+
 const TOKEN = process.env.AWIN_API_TOKEN || '';
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SRK = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const DRY = process.argv.includes('--dry-run');
-
-if (!TOKEN) { console.error('[awin-sync] AWIN_API_TOKEN is required'); process.exit(1); }
-if (!DRY && (!SUPABASE_URL || !SRK)) { console.error('[awin-sync] SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY required'); process.exit(1); }
 
 const pgHeaders = {
   apikey: SRK, Authorization: `Bearer ${SRK}`, 'Content-Type': 'application/json',
@@ -57,13 +56,47 @@ async function awinGet(relationship) {
   return res.json();
 }
 
+const BLOCKED_PROGRAMME_IDS = new Set([19024, 131962]);
+const BLOCKED_TEXT_RE = /\b(erotic|erotik|sextoy|sexshop|adult|cbd|cannabis|thc|hanf|casino|sportsbook|gl[üu]cksspiel|sportwetten|rezeptpflichtig|escort)\b/i;
+const HIGH_TICKET_HARDWARE_RE = /\b(nas|lifepo4|solar|powerstation|wechselrichter|ergonom|b[üu]rostuhl|gaming\s*stuhl|e-bike|navimow|m[äa]hroboter|objektiv|gimbal|kamera|saugroboter|kaffeevollautomat|espressomaschine|airfryer)\b/i;
+const LOW_EV_PARTS_RE = /\b(ersatzteil|handyh[üu]lle|schutzfolie|kleinteil|spare\s*part)\b/i;
+
+function estimateProgrammeEconomics(p) {
+  const ratePct = Number(p.commission_max_pct ?? p.commission_min_pct ?? p.raw?.commissionRange?.[0]?.max ?? 0);
+  const aovEur = Number(p.est_aov ?? 0);
+  const approvalRate = Number(p.approval_rate ?? 80) / 100;
+  if (!Number.isFinite(ratePct) || ratePct <= 0 || !Number.isFinite(aovEur) || aovEur <= 0) {
+    return { ratePct: ratePct > 0 ? ratePct : null, expectedNetEur: null };
+  }
+  const expectedNetEur = Number((((aovEur / 1.19) * (ratePct / 100)) * approvalRate).toFixed(2));
+  return { ratePct, expectedNetEur };
+}
+
 function policy(p) {
+  const pid = Number(p.programme_id ?? p.id ?? 0);
+  const text = `${p.name || ''} ${p.description || ''}`.toLowerCase();
+  if (BLOCKED_PROGRAMME_IDS.has(pid) || BLOCKED_TEXT_RE.test(text)) {
+    return { score: 0, verdict: 'skip' };
+  }
+
   let score = 0;
   score += SCORE.country[p.country_code] ?? 0;
   if (p.currency_code === 'EUR') score += SCORE.currencyEUR;
-  const text = `${p.name} ${p.description || ''}`.toLowerCase();
   if (CATEGORY_KEYWORDS.some((k) => text.includes(k))) score += SCORE.categoryKeyword;
   if (p.display_url) score += SCORE.hasUrl;
+
+  if (HIGH_TICKET_HARDWARE_RE.test(text)) score += 15;
+  if (LOW_EV_PARTS_RE.test(text)) score -= 25;
+
+  const { ratePct, expectedNetEur } = estimateProgrammeEconomics(p);
+  if (ratePct !== null && ratePct < 1) score -= 40;
+  if (expectedNetEur !== null) {
+    if (expectedNetEur >= 20) score += 25;
+    else if (expectedNetEur >= 8) score += 15;
+    else if (expectedNetEur < 2) score -= 20;
+  }
+
+  score = Math.max(0, score);
   const verdict = score >= APPLY_AT ? 'apply' : score >= CONSIDER_AT ? 'consider' : 'skip';
   return { score, verdict };
 }
@@ -304,7 +337,10 @@ async function githubIssue(title, body) {
   console.log(`[awin-sync] digest issue: ${created ? `#${created.number}` : 'failed'}`);
 }
 
-(async () => {
+async function runMain() {
+  if (!TOKEN) { console.error('[awin-sync] AWIN_API_TOKEN is required'); process.exit(1); }
+  if (!DRY && (!SUPABASE_URL || !SRK)) { console.error('[awin-sync] SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY required'); process.exit(1); }
+
   const now = new Date().toISOString();
   const fetched = [];
   for (const rel of RELATIONSHIPS) {
@@ -396,6 +432,28 @@ async function githubIssue(title, body) {
   await syncAlertIssue(coverage);
 
   if (events.length > 0 || newRecommendations.length > 0) {
+    let invitePendingLines = [];
+    try {
+      const invRes = await fetch(
+        `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers?partnershipStatus=INVITE_PENDING`,
+        { headers: { Authorization: `Bearer ${TOKEN}`, Accept: 'application/json' } },
+      );
+      if (invRes.ok) {
+        const invJson = await invRes.json();
+        const invList = Array.isArray(invJson) ? invJson : Array.isArray(invJson?.advertisers) ? invJson.advertisers : [];
+        invitePendingLines = invList
+          .map((a) => ({
+            id: Number(a.id ?? a.advertiserId ?? 0),
+            name: String(a.name ?? a.advertiserName ?? ''),
+            country: String(a.primaryRegion?.countryCode ?? 'DE'),
+          }))
+          .filter((a) => a.id && !BLOCKED_PROGRAMME_IDS.has(a.id) && !BLOCKED_TEXT_RE.test(a.name))
+          .slice(0, 15)
+          .map((a) => `- **${a.name}** (#${a.id}, ${a.country}) — review in [AWIN Invitations](https://ui.awin.com/awin/affiliate/${PUBLISHER_ID}/navigation/merchants)`);
+      }
+    } catch {
+      // Optional v1 endpoint — ignore failures gracefully.
+    }
     const top = newRecommendations.sort((a, b) => b.policy_score - a.policy_score);
     const recLines = top
       .slice(0, 15)
@@ -405,10 +463,14 @@ async function githubIssue(title, body) {
       : recLines.length
         ? `## New programmes matching the join policy\n${recLines.join('\n')}\n\nJoin via the [Advertiser Directory](https://ui.awin.com/awin/affiliate/${PUBLISHER_ID}/navigation/merchants) (search by name).`
         : '';
+    const inviteSection = invitePendingLines.length
+      ? `## Pending AWIN Invitations (Brand-Safe Shortlist)\n${invitePendingLines.join('\n')}`
+      : '';
     const body = [
       `AWIN join-queue digest — ${now.slice(0, 10)} (publisher ${PUBLISHER_ID})`,
       '',
       events.length ? `## Relationship changes\n${events.join('\n')}` : '',
+      inviteSection,
       recSection,
       coverage.section,
       '',
@@ -423,7 +485,13 @@ async function githubIssue(title, body) {
   } else {
     console.log('[awin-sync] nothing actionable — no digest.');
   }
-})().catch((e) => {
-  console.error(`[awin-sync] FAILED: ${e.message}`);
-  process.exit(1);
-});
+}
+
+if (IS_MAIN) {
+  runMain().catch((e) => {
+    console.error(`[awin-sync] FAILED: ${e.message}`);
+    process.exit(1);
+  });
+}
+
+module.exports = { policy, BLOCKED_PROGRAMME_IDS, estimateProgrammeEconomics };
