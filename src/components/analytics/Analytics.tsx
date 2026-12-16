@@ -90,7 +90,7 @@ function retrieveGaIds(): void {
 }
 
 /** Maps affiliate network name → the tertiary subid query param that network
- *  passes through to postbacks. The client_id|session_id pair rides in this
+ *  passes through to postbacks. The client_id_session_id pair rides in this
  *  field so the postback handler can forward conversions to GA4 via the
  *  Measurement Protocol. */
 const TERTIARY_SUBID_PARAM: Record<string, string> = {
@@ -113,7 +113,7 @@ function decorateUrlWithGaIds(
     const param = TERTIARY_SUBID_PARAM[affiliateNetwork];
     if (!param) return href;
     const url = new URL(href);
-    const val = sessionId ? `${clientId}|${sessionId}` : clientId;
+    const val = sessionId ? `${clientId}_${sessionId}` : clientId;
     url.searchParams.set(param, val);
     return url.toString();
   } catch {

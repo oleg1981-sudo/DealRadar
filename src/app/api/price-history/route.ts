@@ -11,8 +11,8 @@ export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
   const productId = req.nextUrl.searchParams.get('productId') ?? '';
-  // provider-prefixed ids like "awin:12345" — reject junk before it hits the DB
-  if (!/^[a-z0-9]+:[\w.-]{1,64}$/i.test(productId)) {
+  // provider-prefixed ids like "awin:12345" or "awin:DE:adv127459:46139558297731"
+  if (!/^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(productId)) {
     return NextResponse.json({ error: 'bad_product_id' }, { status: 400 });
   }
 

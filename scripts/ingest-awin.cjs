@@ -30,7 +30,11 @@ const { normalizeEnhancedRow } = require('./lib/enhanced-feed.cjs');
 const { makeAttrCollector, FillRates } = require('./lib/feed-attrs.cjs');
 const { normalizeBrand } = require('./lib/brand-normalize.cjs');
 const { repairMojibake } = require('./lib/text-encoding.cjs');
-const { classifyCategory } = require('./lib/awin-category.cjs');
+const { classifyCategory, advertiserCategory, nameOverrideCategory } = require('./lib/awin-category.cjs');
+
+const IS_MAIN = require.main === module;
+const HIGH_EV_LEGACY_ALLOWLIST = new Set(['19810', '44051', '125816', '128051']);
+const HIGH_EV_ZERO_CAP = 500;
 
 // ── args & env ───────────────────────────────────────────────────────────────
 const args = process.argv.slice(2);
@@ -65,11 +69,7 @@ const EXTRA_MARKET_LANGUAGES = new Set(opt('--extra-languages', 'English').split
 const LEGACY_FEED_CAP = parseInt(opt('--legacy-cap', '0'), 10) || 0;
 
 loadEnvLocal();
-const FEED_URL = process.env.AWIN_FEED_URL;
-if (!FEED_URL) {
-  console.error('AWIN_FEED_URL is not set. Put the AWIN datafeed download URL in .env.local or the environment.');
-  process.exit(1);
-}
+const FEED_URL = process.env.AWIN_FEED_URL || '';
 // Tolerate a SUPABASE_URL secret that's missing the scheme or has a trailing slash.
 function normalizeBaseUrl(u) {
   u = (u || '').trim();
@@ -170,7 +170,7 @@ function reportUncategorised({ failRatio = 0.5, minRows = 3 } = {}) {
 
 // ── normalise one CSV row → a `deals` table row (snake_case), or null to skip ──
 const num = (v) => { v = (v || '').trim(); if (!v) return null; const f = parseFloat(v); return Number.isFinite(f) ? f : null; };
-function normalizeRow(g, collectAttrs) {
+function normalizeRow(g, collectAttrs, { allowZeroDiscount = false } = {}) {
   if (g('in_stock').trim() !== '1') return null;            // only buyable items
   if (isPrescriptionOnly(g('product_name'), g('description'))) return null; // Rx not advertisable
   const currency = (g('currency') || 'EUR').trim().toUpperCase();
@@ -181,10 +181,13 @@ function normalizeRow(g, collectAttrs) {
   const oldPrice = num(g('product_price_old'));
   // A "deal" needs a genuine higher original price. AWIN's `saving`/
   // `savings_percent` columns are empty in this feed, so derive it ourselves.
-  const original = (rrp !== null && rrp > sale) ? rrp : ((oldPrice !== null && oldPrice > sale) ? oldPrice : null);
-  if (sale === null || original === null) return null;
-  const discountPercent = Math.round(((original - sale) / original) * 100);
-  if (discountPercent <= 0) return null;
+  const rawOriginal = (rrp !== null && rrp > sale) ? rrp : ((oldPrice !== null && oldPrice > sale) ? oldPrice : null);
+  if (sale === null || sale <= 0) return null;
+  const allowZero = allowZeroDiscount && rawOriginal === null && sale >= 80;
+  const original = allowZero ? sale : rawOriginal;
+  if (original === null) return null;
+  const discountPercent = allowZero ? 0 : Math.round(((original - sale) / original) * 100);
+  if (!allowZero && discountPercent <= 0) return null;
 
   const awId = g('aw_product_id').trim();
   const deepLink = g('aw_deep_link').trim();
@@ -366,11 +369,11 @@ const LEGACY_FID_COLUMNS = [
  * feed list is unreachable or the api key can't be derived — the combined cid
  * ingest must never fail because of this.
  */
-async function runFeedListFeeds(counters) {
-  const key = (FEED_URL.match(/\/apikey\/([0-9a-f]+)/i) || [])[1];
+async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fetchText, ingestFn = ingest } = {}) {
+  const key = (feedUrl.match(/\/apikey\/([0-9a-f]+)/i) || [])[1];
   if (!key) { console.log('[awin] feed-list pass: cannot derive feed api key from AWIN_FEED_URL — skipped'); return null; }
   const listUrl = `https://ui.awin.com/productdata-darwin-download/publisher/${PUBLISHER_ID}/${key}/1/feedList`;
-  const feeds = parseCsvString(await fetchText(listUrl));
+  const feeds = parseCsvString(await fetchTextFn(listUrl));
   const activeLang = feeds.filter((f) =>
     f['Membership Status'] === 'active' &&
     (f['Language'] === ENHANCED_LANGUAGE ||
@@ -384,9 +387,8 @@ async function runFeedListFeeds(counters) {
   // legacy feed was 2 months stale when v2 shipped).
   const selected = activeLang.filter((f) =>
     f['Datafeed Format'] === 'Google' ? !!f['URL'] : !googleAdv.has(f['Advertiser ID']));
-  // Every advertiser consumed per-fid is excluded from the combined cid pass so
-  // the two acquisition paths can never double-publish one advertiser.
-  const advertiserIds = new Set(selected.map((f) => f['Advertiser ID']));
+  // Only successfully ingested per-fid advertisers exclude the combined cid pass.
+  const advertiserIds = new Set();
 
   const rows = [];
   const enhancedRows = [];
@@ -414,7 +416,7 @@ async function runFeedListFeeds(counters) {
     let scanned2 = 0, kept2 = 0;
     const feedRows2 = []; // legacy rows buffer per feed (capped below)
     try {
-      await ingest(url,
+      await ingestFn(url,
         (header) => {
           const names = header.map((name) => name.replace(/^\uFEFF/, ''));
           idx2 = Object.fromEntries(names.map((name, i) => [name, i]));
@@ -437,7 +439,7 @@ async function runFeedListFeeds(counters) {
           } else {
             const mid = g('merchant_id').trim() || f['Advertiser ID'];
             legacyScannedById.set(mid, (legacyScannedById.get(mid) || 0) + 1);
-            const row = normalizeRow(g, collect2);
+            const row = normalizeRow(g, collect2, { allowZeroDiscount: HIGH_EV_LEGACY_ALLOWLIST.has(String(mid)) });
             if (!row) return;
             kept2++;
             if (fillRates) fillRates.row(advId2);
@@ -446,10 +448,20 @@ async function runFeedListFeeds(counters) {
           }
         });
       let taken = feedRows2;
-      if (!isGoogle && LEGACY_FEED_CAP && feedRows2.length > LEGACY_FEED_CAP) {
-        // Highest discounts win the cap — the deal-site lens on a mega-feed.
-        taken = [...feedRows2].sort((a, b) => b.discount_percent - a.discount_percent).slice(0, LEGACY_FEED_CAP);
+      if (!isGoogle) {
+        const discounted = [];
+        const allowlistedZero = [];
+        for (const r of feedRows2) {
+          if (r.discount_percent > 0) discounted.push(r);
+          else if (allowlistedZero.length < HIGH_EV_ZERO_CAP) allowlistedZero.push(r);
+        }
+        taken = [...discounted, ...allowlistedZero];
+        if (LEGACY_FEED_CAP && taken.length > LEGACY_FEED_CAP) {
+          // Highest discounts win the cap — the deal-site lens on a mega-feed.
+          taken = [...taken].sort((a, b) => b.discount_percent - a.discount_percent).slice(0, LEGACY_FEED_CAP);
+        }
       }
+      advertiserIds.add(f['Advertiser ID']);
       for (const row of taken) {
         rows.push(row);
         counters.byCategory.set(row.category, (counters.byCategory.get(row.category) || 0) + 1);
@@ -537,11 +549,12 @@ async function upsertBatch(rows) {
  * preservation: it is never a key in the upsert payload, and PostgREST
  * merge-duplicates only touches payload columns.
  */
-async function fetchExistingPrices() {
+async function fetchExistingPrices({ supaUrl = SUPABASE_URL, key = KEY, fetchFn = fetch } = {}) {
   const out = new Map();
+  const headers = (extra) => ({ apikey: key, Authorization: `Bearer ${key}`, ...extra });
   for (let from = 0; ; from += 1000) {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/deals?source=eq.awin&select=product_id,sale_price,original_price,discount_percent,gallery`,
-      { headers: supaHeaders({ Range: `${from}-${from + 999}` }) });
+    const res = await fetchFn(`${supaUrl}/rest/v1/deals?source=eq.awin&select=product_id,sale_price,original_price,discount_percent,gallery&order=product_id.asc`,
+      { headers: headers({ Range: `${from}-${from + 999}` }) });
     if (!res.ok) throw new Error(`read existing failed: HTTP ${res.status} ${await res.text()}`);
     const rows = await res.json();
     for (const r of rows) out.set(r.product_id, { sale_price: Number(r.sale_price), original_price: Number(r.original_price), discount_percent: Number(r.discount_percent), gallery: Array.isArray(r.gallery) ? r.gallery : null });
@@ -551,13 +564,22 @@ async function fetchExistingPrices() {
 }
 
 // ── main ───────────────────────────────────────────────────────────────────────
-(async () => {
+if (IS_MAIN) {
+  if (!FEED_URL) {
+    console.error('AWIN_FEED_URL is not set. Put the AWIN datafeed download URL in .env.local or the environment.');
+    process.exit(1);
+  }
+  main().catch((e) => { console.error('\n[awin] FAILED:', e.message); process.exit(1); });
+}
+
+async function main() {
   let idx = null;
   let mainCollect = null;
   const fillRates = new FillRates();
   let scanned = 0, kept = 0, upserted = 0;
   const byCategory = new Map(), byMerchant = new Map();
   const legacyScannedById = new Map(); // merchant_id → rows seen in the cid feed (pre-gate)
+  const cidAllowlistZeroCounts = new Map();
   const samples = [];
   let batch = [];
   const t0 = Date.now();
@@ -589,8 +611,12 @@ async function fetchExistingPrices() {
       // non-deals) from "absent from the feed entirely" (a genuine gap).
       const scanMid = g('merchant_id').trim();
       if (scanMid) legacyScannedById.set(scanMid, (legacyScannedById.get(scanMid) || 0) + 1);
-      const deal = normalizeRow(g, mainCollect);
+      const allowZeroCid = HIGH_EV_LEGACY_ALLOWLIST.has(scanMid) && (cidAllowlistZeroCounts.get(scanMid) || 0) < HIGH_EV_ZERO_CAP;
+      const deal = normalizeRow(g, mainCollect, { allowZeroDiscount: allowZeroCid });
       if (!deal) return;
+      if (deal.discount_percent <= 0 && scanMid) {
+        cidAllowlistZeroCounts.set(scanMid, (cidAllowlistZeroCounts.get(scanMid) || 0) + 1);
+      }
       kept++;
       fillRates.row('cid');
       byCategory.set(deal.category, (byCategory.get(deal.category) || 0) + 1);
@@ -613,7 +639,7 @@ async function fetchExistingPrices() {
   let feedListPass = null;
   if (ENHANCED && !LIMIT) {
     try { feedListPass = await runFeedListFeeds({ byCategory, byMerchant, fillRates }); }
-    catch (e) { console.warn('[awin] feed-list pass FAILED (cid ingest unaffected):', e.message); }
+    catch (e) { console.error('::error::[awin] feed-list pass FAILED (cid ingest unaffected):', e.message); }
   }
   let excludedLegacy = 0;
   if (feedListPass) {
@@ -672,11 +698,10 @@ async function fetchExistingPrices() {
     // discount (it un-hides + sets prices itself). Existing rows never get a
     // `hidden` key here, so promotion/demotion stays verifier-owned.
     // Separate flushes: PostgREST needs uniform keys per request.
-    const enhancedIds = new Set(enhancedRows.map((r) => r.product_id));
     const updates = [];
     const hiddenNew = [];
     for (const d of all) {
-      if (enhancedIds.has(d.product_id) && !existing.has(d.product_id) && d.discount_percent <= 0) {
+      if (!existing.has(d.product_id) && d.discount_percent <= 0) {
         hiddenNew.push({ ...d, hidden: true });
       } else {
         updates.push(d);
@@ -811,7 +836,15 @@ async function fetchExistingPrices() {
   if (DO_UPSERT) {
     await recordFeedBytes(feedBytes, { scanned, kept, upserted });
   }
-})().catch((e) => { console.error('\n[awin] FAILED:', e.message); process.exit(1); });
+}
+
+module.exports = {
+  runFeedListFeeds,
+  fetchExistingPrices,
+  normalizeRow,
+  HIGH_EV_LEGACY_ALLOWLIST,
+  HIGH_EV_ZERO_CAP,
+};
 
 // ── tiny .env.local loader (no dependency) ─────────────────────────────────────
 function loadEnvLocal() {

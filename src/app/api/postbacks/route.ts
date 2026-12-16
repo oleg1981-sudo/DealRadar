@@ -287,10 +287,11 @@ function forwardToMeasurementProtocol(
   const apiSecret = process.env.GA_MEASUREMENT_PROTOCOL_API_KEY;
   if (!apiSecret) return;
 
-  const parts = subid3.split('|');
-  const clientId = parts[0];
+  const sep = subid3.indexOf('|') >= 0 ? '|' : '_';
+  const sepIdx = subid3.indexOf(sep);
+  const clientId = sepIdx >= 0 ? subid3.slice(0, sepIdx) : subid3;
   if (!clientId) return;
-  const sessionId = parts[1] || undefined;
+  const sessionId = sepIdx >= 0 ? (subid3.slice(sepIdx + 1) || undefined) : undefined;
 
   const payload: Record<string, unknown> = {
     client_id: clientId,

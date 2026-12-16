@@ -58,4 +58,9 @@ describe('decidePromotion', () => {
     const dup = [...series([100, 100, 100]), ...series([100, 100, 100])];
     expect(decidePromotion(80, dup)).toBeNull();
   });
+
+  it('never promotes an upward price bounce after a deeper drop (both pre- and post-snapshot)', () => {
+    expect(decidePromotion(149.99, series([299, 299, 299, 129, 129, 129]))).toBeNull();
+    expect(decidePromotion(149.99, series([299, 299, 299, 129, 129, 129, 149.99]))).toBeNull();
+  });
 });

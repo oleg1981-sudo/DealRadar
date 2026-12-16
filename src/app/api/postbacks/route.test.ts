@@ -369,6 +369,28 @@ describe('GA4 Measurement Protocol forwarding', () => {
     expect(body.events[0].params.session_id).toBe('session123');
   });
 
+  it('supports underscore-delimited clickref3 without AWIN-disallowed pipe characters', async () => {
+    process.env.GA_MEASUREMENT_PROTOCOL_API_KEY = 'test-mp-secret';
+    const clickref = buildSubId('DE', 'electronics', 'awin:DE:88888');
+    const res = await POST(
+      signedPostReq({
+        transaction_id: 'tx-mp-underscore',
+        network: 'awin',
+        commission_earned: 4.25,
+        status: 'approved',
+        clickref,
+        clickref3: 'GA1.1.123456789.1720000000_session456',
+      }),
+    );
+    expect(res.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(opts.body as string);
+    expect(body.client_id).toBe('GA1.1.123456789.1720000000');
+    expect(body.events[0].params.session_id).toBe('session456');
+  });
+
   it('does NOT fire MP for a pending postback (only approved/paid trigger it)', async () => {
     process.env.GA_MEASUREMENT_PROTOCOL_API_KEY = 'test-mp-secret';
     const clickref = buildSubId('DE', 'electronics', 'awin:DE:11111');

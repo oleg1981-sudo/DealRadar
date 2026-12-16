@@ -61,6 +61,15 @@ function decidePromotion(currentPrice, series, { dropPct = DROP_PCT, minDays = M
     if (Number.isFinite(v) && v > 0) byDay.set(s.day, v);
   }
   if (byDay.size < minDays) return null;
+  const sortedDays = [...byDay.keys()].sort();
+  const prices = sortedDays.map((d) => byDay.get(d));
+  const lastRecorded = prices[prices.length - 1];
+  // Never promote a strict price increase over the latest recorded snapshot or
+  // the last prior price before a flat run at currentPrice (blocks bounces like 299 -> 129 -> 149.99).
+  if (currentPrice > lastRecorded) return null;
+  let i = prices.length - 1;
+  while (i >= 0 && Math.abs(prices[i] - currentPrice) < 0.005) i--;
+  if (i >= 0 && currentPrice > prices[i]) return null;
   // Highest price observed on ≥ sustainDays distinct days.
   const dayCounts = new Map();
   for (const v of byDay.values()) dayCounts.set(v, (dayCounts.get(v) || 0) + 1);
