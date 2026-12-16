@@ -27,7 +27,8 @@
     "books": "Boeken",
     "travel": "Reizen",
     "pets": "Huisdieren",
-    "health": "Gezondheid"
+    "health": "Gezondheid",
+    "categoryDescription": "Geverifieerde deals in {category} met echte 90-daagse prijsgeschiedenis en transparante kortingen op DealRadar."
   },
   "travelDeal": {
     "heading": "Cruises & pakketreizen",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Deze deal is niet meer beschikbaar.",
     "attrsTitle": "Productkenmerken",
     "shippingTitle": "Verzending & levering",
-    "ratingTitle": "Beoordeling"
+    "ratingTitle": "Beoordeling",
+    "relatedDeals": "Meer deals in {category}",
+    "similarActiveDeals": "Vergelijkbare actieve deals"
   },
   "alert": {
     "button": "Ontvang beste-prijsmelding",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Colofon (Impressum)",
-    "infoLine": "Informatie conform § 5 TMG / Europese e-commercerichtlijn:",
+    "infoLine": "Informatie conform § 5 DDG / Europese e-commercerichtlijn:",
     "representedByLabel": "Vertegenwoordigd door",
     "representedBy": "Directie",
     "contactLabel": "Contact",
+    "phoneLabel": "Telefoon / direct contact",
+    "registerLabel": "Handelsregister",
     "vatLabel": "Btw-nummer",
-    "disputeTitle": "Onlinegeschillenbeslechting",
-    "disputeBody": "De Europese Commissie biedt een platform voor onlinegeschillenbeslechting (ODR): <link>https://ec.europa.eu/consumers/odr</link>. Wij zijn niet verplicht en niet bereid om deel te nemen aan geschillenbeslechtingsprocedures voor een geschillencommissie voor consumenten."
+    "mstvLabel": "Verantwoordelijk voor redactionele inhoud (§ 18 lid 2 MStV)",
+    "pendingNotice": "De wettelijke bedrijfsgegevens worden momenteel bijgewerkt en zijn tijdelijk niet beschikbaar.",
+    "disputeTitle": "Consumentengeschillenbeslechting",
+    "disputeBody": "Wij zijn niet verplicht en niet bereid om deel te nemen aan geschillenbeslechtingsprocedures voor een geschillencommissie voor consumenten."
   },
   "privacy": {
     "title": "Privacybeleid",

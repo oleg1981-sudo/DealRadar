@@ -27,7 +27,8 @@
     "books": "Kirjat",
     "travel": "Matkailu",
     "pets": "Lemmikit",
-    "health": "Terveys"
+    "health": "Terveys",
+    "categoryDescription": "Todennetut {category}-tarjoukset aidolla 90 päivän hintahistorialla ja selkeillä alennuksilla DealRadarissa."
   },
   "travelDeal": {
     "heading": "Risteilyt & pakettimatkat",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Tämä tarjous ei ole enää saatavilla.",
     "attrsTitle": "Tuotteen ominaisuudet",
     "shippingTitle": "Toimitus",
-    "ratingTitle": "Arvosana"
+    "ratingTitle": "Arvosana",
+    "relatedDeals": "Lisää {category}-tarjouksia",
+    "similarActiveDeals": "Samankaltaisia saatavilla olevia tarjouksia"
   },
   "alert": {
     "button": "Saa ilmoitus parhaasta hinnasta",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Oikeudelliset tiedot (Impressum)",
-    "infoLine": "Tiedot TMG:n 5 §:n / EU:n sähköisen kaupankäynnin direktiivin mukaisesti:",
+    "infoLine": "Tiedot DDG:n 5 §:n / EU:n sähköisen kaupankäynnin direktiivin mukaisesti:",
     "representedByLabel": "Edustaja",
     "representedBy": "Hallitus",
     "contactLabel": "Yhteystiedot",
+    "phoneLabel": "Puhelin / suora yhteys",
+    "registerLabel": "Kaupparekisteri",
     "vatLabel": "ALV-tunnus",
-    "disputeTitle": "Verkkovälitteinen riidanratkaisu",
-    "disputeBody": "Euroopan komissio tarjoaa verkkovälitteisen riidanratkaisun (ODR) alustan: <link>https://ec.europa.eu/consumers/odr</link>. Emme ole velvollisia emmekä halukkaita osallistumaan kuluttajariitalautakunnan riidanratkaisumenettelyihin."
+    "mstvLabel": "Toimituksellisesta sisällöstä vastaava (§ 18 mom. 2 MStV)",
+    "pendingNotice": "Lakisääteisiä ylläpitäjätietoja päivitetään parhaillaan, eivätkä ne ole tilapäisesti saatavilla.",
+    "disputeTitle": "Kuluttajariitojen ratkaisu",
+    "disputeBody": "Emme ole velvollisia emmekä halukkaita osallistumaan kuluttajariitalautakunnan riidanratkaisumenettelyihin."
   },
   "privacy": {
     "title": "Tietosuojaseloste",

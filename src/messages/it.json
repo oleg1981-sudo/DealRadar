@@ -27,7 +27,8 @@
     "books": "Libri",
     "travel": "Viaggi",
     "pets": "Animali",
-    "health": "Salute"
+    "health": "Salute",
+    "categoryDescription": "Offerte verificate nella categoria {category} con storico prezzi reale a 90 giorni e sconti trasparenti su DealRadar."
   },
   "travelDeal": {
     "heading": "Crociere e vacanze pacchetto",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Questa offerta non è più disponibile.",
     "attrsTitle": "Caratteristiche del prodotto",
     "shippingTitle": "Spedizione e consegna",
-    "ratingTitle": "Valutazione"
+    "ratingTitle": "Valutazione",
+    "relatedDeals": "Altre offerte {category}",
+    "similarActiveDeals": "Offerte simili disponibili ora"
   },
   "alert": {
     "button": "Ricevi avviso sul prezzo migliore",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Note legali (Impressum)",
-    "infoLine": "Informazioni ai sensi del § 5 TMG / della Direttiva europea sul commercio elettronico:",
+    "infoLine": "Informazioni ai sensi del § 5 DDG / della Direttiva europea sul commercio elettronico:",
     "representedByLabel": "Rappresentata da",
     "representedBy": "Consiglio di amministrazione",
     "contactLabel": "Contatto",
+    "phoneLabel": "Telefono / contatto diretto",
+    "registerLabel": "Registro delle imprese",
     "vatLabel": "Partita IVA",
-    "disputeTitle": "Risoluzione delle controversie online",
-    "disputeBody": "La Commissione europea mette a disposizione una piattaforma per la risoluzione delle controversie online (ODR): <link>https://ec.europa.eu/consumers/odr</link>. Non siamo né obbligati né disposti a partecipare a procedure di risoluzione delle controversie dinanzi a un organismo di conciliazione per i consumatori."
+    "mstvLabel": "Responsabile dei contenuti editoriali (§ 18 par. 2 MStV)",
+    "pendingNotice": "I dati legali del gestore sono attualmente in fase di aggiornamento e temporaneamente non disponibili.",
+    "disputeTitle": "Risoluzione delle controversie dei consumatori",
+    "disputeBody": "Non siamo né obbligati né disposti a partecipare a procedure di risoluzione delle controversie dinanzi a un organismo di conciliazione per i consumatori."
   },
   "privacy": {
     "title": "Informativa sulla privacy",

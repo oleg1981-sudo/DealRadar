@@ -27,7 +27,8 @@
     "books": "Books",
     "travel": "Travel",
     "pets": "Pets",
-    "health": "Health"
+    "health": "Health",
+    "categoryDescription": "Verified {category} deals with real 90-day price history and transparent discounts on DealRadar."
   },
   "travelDeal": {
     "heading": "Cruises & Travel Packages",
@@ -83,7 +84,9 @@
     "dealUnavailable": "This deal is no longer available.",
     "attrsTitle": "Product attributes",
     "shippingTitle": "Shipping & delivery",
-    "ratingTitle": "Rating"
+    "ratingTitle": "Rating",
+    "relatedDeals": "More {category} deals",
+    "similarActiveDeals": "Similar deals available now"
   },
   "alert": {
     "button": "Receive best price alert",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Imprint (Impressum)",
-    "infoLine": "Information according to § 5 TMG / European E-Commerce Directive:",
+    "infoLine": "Information according to § 5 DDG / European E-Commerce Directive:",
     "representedByLabel": "Represented by",
     "representedBy": "Management Board",
     "contactLabel": "Contact",
+    "phoneLabel": "Phone / Direct contact",
+    "registerLabel": "Commercial register",
     "vatLabel": "VAT ID",
-    "disputeTitle": "Online dispute resolution",
-    "disputeBody": "The European Commission provides a platform for online dispute resolution (ODR): <link>https://ec.europa.eu/consumers/odr</link>. We are neither obliged nor willing to participate in dispute-resolution proceedings before a consumer arbitration board."
+    "mstvLabel": "Responsible for editorial content (§ 18 Abs. 2 MStV)",
+    "pendingNotice": "Legal operator details are currently being updated and are temporarily unavailable.",
+    "disputeTitle": "Consumer dispute resolution",
+    "disputeBody": "We are neither obliged nor willing to participate in dispute-resolution proceedings before a consumer arbitration board."
   },
   "privacy": {
     "title": "Privacy Policy",

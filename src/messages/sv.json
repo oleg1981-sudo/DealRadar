@@ -27,7 +27,8 @@
     "books": "Böcker",
     "travel": "Resor",
     "pets": "Husdjur",
-    "health": "Hälsa"
+    "health": "Hälsa",
+    "categoryDescription": "Verifierade erbjudanden inom {category} med riktig 90-dagars prishistorik och transparenta rabatter på DealRadar."
   },
   "travelDeal": {
     "heading": "Kryssningar & paketresor",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Det här erbjudandet är inte längre tillgängligt.",
     "attrsTitle": "Produktegenskaper",
     "shippingTitle": "Frakt & leverans",
-    "ratingTitle": "Betyg"
+    "ratingTitle": "Betyg",
+    "relatedDeals": "Fler erbjudanden inom {category}",
+    "similarActiveDeals": "Liknande tillgängliga erbjudanden"
   },
   "alert": {
     "button": "Få prisbevakning",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Imprint (Impressum)",
-    "infoLine": "Information enligt § 5 TMG / EU:s e-handelsdirektiv:",
+    "infoLine": "Information enligt § 5 DDG / EU:s e-handelsdirektiv:",
     "representedByLabel": "Företrätt av",
     "representedBy": "Företagsledningen",
     "contactLabel": "Kontakt",
+    "phoneLabel": "Telefon / direktkontakt",
+    "registerLabel": "Handelsregister",
     "vatLabel": "Momsregistreringsnummer",
-    "disputeTitle": "Tvistlösning online",
-    "disputeBody": "Europeiska kommissionen tillhandahåller en plattform för tvistlösning online (ODR): <link>https://ec.europa.eu/consumers/odr</link>. Vi är varken skyldiga eller villiga att delta i tvistlösningsförfaranden inför en konsumenttvistnämnd."
+    "mstvLabel": "Ansvarig för redaktionellt innehåll (§ 18 st. 2 MStV)",
+    "pendingNotice": "Webbplatsens lagstadgade operatörsuppgifter uppdateras för närvarande och är tillfälligt otillgängliga.",
+    "disputeTitle": "Konsumenttvistlösning",
+    "disputeBody": "Vi är varken skyldiga eller villiga att delta i tvistlösningsförfaranden inför en konsumenttvistnämnd."
   },
   "privacy": {
     "title": "Integritetspolicy",

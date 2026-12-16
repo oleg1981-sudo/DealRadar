@@ -27,7 +27,8 @@
     "books": "Cărți",
     "travel": "Călătorii",
     "pets": "Animale de companie",
-    "health": "Sănătate"
+    "health": "Sănătate",
+    "categoryDescription": "Oferte verificate din categoria {category} cu istoric real al prețurilor pe 90 de zile și reduceri transparente pe DealRadar."
   },
   "travelDeal": {
     "heading": "Croaziere și vacanțe la pachet",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Această ofertă nu mai este disponibilă.",
     "attrsTitle": "Caracteristicile produsului",
     "shippingTitle": "Expediere și livrare",
-    "ratingTitle": "Evaluare"
+    "ratingTitle": "Evaluare",
+    "relatedDeals": "Mai multe oferte din {category}",
+    "similarActiveDeals": "Oferte similare disponibile acum"
   },
   "alert": {
     "button": "Primește alertă de preț",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Informații legale (Impressum)",
-    "infoLine": "Informații conform § 5 TMG / Directivei europene privind comerțul electronic:",
+    "infoLine": "Informații conform § 5 DDG / Directivei europene privind comerțul electronic:",
     "representedByLabel": "Reprezentat de",
     "representedBy": "Consiliul de administrație",
     "contactLabel": "Contact",
+    "phoneLabel": "Telefon / contact direct",
+    "registerLabel": "Registrul comerțului",
     "vatLabel": "Cod TVA",
-    "disputeTitle": "Soluționarea online a litigiilor",
-    "disputeBody": "Comisia Europeană pune la dispoziție o platformă pentru soluționarea online a litigiilor (SOL): <link>https://ec.europa.eu/consumers/odr</link>. Nu suntem obligați și nici dispuși să participăm la proceduri de soluționare a litigiilor în fața unui organism de arbitraj pentru consumatori."
+    "mstvLabel": "Responsabil pentru conținutul editorial (§ 18 alin. 2 MStV)",
+    "pendingNotice": "Datele legale ale operatorului sunt în curs de actualizare și temporar indisponibile.",
+    "disputeTitle": "Soluționarea litigiilor de consum",
+    "disputeBody": "Nu suntem obligați și nici dispuși să participăm la proceduri de soluționare a litigiilor în fața unui organism de arbitraj pentru consumatori."
   },
   "privacy": {
     "title": "Politica de confidențialitate",

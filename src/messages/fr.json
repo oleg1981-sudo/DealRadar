@@ -27,7 +27,8 @@
     "books": "Livres",
     "travel": "Voyage",
     "pets": "Animaux",
-    "health": "Santé"
+    "health": "Santé",
+    "categoryDescription": "Offres vérifiées dans la catégorie {category} avec historique des prix sur 90 jours et remises transparentes sur DealRadar."
   },
   "travelDeal": {
     "heading": "Croisières et séjours organisés",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Cette offre n'est plus disponible.",
     "attrsTitle": "Caractéristiques du produit",
     "shippingTitle": "Expédition et livraison",
-    "ratingTitle": "Note"
+    "ratingTitle": "Note",
+    "relatedDeals": "Plus d'offres {category}",
+    "similarActiveDeals": "Offres similaires disponibles maintenant"
   },
   "alert": {
     "button": "Recevoir une alerte de prix",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Mentions légales (Impressum)",
-    "infoLine": "Informations conformément au § 5 TMG / à la directive européenne sur le commerce électronique :",
+    "infoLine": "Informations conformément au § 5 DDG / à la directive européenne sur le commerce électronique :",
     "representedByLabel": "Représenté par",
     "representedBy": "Le directoire",
     "contactLabel": "Contact",
+    "phoneLabel": "Téléphone / contact direct",
+    "registerLabel": "Registre du commerce",
     "vatLabel": "Numéro de TVA",
-    "disputeTitle": "Règlement en ligne des litiges",
-    "disputeBody": "La Commission européenne met à disposition une plateforme de règlement en ligne des litiges (RLL) : <link>https://ec.europa.eu/consumers/odr</link>. Nous ne sommes ni tenus ni disposés à participer à une procédure de règlement des litiges devant un organe de médiation des consommateurs."
+    "mstvLabel": "Responsable du contenu éditorial (§ 18 al. 2 MStV)",
+    "pendingNotice": "Les mentions légales de l'opérateur sont en cours de mise à jour et temporairement indisponibles.",
+    "disputeTitle": "Médiation de la consommation",
+    "disputeBody": "Nous ne sommes ni tenus ni disposés à participer à une procédure de règlement des litiges devant un organe de médiation des consommateurs."
   },
   "privacy": {
     "title": "Politique de confidentialité",

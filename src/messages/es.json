@@ -27,7 +27,8 @@
     "books": "Libros",
     "travel": "Viajes",
     "pets": "Mascotas",
-    "health": "Salud"
+    "health": "Salud",
+    "categoryDescription": "Ofertas verificadas de {category} con historial real de precios de 90 días y descuentos transparentes en DealRadar."
   },
   "travelDeal": {
     "heading": "Cruceros y viajes organizados",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Esta oferta ya no está disponible.",
     "attrsTitle": "Características del producto",
     "shippingTitle": "Envío y entrega",
-    "ratingTitle": "Valoración"
+    "ratingTitle": "Valoración",
+    "relatedDeals": "Más ofertas de {category}",
+    "similarActiveDeals": "Ofertas similares disponibles ahora"
   },
   "alert": {
     "button": "Recibir alerta del mejor precio",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Aviso legal (Impressum)",
-    "infoLine": "Información de conformidad con el § 5 de la TMG / Directiva europea sobre comercio electrónico:",
+    "infoLine": "Información de conformidad con el § 5 de la DDG / Directiva europea sobre comercio electrónico:",
     "representedByLabel": "Representado por",
     "representedBy": "Consejo de Administración",
     "contactLabel": "Contacto",
+    "phoneLabel": "Teléfono / contacto directo",
+    "registerLabel": "Registro mercantil",
     "vatLabel": "NIF-IVA",
-    "disputeTitle": "Resolución de litigios en línea",
-    "disputeBody": "La Comisión Europea proporciona una plataforma para la resolución de litigios en línea (RLL): <link>https://ec.europa.eu/consumers/odr</link>. No estamos obligados ni dispuestos a participar en procedimientos de resolución de litigios ante una junta arbitral de consumo."
+    "mstvLabel": "Responsable del contenido editorial (§ 18 apdo. 2 MStV)",
+    "pendingNotice": "Los datos legales del operador se están actualizando actualmente y no están disponibles temporalmente.",
+    "disputeTitle": "Resolución de litigios de consumo",
+    "disputeBody": "No estamos obligados ni dispuestos a participar en procedimientos de resolución de litigios ante una junta arbitral de consumo."
   },
   "privacy": {
     "title": "Política de privacidad",

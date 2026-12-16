@@ -27,7 +27,8 @@
     "books": "Bücher",
     "travel": "Reisen",
     "pets": "Haustiere",
-    "health": "Gesundheit"
+    "health": "Gesundheit",
+    "categoryDescription": "Geprüfte {category}-Angebote mit echtem 90-Tage-Preisverlauf und transparenten Rabatten auf DealRadar."
   },
   "travelDeal": {
     "heading": "Kreuzfahrten & Pauschalreisen",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Dieses Angebot ist nicht mehr verfügbar.",
     "attrsTitle": "Produkteigenschaften",
     "shippingTitle": "Versand & Lieferung",
-    "ratingTitle": "Bewertung"
+    "ratingTitle": "Bewertung",
+    "relatedDeals": "Weitere {category}-Angebote",
+    "similarActiveDeals": "Ähnliche verfügbare Angebote"
   },
   "alert": {
     "button": "Preisalarm erhalten",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Impressum",
-    "infoLine": "Angaben gemäß § 5 TMG / Europäische E-Commerce-Richtlinie:",
+    "infoLine": "Angaben gemäß § 5 DDG / Europäische E-Commerce-Richtlinie:",
     "representedByLabel": "Vertreten durch",
     "representedBy": "Vorstand",
     "contactLabel": "Kontakt",
+    "phoneLabel": "Telefon / Direktkontakt",
+    "registerLabel": "Handelsregister",
     "vatLabel": "USt-IdNr.",
-    "disputeTitle": "Online-Streitbeilegung",
-    "disputeBody": "Die Europäische Kommission stellt eine Plattform zur Online-Streitbeilegung (OS) bereit: <link>https://ec.europa.eu/consumers/odr</link>. Wir sind weder verpflichtet noch bereit, an Streitbeilegungsverfahren vor einer Verbraucherschlichtungsstelle teilzunehmen."
+    "mstvLabel": "Verantwortlich i. S. d. § 18 Abs. 2 MStV",
+    "pendingNotice": "Die gesetzlichen Anbieterangaben werden derzeit aktualisiert und sind vorübergehend nicht verfügbar.",
+    "disputeTitle": "Verbraucherstreitbeilegung",
+    "disputeBody": "Wir sind weder verpflichtet noch bereit, an Streitbeilegungsverfahren vor einer Verbraucherschlichtungsstelle teilzunehmen."
   },
   "privacy": {
     "title": "Datenschutzerklärung",

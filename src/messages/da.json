@@ -27,7 +27,8 @@
     "books": "Bøger",
     "travel": "Rejser",
     "pets": "Kæledyr",
-    "health": "Sundhed"
+    "health": "Sundhed",
+    "categoryDescription": "Verificerede tilbud i kategorien {category} med ægte 90-dages prishistorik og gennemskuelige rabatter på DealRadar."
   },
   "travelDeal": {
     "heading": "Krydstogter & pakkerejser",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Dette tilbud er ikke længere tilgængeligt.",
     "attrsTitle": "Produktegenskaber",
     "shippingTitle": "Forsendelse & levering",
-    "ratingTitle": "Bedømmelse"
+    "ratingTitle": "Bedømmelse",
+    "relatedDeals": "Flere tilbud inden for {category}",
+    "similarActiveDeals": "Lignende tilgængelige tilbud"
   },
   "alert": {
     "button": "Få besked om bedste pris",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Juridiske oplysninger (Impressum)",
-    "infoLine": "Oplysninger i henhold til § 5 TMG / det europæiske e-handelsdirektiv:",
+    "infoLine": "Oplysninger i henhold til § 5 DDG / det europæiske e-handelsdirektiv:",
     "representedByLabel": "Repræsenteret af",
     "representedBy": "Direktionen",
     "contactLabel": "Kontakt",
+    "phoneLabel": "Telefon / direkte kontakt",
+    "registerLabel": "Handelsregister",
     "vatLabel": "Momsnummer",
-    "disputeTitle": "Online tvistbilæggelse",
-    "disputeBody": "Europa-Kommissionen stiller en platform til rådighed for online tvistbilæggelse (OTB): <link>https://ec.europa.eu/consumers/odr</link>. Vi er hverken forpligtede til eller villige til at deltage i tvistbilæggelsesprocedurer ved et forbrugerklagenævn."
+    "mstvLabel": "Ansvarlig for redaktionelt indhold (§ 18 stk. 2 MStV)",
+    "pendingNotice": "De lovpligtige operatøroplysninger opdateres i øjeblikket og er midlertidigt utilgængelige.",
+    "disputeTitle": "Forbrugertvistbilæggelse",
+    "disputeBody": "Vi er hverken forpligtede til eller villige til at deltage i tvistbilæggelsesprocedurer ved et forbrugerklagenævn."
   },
   "privacy": {
     "title": "Privatlivspolitik",

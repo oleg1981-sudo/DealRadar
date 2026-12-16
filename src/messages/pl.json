@@ -27,7 +27,8 @@
     "books": "Książki",
     "travel": "Podróże",
     "pets": "Zwierzęta",
-    "health": "Zdrowie"
+    "health": "Zdrowie",
+    "categoryDescription": "Zweryfikowane okazje w kategorii {category} z rzeczywistą 90-dniową historią cen i przejrzystymi rabatami na DealRadar."
   },
   "travelDeal": {
     "heading": "Rejsy i wczasy zorganizowane",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Ta oferta nie jest już dostępna.",
     "attrsTitle": "Cechy produktu",
     "shippingTitle": "Wysyłka i dostawa",
-    "ratingTitle": "Ocena"
+    "ratingTitle": "Ocena",
+    "relatedDeals": "Więcej okazji: {category}",
+    "similarActiveDeals": "Podobne dostępne teraz oferty"
   },
   "alert": {
     "button": "Otrzymuj alert o najlepszej cenie",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Nota prawna (Impressum)",
-    "infoLine": "Informacje zgodnie z § 5 TMG / europejską dyrektywą o handlu elektronicznym:",
+    "infoLine": "Informacje zgodnie z § 5 DDG / europejską dyrektywą o handlu elektronicznym:",
     "representedByLabel": "Reprezentowany przez",
     "representedBy": "Zarząd",
     "contactLabel": "Kontakt",
+    "phoneLabel": "Telefon / kontakt bezpośredni",
+    "registerLabel": "Rejestr handlowy",
     "vatLabel": "Numer VAT",
-    "disputeTitle": "Internetowe rozstrzyganie sporów",
-    "disputeBody": "Komisja Europejska udostępnia platformę internetowego rozstrzygania sporów (ODR): <link>https://ec.europa.eu/consumers/odr</link>. Nie jesteśmy zobowiązani ani skłonni do udziału w postępowaniach w sprawie rozstrzygania sporów przed polubownym sądem konsumenckim."
+    "mstvLabel": "Osoba odpowiedzialna za treści redakcyjne (§ 18 ust. 2 MStV)",
+    "pendingNotice": "Dane prawne operatora są obecnie aktualizowane i tymczasowo niedostępne.",
+    "disputeTitle": "Pozasądowe rozstrzyganie sporów konsumenckich",
+    "disputeBody": "Nie jesteśmy zobowiązani ani skłonni do udziału w postępowaniach w sprawie rozstrzygania sporów przed polubownym sądem konsumenckim."
   },
   "privacy": {
     "title": "Polityka prywatności",

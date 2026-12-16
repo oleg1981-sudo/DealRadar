@@ -27,7 +27,8 @@
     "books": "Livros",
     "travel": "Viagens",
     "pets": "Animais",
-    "health": "Saúde"
+    "health": "Saúde",
+    "categoryDescription": "Ofertas verificadas de {category} com histórico real de preços de 90 dias e descontos transparentes na DealRadar."
   },
   "travelDeal": {
     "heading": "Cruzeiros e férias organizadas",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Esta oferta já não está disponível.",
     "attrsTitle": "Características do produto",
     "shippingTitle": "Envio e entrega",
-    "ratingTitle": "Avaliação"
+    "ratingTitle": "Avaliação",
+    "relatedDeals": "Mais ofertas de {category}",
+    "similarActiveDeals": "Ofertas semelhantes disponíveis agora"
   },
   "alert": {
     "button": "Receber alerta do melhor preço",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Informação legal (Impressum)",
-    "infoLine": "Informações nos termos do § 5.º da TMG / Diretiva Europeia do Comércio Eletrónico:",
+    "infoLine": "Informações nos termos do § 5.º da DDG / Diretiva Europeia do Comércio Eletrónico:",
     "representedByLabel": "Representada por",
     "representedBy": "Conselho de Administração",
     "contactLabel": "Contacto",
+    "phoneLabel": "Telefone / contacto direto",
+    "registerLabel": "Registo comercial",
     "vatLabel": "Número de IVA",
-    "disputeTitle": "Resolução de litígios em linha",
-    "disputeBody": "A Comissão Europeia disponibiliza uma plataforma de resolução de litígios em linha (RLL): <link>https://ec.europa.eu/consumers/odr</link>. Não estamos obrigados nem dispostos a participar em procedimentos de resolução de litígios perante uma entidade de arbitragem de consumo."
+    "mstvLabel": "Responsável pelo conteúdo editorial (§ 18 n.º 2 MStV)",
+    "pendingNotice": "Os dados legais do operador estão a ser atualizados e encontram-se temporariamente indisponíveis.",
+    "disputeTitle": "Resolução de litígios de consumo",
+    "disputeBody": "Não estamos obrigados nem dispostos a participar em procedimentos de resolução de litígios perante uma entidade de arbitragem de consumo."
   },
   "privacy": {
     "title": "Política de Privacidade",

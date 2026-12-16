@@ -27,7 +27,8 @@
     "books": "Bøker",
     "travel": "Reise",
     "pets": "Kjæledyr",
-    "health": "Helse"
+    "health": "Helse",
+    "categoryDescription": "Verifiserte tilbud innen {category} med ekte 90-dagers prishistorikk og tydelige rabatter på DealRadar."
   },
   "travelDeal": {
     "heading": "Cruise & pakkereiser",
@@ -83,7 +84,9 @@
     "dealUnavailable": "Dette tilbudet er ikke lenger tilgjengelig.",
     "attrsTitle": "Produktegenskaper",
     "shippingTitle": "Frakt og levering",
-    "ratingTitle": "Vurdering"
+    "ratingTitle": "Vurdering",
+    "relatedDeals": "Flere tilbud innen {category}",
+    "similarActiveDeals": "Lignende tilgjengelige tilbud"
   },
   "alert": {
     "button": "Få varsel om beste pris",
@@ -175,13 +178,17 @@
   },
   "imprint": {
     "title": "Selskapsinformasjon (Impressum)",
-    "infoLine": "Opplysninger i henhold til § 5 TMG / EUs e-handelsdirektiv:",
+    "infoLine": "Opplysninger i henhold til § 5 DDG / EUs e-handelsdirektiv:",
     "representedByLabel": "Representert ved",
     "representedBy": "Ledelsen",
     "contactLabel": "Kontakt",
+    "phoneLabel": "Telefon / direkte kontakt",
+    "registerLabel": "Foretaksregister",
     "vatLabel": "MVA-nummer",
-    "disputeTitle": "Nettbasert tvisteløsning",
-    "disputeBody": "Europakommisjonen tilbyr en plattform for nettbasert tvisteløsning (ODR): <link>https://ec.europa.eu/consumers/odr</link>. Vi er verken forpliktet til eller villige til å delta i tvisteløsningsprosesser for en forbrukerklagenemnd."
+    "mstvLabel": "Ansvarlig for redaksjonelt innhold (§ 18 ledd 2 MStV)",
+    "pendingNotice": "De lovpålagte operatøropplysningene oppdateres for øyeblikket og er midlertidig utilgjengelige.",
+    "disputeTitle": "Forbrukertvistløsning",
+    "disputeBody": "Vi er verken forpliktet til eller villige til å delta i tvisteløsningsprosesser for en forbrukerklagenemnd."
   },
   "privacy": {
     "title": "Personvernerklæring",
