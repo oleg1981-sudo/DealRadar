@@ -15,7 +15,7 @@ import { CATEGORIES } from '@/lib/categories';
 import { categoryTerm } from '@/lib/categories-i18n';
 import { TravelDealMenu } from './TravelDealMenu';
 import {
-  ChevronLeft, ChevronRight, MonitorSmartphone, Shirt, Sofa, Bike, Sparkles,
+  ChevronLeft, ChevronRight, ChevronDown, MonitorSmartphone, Shirt, Sofa, Bike, Sparkles,
   ShoppingBasket, Blocks, Car, BookOpen, Plane, PawPrint, HeartPulse, type LucideIcon,
 } from 'lucide-react';
 
@@ -39,6 +39,7 @@ const deptHref = (slug: string, name: string) =>
  */
 export function CategoryMenu({ showTravelDeal = false }: { showTravelDeal?: boolean }) {
   const t = useTranslations('categories');
+  const tNav = useTranslations('nav');
   const locale = useLocale();
   const [openSlug, setOpenSlug] = useState<string | null>(null);
   const [activeSub, setActiveSub] = useState(0);
@@ -134,24 +135,39 @@ export function CategoryMenu({ showTravelDeal = false }: { showTravelDeal?: bool
             const Icon = ICONS[c.icon];
             const isOpen = openSlug === c.slug;
             return (
-              <button
+              <div
                 key={c.slug}
-                type="button"
-                aria-expanded={isOpen}
-                aria-haspopup="true"
                 onPointerEnter={(e) => e.pointerType === 'mouse' && open(c.slug)}
-                onClick={() => (isOpen ? close() : open(c.slug))}
-                className={`flex h-12 shrink-0 items-center gap-2 rounded-xl border px-4 text-sm font-medium transition-colors ${
+                className={`flex h-12 shrink-0 items-center rounded-xl border text-sm font-medium transition-colors ${
                   isOpen
                     ? 'border-accent bg-accent-soft text-accent'
                     : 'border-zinc-200 bg-white text-zinc-700 hover:border-accent/40 hover:text-accent'
                 }`}
               >
-                {Icon && (
-                  <Icon className={`h-5 w-5 ${isOpen ? 'text-accent' : 'text-zinc-500'}`} aria-hidden />
-                )}
-                <span className="whitespace-nowrap">{t(c.slug)}</span>
-              </button>
+                <Link
+                  href={`/category/${c.slug}`}
+                  onClick={close}
+                  className="flex h-full items-center gap-2 whitespace-nowrap pl-4 pr-1.5"
+                >
+                  {Icon && (
+                    <Icon className={`h-5 w-5 ${isOpen ? 'text-accent' : 'text-zinc-500'}`} aria-hidden />
+                  )}
+                  <span>{t(c.slug)}</span>
+                </Link>
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  aria-haspopup="true"
+                  aria-label={`${t(c.slug)} — ${tNav('subcategories')}`}
+                  onClick={() => (isOpen ? close() : open(c.slug))}
+                  className="flex h-full items-center pl-1 pr-3 text-zinc-400 transition-colors hover:text-accent"
+                >
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 transition-transform ${isOpen ? 'rotate-180 text-accent' : ''}`}
+                    aria-hidden
+                  />
+                </button>
+              </div>
             );
           })}
         </div>
@@ -173,7 +189,14 @@ export function CategoryMenu({ showTravelDeal = false }: { showTravelDeal?: bool
       {active && (
         <div className="absolute left-0 right-0 top-full z-40 mt-2 max-h-[72vh] overflow-y-auto rounded-xl border border-zinc-200 bg-white shadow-card-hover">
           <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3">
-            <span className="text-sm font-semibold text-zinc-900">{t(active.slug)}</span>
+            <Link
+              href={`/category/${active.slug}`}
+              onClick={close}
+              className="inline-flex items-center gap-1 text-sm font-semibold text-zinc-900 hover:text-accent"
+            >
+              {t(active.slug)}
+              <ChevronRight className="h-4 w-4" aria-hidden />
+            </Link>
           </div>
 
           <div className="grid sm:grid-cols-[220px_1fr]">

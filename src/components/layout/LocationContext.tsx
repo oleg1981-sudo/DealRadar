@@ -7,9 +7,16 @@
  */
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import {
-  defaultLocation, persistLocation, readStoredLocation,
-  resolveViaBrowser, resolveViaIp, type ResolvedLocation,
+  defaultLocation, LOCATION_COOKIE, parseLocationCookie, persistLocation,
+  readStoredLocation, resolveViaBrowser, resolveViaIp, type ResolvedLocation,
 } from '@/lib/geo/resolve';
+
+function readCookieLocation(): ResolvedLocation | null {
+  if (typeof document === 'undefined') return null;
+  const escaped = LOCATION_COOKIE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]+)`));
+  return match ? parseLocationCookie(match[1]) : null;
+}
 
 interface LocationContextValue {
   location: ResolvedLocation;
@@ -23,18 +30,24 @@ interface LocationContextValue {
 const LocationContext = createContext<LocationContextValue | null>(null);
 
 export function LocationProvider({
-  initial,
+  initial = null,
   children,
 }: {
-  initial: ResolvedLocation | null;
+  initial?: ResolvedLocation | null;
   children: ReactNode;
 }) {
   const [location, setLocationState] = useState<ResolvedLocation>(initial ?? defaultLocation());
   const [needsGeoConsent, setNeedsGeoConsent] = useState(false);
 
-  // First visit: nothing from SSR cookie and nothing in localStorage → prompt.
+  // Resolve client-side after mount so LocaleLayout never reads cookies() and
+  // CDN-cached PDPs never embed the first visitor's location cookie.
   useEffect(() => {
     if (initial) return;
+    const fromCookie = readCookieLocation();
+    if (fromCookie) {
+      setLocationState(fromCookie);
+      return;
+    }
     const stored = readStoredLocation();
     if (stored) {
       setLocationState(stored);

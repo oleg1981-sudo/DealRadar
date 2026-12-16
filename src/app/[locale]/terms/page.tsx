@@ -1,8 +1,13 @@
+import type { Metadata } from 'next';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
+import { localizedAlternates } from '@/lib/seo/alternates';
 
-export async function generateMetadata({ params: { locale } }: { params: { locale: string } }) {
+export async function generateMetadata({ params: { locale } }: { params: { locale: string } }): Promise<Metadata> {
   const t = await getTranslations({ locale, namespace: 'terms' });
-  return { title: t('title') };
+  return {
+    title: t('title'),
+    alternates: localizedAlternates(locale, '/terms'),
+  };
 }
 
 export default async function TermsPage({ params: { locale } }: Readonly<{ params: { locale: string } }>) {

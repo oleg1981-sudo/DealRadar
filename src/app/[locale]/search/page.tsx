@@ -7,7 +7,7 @@ import { HealthDisclaimer } from '@/components/legal/HealthDisclaimer';
 import { queryDealsPaged, distinctBrands, distinctShops, type DealFilters } from '@/lib/db/deals.repo';
 import { randomSeed } from '@/lib/utils/rng';
 import { parseLocationCookie, LOCATION_COOKIE } from '@/lib/geo/resolve';
-import { DEFAULT_COUNTRY } from '@/lib/geo/countries';
+import { resolveActiveCountry } from '@/lib/geo/countries';
 import { CATEGORY_SLUGS, type CategorySlug } from '@/lib/providers/types';
 import { CATEGORIES } from '@/lib/categories';
 import { categoryTerm } from '@/lib/categories-i18n';
@@ -39,7 +39,7 @@ export default async function SearchPage({
 
   const cookieStore = await cookies();
   const loc = parseLocationCookie(cookieStore.get(LOCATION_COOKIE)?.value);
-  const country = loc?.country ?? DEFAULT_COUNTRY;
+  const country = resolveActiveCountry(loc?.country);
 
   const rawCategory = one(sp.category);
   const category = CATEGORY_SLUGS.includes(rawCategory as CategorySlug)
@@ -88,9 +88,9 @@ export default async function SearchPage({
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const page = Math.min(requestedPage, totalPages); // repo clamps the data the same way
 
-  // Query params each pagination link must preserve.
+  // Query params each pagination link must preserve (including store filter).
   const linkParams: Record<string, string> = {};
-  for (const k of ['q', 'category', 'brand', 'sort', 'minDiscount', 'minPrice', 'maxPrice', 'dept'] as const) {
+  for (const k of ['q', 'category', 'brand', 'shop', 'sort', 'minDiscount', 'minPrice', 'maxPrice', 'dept'] as const) {
     const v = one(sp[k]);
     if (v) linkParams[k] = v;
   }

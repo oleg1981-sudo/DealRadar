@@ -1,21 +1,17 @@
 import type { Metadata } from 'next';
 import { Inter } from 'next/font/google';
 import { notFound } from 'next/navigation';
-import { cookies } from 'next/headers';
 import { NextIntlClientProvider } from 'next-intl';
 import { getMessages, setRequestLocale } from 'next-intl/server';
 import { routing, type Locale } from '@/i18n/routing';
 import { Header } from '@/components/layout/Header';
 import { CategoryMenu } from '@/components/layout/CategoryMenu';
 import { travelDealEnabled } from '@/lib/features';
-import { HeroBanner } from '@/components/home/HeroBanner';
-import { HomeOnly } from '@/components/home/HomeOnly';
 import { Footer } from '@/components/layout/Footer';
 import { LocationProvider } from '@/components/layout/LocationContext';
 import { CookieConsentProvider } from '@/components/consent/CookieConsent';
 import { Analytics } from '@/components/analytics/Analytics';
 import { GeoConsentPrompt } from '@/components/gdpr/GeoConsentPrompt';
-import { parseLocationCookie, LOCATION_COOKIE } from '@/lib/geo/resolve';
 import { initProviders } from '@/lib/providers/registry';
 import { siteUrl } from '@/lib/utils/site-url';
 import '../globals.css';
@@ -68,19 +64,14 @@ export default async function LocaleLayout({
   await initProviders();
 
   const messages = await getMessages();
-  const cookieStore = await cookies();
-  const initialLocation = parseLocationCookie(cookieStore.get(LOCATION_COOKIE)?.value);
 
   return (
     <html lang={locale} className={inter.variable}>
       <body className="font-sans">
         <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: ORG_JSONLD }} />
         <NextIntlClientProvider messages={messages}>
-          <LocationProvider initial={initialLocation}>
+          <LocationProvider>
             <Header />
-            <HomeOnly>
-              <HeroBanner />
-            </HomeOnly>
             <main className="mx-auto min-h-[60vh] max-w-7xl px-4 py-8">
               {/* Flag read on the server so TRAVELDEAL_ENABLED stays a runtime
                   switch — see lib/features.ts for why it is not NEXT_PUBLIC_. */}

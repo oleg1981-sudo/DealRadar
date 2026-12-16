@@ -9,22 +9,51 @@ import { describe, it, expect } from 'vitest';
 import { NextRequest } from 'next/server';
 import middleware from './middleware';
 
-const req = (path: string, headers: Record<string, string> = {}) =>
-  new NextRequest(`https://dealradar.me${path}`, { headers });
+const req = (path: string, headers: Record<string, string> = {}, origin = 'https://dealradar.me') =>
+  new NextRequest(`${origin}${path}`, { headers });
 
-describe('middleware — CDN-cached paths ship cookie-free', () => {
-  it('strips Set-Cookie on a deal page', () => {
-    const res = middleware(req('/de/deal/seifenspender-gold-awin-40164107238'));
-    expect(res.headers.get('set-cookie')).toBeNull();
+describe('middleware — canonical host redirect', () => {
+  it('redirects trusted www.dealradar.me to apex host with 301 + no-store headers', () => {
+    const res = middleware(req('/de/search?q=akku&page=2', { host: 'www.dealradar.me' }, 'https://www.dealradar.me'));
+    expect(res.status).toBe(301);
+    expect(res.headers.get('location')).toBe('https://dealradar.me/de/search?q=akku&page=2');
+    expect(res.headers.get('CDN-Cache-Control')).toBe('no-store');
+    expect(res.headers.get('Cache-Control')).toBe('private, no-store');
   });
 
-  it('strips Set-Cookie on the /md deal variant and for every locale', () => {
+  it('ignores spoofed x-forwarded-host to prevent open redirect / cache poisoning', () => {
+    const res = middleware(
+      req('/de/deal/x-awin-1', { host: 'dealradar.me', 'x-forwarded-host': 'www.evil.tld' }, 'https://dealradar.me'),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('location')).toBeNull();
+  });
+
+  it('normalizes protocol-relative paths on www redirect so //evil.com cannot become an open redirect', () => {
+    const res = middleware(req('//evil.com?x=1', { host: 'www.dealradar.me' }, 'https://www.dealradar.me'));
+    expect(res.status).toBe(301);
+    const location = res.headers.get('location') ?? '';
+    expect(location.startsWith('https://dealradar.me/')).toBe(true);
+    expect(new URL(location).hostname).toBe('dealradar.me');
+  });
+});
+
+describe('middleware — CDN-cached paths ship cookie-free and hreflang-free', () => {
+  it('strips Set-Cookie and Link headers on a deal page', () => {
+    const res = middleware(req('/de/deal/seifenspender-gold-awin-40164107238'));
+    expect(res.headers.get('set-cookie')).toBeNull();
+    expect(res.headers.get('link')).toBeNull();
+  });
+
+  it('strips Set-Cookie and Link headers on the /md deal variant and for every locale', () => {
     for (const path of [
       '/de/deal/x-awin-1/md',
       '/en/deal/x-awin-1',
       '/fr/deal/x-awin-1',
     ]) {
-      expect(middleware(req(path)).headers.get('set-cookie'), path).toBeNull();
+      const res = middleware(req(path));
+      expect(res.headers.get('set-cookie'), path).toBeNull();
+      expect(res.headers.get('link'), path).toBeNull();
     }
   });
 
@@ -33,25 +62,49 @@ describe('middleware — CDN-cached paths ship cookie-free', () => {
     // into the shared cache entry for a /de/deal/… URL.
     const res = middleware(req('/de/deal/x-awin-1', { 'cf-ipcountry': 'AT' }));
     expect(res.headers.get('set-cookie')).toBeNull();
+    expect(res.headers.get('link')).toBeNull();
+  });
+
+  it('prevents Cloudflare RSC cache poisoning while leaving normal HTML cacheable', () => {
+    const htmlRes = middleware(req('/de/deal/x-awin-1'));
+    expect(htmlRes.headers.get('CDN-Cache-Control')).toBeNull();
+
+    const rscRes = middleware(req('/de/deal/x-awin-1', { rsc: '1' }));
+    expect(rscRes.headers.get('CDN-Cache-Control')).toBe('no-store');
+    expect(rscRes.headers.get('Netlify-CDN-Cache-Control')).toBe('no-store');
+    expect(rscRes.headers.get('Cache-Control')).toBe('private, no-store');
+
+    const prefetchRes = middleware(req('/de/deal/x-awin-1', { 'next-router-prefetch': '1' }));
+    expect(prefetchRes.headers.get('CDN-Cache-Control')).toBe('no-store');
+  });
+
+  it('does not treat unsupported two-letter locale prefixes as CDN-cached deal paths', () => {
+    const res = middleware(req('/us/deal/x-awin-1'));
+    expect(res.status).toBe(307);
+    expect(res.headers.get('set-cookie')).toContain('dr_location=');
   });
 });
 
-describe('middleware — uncached paths still set cookies', () => {
-  it('sets the location cookie on home, category and search', () => {
+describe('middleware — uncached paths set cookies without HTTP Link header conflicts', () => {
+  it('sets the location cookie and suppresses HTTP Link headers on home, category and search', () => {
     for (const path of ['/de', '/de/category/electronics', '/de/search?q=akku']) {
-      const cookie = middleware(req(path)).headers.get('set-cookie') ?? '';
+      const res = middleware(req(path));
+      const cookie = res.headers.get('set-cookie') ?? '';
       expect(cookie, path).toContain('dr_location=');
+      expect(res.headers.get('link'), path).toBeNull();
     }
   });
 
-  it('honours the Cloudflare geo header (the app now sits behind Cloudflare)', () => {
-    const cookie = middleware(req('/de', { 'cf-ipcountry': 'AT' })).headers.get('set-cookie') ?? '';
-    expect(cookie).toContain('dr_location=AT');
+  it('sets DE when the Cloudflare geo header matches an active market', () => {
+    const cookie = middleware(req('/de', { 'cf-ipcountry': 'DE' })).headers.get('set-cookie') ?? '';
+    expect(cookie).toContain('dr_location=DE');
   });
 
-  it('falls back to DE for an unsupported country', () => {
-    const cookie = middleware(req('/de', { 'cf-ipcountry': 'US' })).headers.get('set-cookie') ?? '';
-    expect(cookie).toContain('dr_location=DE');
+  it('falls back to DE for inactive markets (AT) and unsupported countries (US)', () => {
+    const atCookie = middleware(req('/de', { 'cf-ipcountry': 'AT' })).headers.get('set-cookie') ?? '';
+    expect(atCookie).toContain('dr_location=DE');
+    const usCookie = middleware(req('/de', { 'cf-ipcountry': 'US' })).headers.get('set-cookie') ?? '';
+    expect(usCookie).toContain('dr_location=DE');
   });
 
   it('does not re-set the location cookie when the visitor already has one', () => {

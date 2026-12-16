@@ -8,14 +8,14 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useLocale, useTranslations } from 'next-intl';
 import { useRouter, Link } from '@/i18n/routing';
-import Image from 'next/image';
+import { SmartImage as Image } from '@/components/deals/SmartImage';
 import { Search } from 'lucide-react';
 import { useLocation } from '@/components/layout/LocationContext';
 import { formatPrice, formatDiscount } from '@/lib/utils/format';
 
 interface SearchResult {
   products: {
-    productId: string; productName: string; imageUrl: string | null;
+    productId: string; slug?: string | null; productName: string; imageUrl: string | null;
     salePrice: number; currency: string; discountPercent: number;
   }[];
   categories: string[];
@@ -193,7 +193,7 @@ export function SearchBar({ variant = 'header' }: { variant?: 'header' | 'hero' 
                 {visibleProducts.map((p) => (
                   <li key={p.productId}>
                     <Link
-                      href={`/search?q=${encodeURIComponent(p.productName)}`}
+                      href={p.slug ? `/deal/${p.slug}` : `/search?q=${encodeURIComponent(p.productName)}`}
                       onClick={() => setOpen(false)}
                       className="flex items-center gap-3 px-3 py-2 hover:bg-zinc-50"
                     >
@@ -203,7 +203,9 @@ export function SearchBar({ variant = 'header' }: { variant?: 'header' | 'hero' 
                         <div className="h-9 w-9 rounded-md bg-zinc-100" />
                       )}
                       <span className="flex-1 truncate text-sm">{p.productName}</span>
-                      <span className="text-xs font-semibold text-deal">{formatDiscount(p.discountPercent)}</span>
+                      {p.discountPercent > 0 && (
+                        <span className="text-xs font-semibold text-deal">{formatDiscount(p.discountPercent)}</span>
+                      )}
                       <span className="text-sm font-medium">{formatPrice(p.salePrice, p.currency, locale)}</span>
                     </Link>
                   </li>

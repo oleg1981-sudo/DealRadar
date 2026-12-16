@@ -31,11 +31,9 @@ const DISALLOW = [
   '/api/',        // machine endpoints, never content
   '/*/search',    // internal search results (noindex'd as belt; blocked as suspenders)
   '/*?*seed=',    // random-shuffle seed → infinite unique-URL space
-  '/*?*sort=',    // sort permutations → duplicate content
-  '/*?*minPrice=',
-  '/*?*maxPrice=',
-  '/*?*minDiscount=',
-  '/*?*brand=',   // facet params: duplicates of the canonical category view
+  // Facet/sort params (?brand=, ?shop=, ?sort=, ?minPrice=, ?maxPrice=, ?minDiscount=)
+  // are intentionally NOT disallowed here so Googlebot can read their HTML
+  // `noindex, follow` + `<link rel="canonical">` instead of indexing URL-only stubs.
   // Next.js RSC payloads. When Googlebot renders a page, <Link> prefetches the
   // React Server Component data for every link in view, and each response is a
   // fresh URL (`?_rsc=<build hash>`). Search Console, 2026-10-08: these were 57%

@@ -10,6 +10,8 @@ import { getDealBySlug } from '@/lib/db/deals.repo';
 import { unproxyImage } from '@/lib/utils/product-details';
 import { renderableAttrs } from '@/lib/utils/renderable-attrs';
 import { siteUrl } from '@/lib/utils/site-url';
+import { dealCanonicalUrl } from '@/lib/seo/deal-url';
+import { hasIndexableContent } from '@/lib/utils/indexable';
 import { routing } from '@/i18n/routing';
 
 export const dynamic = 'force-dynamic';
@@ -28,6 +30,7 @@ export async function GET(_req: Request, { params }: { params: { locale: string;
   if (!deal) return new Response('not found', { status: 404 });
 
   const base = siteUrl();
+  const canonicalUrl = dealCanonicalUrl(base, params.slug, deal.country);
   const gallery = [...new Set((deal.gallery?.length ? deal.gallery : [deal.imageUrl]).filter(Boolean).map((u) => unproxyImage(u as string)))];
   const attrs = Object.entries(renderableAttrs(deal.feedAttrs));
   const lines = [
@@ -40,7 +43,7 @@ export async function GET(_req: Request, { params }: { params: { locale: string;
     ...(deal.brand ? [`Brand: ${deal.brand}`] : []),
     ...(deal.eanCode ? [`GTIN: ${deal.eanCode}`] : []),
     ...(deal.mpn || deal.modelNumber ? [`MPN: ${deal.mpn || deal.modelNumber}`] : []),
-    `Page: ${base}/${params.locale}/deal/${params.slug}`,
+    `Page: ${canonicalUrl}`,
     '',
     ...(deal.description ? ['## Description', '', deal.description, ''] : []),
     ...(attrs.length
@@ -58,8 +61,8 @@ export async function GET(_req: Request, { params }: { params: { locale: string;
     status: 200,
     headers: {
       'Content-Type': 'text/markdown; charset=utf-8',
-      // Q-1 invariant [EC-24]: proven deals indexable, hidden never.
-      ...(deal.hidden ? { 'X-Robots-Tag': 'noindex' } : {}),
+      // Keep X-Robots-Tag aligned with page.tsx robots metadata.
+      ...(deal.hidden || !hasIndexableContent(deal) ? { 'X-Robots-Tag': 'noindex' } : {}),
     },
   });
 }

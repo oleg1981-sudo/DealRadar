@@ -7,7 +7,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { queryDeals, distinctBrands } from '@/lib/db/deals.repo';
 import { cacheGet, cacheKey, cacheSet, rateLimitSearch } from '@/lib/cache/redis';
-import { isSupportedCountry } from '@/lib/geo/countries';
+import { isSupportedCountry, resolveActiveCountry } from '@/lib/geo/countries';
 import { CATEGORIES } from '@/lib/categories';
 import { clientIp } from '@/lib/utils/request-ip';
 
@@ -21,13 +21,14 @@ export async function GET(req: NextRequest) {
 
   const p = req.nextUrl.searchParams;
   const q = (p.get('q') ?? '').trim();
-  const country = p.get('country') ?? '';
+  const rawCountry = (p.get('country') ?? '').trim().toUpperCase();
   const limit = Math.min(Number(p.get('limit') ?? 8), 20);
 
   if (q.length < 3) return NextResponse.json({ products: [], categories: [], brands: [] });
-  if (!isSupportedCountry(country)) {
+  if (!isSupportedCountry(rawCountry)) {
     return NextResponse.json({ error: 'unsupported_country' }, { status: 400 });
   }
+  const country = resolveActiveCountry(rawCountry);
 
   const key = cacheKey('search', { q: q.toLowerCase(), country, limit });
   const cached = await cacheGet<object>(key);
@@ -42,7 +43,7 @@ export async function GET(req: NextRequest) {
     const ql = q.toLowerCase();
     const result = {
       products: deals.map((d) => ({
-        productId: d.productId, productName: d.productName, imageUrl: d.imageUrl,
+        productId: d.productId, slug: d.slug, productName: d.productName, imageUrl: d.imageUrl,
         salePrice: d.salePrice, currency: d.currency, discountPercent: d.discountPercent,
       })),
       categories: CATEGORIES.filter((c) => c.slug.replace('-', ' ').includes(ql)).map((c) => c.slug),

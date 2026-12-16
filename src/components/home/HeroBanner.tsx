@@ -4,7 +4,7 @@ import Image from 'next/image';
 import { ShieldCheck } from 'lucide-react';
 import { countDeals } from '@/lib/db/deals.repo';
 import { parseLocationCookie, LOCATION_COOKIE } from '@/lib/geo/resolve';
-import { DEFAULT_COUNTRY } from '@/lib/geo/countries';
+import { resolveActiveCountry } from '@/lib/geo/countries';
 
 /**
  * Home hero: headline + value prop, a live count of the deals a visitor can
@@ -21,10 +21,10 @@ export async function HeroBanner() {
   // matches the catalogue behind it rather than a global figure they can't see.
   const cookieStore = await cookies();
   const loc = parseLocationCookie(cookieStore.get(LOCATION_COOKIE)?.value);
-  const dealCount = await countDeals(loc?.country ?? DEFAULT_COUNTRY);
+  const dealCount = await countDeals(resolveActiveCountry(loc?.country));
 
   return (
-    <section className="mx-auto max-w-7xl px-4 pt-8">
+    <section className="mb-8">
       {/* Light peach card — keeps the radar's round, light-orange dish clearly
           readable (a strong orange glow washes the circle out, leaving only the
           dark sweep wedge, so we keep the background light here). */}

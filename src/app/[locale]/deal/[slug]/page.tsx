@@ -3,8 +3,9 @@ import { unstable_cache } from 'next/cache';
 import { notFound } from 'next/navigation';
 import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
-import { getDealBySlug } from '@/lib/db/deals.repo';
-import type { NormalizedDeal } from '@/lib/providers/types';
+import { getDealBySlug, getRelatedDealPool } from '@/lib/db/deals.repo';
+import { enrichDealCards } from '@/lib/db/deal-index.repo';
+import type { CategorySlug, CountryCode, NormalizedDeal } from '@/lib/providers/types';
 import { formatPrice, formatDiscount } from '@/lib/utils/format';
 import { decorateAffiliateUrl } from '@/lib/utils/affiliate';
 import { priceWindow, priceSeries } from '@/lib/utils/price-history';
@@ -17,6 +18,7 @@ import { PriceHeatBar } from '@/components/deals/PriceHeatBar';
 import { DealGallery } from '@/components/deals/DealGallery';
 import { DealDescription } from '@/components/deals/DealDescription';
 import { DealAttributes } from '@/components/deals/DealAttributes';
+import { RelatedDeals } from '@/components/deals/RelatedDeals';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 import { productGallery } from '@/lib/utils/product-details';
 import { sanitizeDescriptionHtml } from '@/lib/utils/description-render';
@@ -43,6 +45,10 @@ import { HealthDisclaimer } from '@/components/legal/HealthDisclaimer';
 // ≤1h staleness is invisible. Background revalidation keeps them current.
 export const revalidate = 3600;
 
+export function generateStaticParams() {
+  return [];
+}
+
 interface Props {
   readonly params: { readonly locale: string; readonly slug: string };
 }
@@ -57,6 +63,12 @@ const BASE_URL = siteUrl();
 const getDealCached = unstable_cache((slug: string) => getDealBySlug(slug), ['deal-by-slug'], { revalidate: 3600 });
 const getDeal = cache((slug: string) => getDealCached(slug));
 const getHistory = unstable_cache((productId: string) => queryPriceHistory(productId), ['deal-price-history'], { revalidate: 3600 });
+const getRelatedPoolCached = unstable_cache(
+  async (country: CountryCode, category: CategorySlug, brand: string) =>
+    enrichDealCards(await getRelatedDealPool(country, category, brand || null, 9)),
+  ['deal-related-pool'],
+  { revalidate: 3600 },
+);
 
 /** [FR-SEO-2] JSON-LD `availability` must derive from deal state, never a
  *  constant: hidden (gone/sold-out per the daily live-shop verifier) reports
@@ -70,6 +82,7 @@ function offerAvailability(deal: NormalizedDeal): string {
 }
 
 export async function generateMetadata({ params }: Props) {
+  setRequestLocale(params.locale);
   const deal = await getDeal(params.slug);
   // Throw 404 during metadata resolution (before the streaming shell flushes) so
   // an unknown slug returns a real HTTP 404, not a 200 with a not-found body
@@ -134,7 +147,12 @@ export default async function DealDetailPage({ params }: Props) {
   // Recorded daily prices widen the window: low = recorded minimum, so the
   // today-dot sits at its true position instead of pinned at the green end.
   // Best-effort — on any DB error the graph keeps its honest two-point fallback.
-  const history = await getHistory(deal.productId).catch(() => []);
+  // Parallelize price history and related-deals lookups (both cached hourly).
+  const [history, relatedPool] = await Promise.all([
+    getHistory(deal.productId).catch(() => []),
+    getRelatedPoolCached(deal.country, deal.category, deal.brand ?? '').catch(() => []),
+  ]);
+  const relatedDeals = relatedPool.filter((d) => d.productId !== deal.productId).slice(0, 8);
   const recorded = history.map((p) => p.salePrice);
   // "Last deal" context for regular-price rows — from recorded history only.
   const lastDeal = deal.discountPercent <= 0 ? findLastDeal(history, deal.salePrice) : null;
@@ -408,6 +426,15 @@ export default async function DealDetailPage({ params }: Props) {
         </div>
       </div>
 
+      {/* Rescue organic traffic landing on expired/unavailable offers immediately */}
+      {deal.hidden && (
+        <RelatedDeals
+          deals={relatedDeals}
+          title={t('similarActiveDeals')}
+          listName="pdp_unavailable_alternatives"
+        />
+      )}
+
       {/* Product details: merchant-captured HTML (sanitized in DealDescription)
           with the plain feed description as fallback. The component owns the
           section — it renders nothing when neither source yields content. */}
@@ -476,6 +503,14 @@ export default async function DealDetailPage({ params }: Props) {
             ))}
           </div>
         </section>
+      )}
+
+      {!deal.hidden && (
+        <RelatedDeals
+          deals={relatedDeals}
+          title={t('relatedDeals', { category: categoryLabel })}
+          listName="pdp_related"
+        />
       )}
     </div>
   );
