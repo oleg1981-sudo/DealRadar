@@ -676,25 +676,55 @@ language sql stable
 set search_path = public
 as $$
   with eligible as (
-    select d.slug, d.country::text as country, d.content_changed_at as lastmod,
+    select d.slug,
+           d.country::text as country,
+           d.content_changed_at as lastmod,
            case
-             when length(trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '\s+', ' ', 'g')))
+             when length(trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '[[:space:]]+', ' ', 'g')))
                 > length(trim(coalesce(d.description, '')))
-             then trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '\s+', ' ', 'g'))
+             then trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '[[:space:]]+', ' ', 'g'))
              else trim(coalesce(d.description, ''))
            end as content_copy,
            d.discount_percent,
-           d.shop_name, d.category, d.gallery, d.feed_attrs, d.historical_low_price
+           d.shop_name,
+           d.category,
+           d.gallery,
+           d.feed_attrs,
+           d.historical_low_price,
+           coalesce(nullif(trim(d.ean_code), ''), regexp_replace(d.slug, '-awin-.*$', '')) as sku_key,
+           ap.commission_max_pct,
+           ap.approval_rate,
+           ap.epc_eur
     from public.deals d
+    left join public.affiliate_programmes ap
+      on ap.programme_id::text = coalesce(
+           nullif(d.merchant_id, ''),
+           (regexp_match(d.product_id, '^awin:[A-Z]{2}:adv([0-9]+):'))[1]
+         )
+    left join lateral (
+      select regexp_match(
+        d.product_name || ' ' || coalesce(d.slug, ''),
+        '\ymhd[- /[:space:]]*([0-9]{1,2})[- /.[:space:]]*(20[0-9]{2})\y',
+        'i'
+      ) as m
+    ) mhd on true
     where d.hidden = false
       and d.country = any (p_countries)
       and d.slug is not null
       and d.image_url is not null
+      -- Exclude expired MHD (Mindesthaltbarkeitsdatum) listings safely.
+      and coalesce(
+            case
+              when mhd.m is not null and mhd.m[1]::int between 1 and 12
+              then make_date(mhd.m[2]::int, mhd.m[1]::int, 1)
+            end < date_trunc('month', current_date)::date,
+            false
+          ) = false
       -- A page with no real copy has nothing to index; compare plain text vs
       -- tag-stripped HTML so short feed blurbs don't hide rich HTML descriptions.
       and greatest(
             length(trim(coalesce(d.description, ''))),
-            length(trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '\s+', ' ', 'g')))
+            length(trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '[[:space:]]+', ' ', 'g')))
           ) >= 300
   ),
   dup as (
@@ -702,24 +732,43 @@ as $$
     group by e.content_copy having count(*) > 1
   ),
   scored as (
-    select e.slug, e.country, e.lastmod, e.shop_name, e.category,
+    select e.slug, e.country, e.lastmod, e.shop_name, e.category, e.sku_key,
            least(length(e.content_copy), 2000)::numeric / 2000 * 30
          + case when e.content_copy not in (select d2.content_copy from dup d2) then 25 else 0 end
          + least(coalesce(e.discount_percent, 0), 60)::numeric / 60 * 20
          + case when e.historical_low_price is not null then 15 else 0 end
          + case when coalesce(array_length(e.gallery, 1), 0) >= 2 then 5 else 0 end
          + case when e.feed_attrs is not null and e.feed_attrs <> '{}'::jsonb then 5 else 0 end
+         + least(greatest(coalesce(e.commission_max_pct, 5), 0), 15)::numeric / 15 * 10
+         + least(greatest(coalesce(e.approval_rate, 75), 0), 100)::numeric / 100 * 5
+         + least(greatest(coalesce(e.epc_eur, 0), 0), 1.5)::numeric / 1.5 * 10
            as score
     from eligible e
   ),
-  ranked as (
-    select s.slug, s.country, s.lastmod, s.score,
-           row_number() over (partition by s.shop_name, s.category
-                              order by s.score desc, s.slug asc) as rn
+  deduped as (
+    select s.slug, s.country, s.lastmod, s.shop_name, s.category, s.score,
+           row_number() over (
+             partition by s.shop_name, s.sku_key
+             order by s.score desc, length(s.slug) asc, s.slug asc
+           ) as sku_rn
     from scored s
+  ),
+  ranked as (
+    select d2.slug, d2.country, d2.lastmod, d2.score,
+           row_number() over (
+             partition by d2.shop_name, d2.category
+             order by d2.score desc, d2.slug asc
+           ) as rn,
+           row_number() over (
+             partition by d2.shop_name
+             order by d2.score desc, d2.slug asc
+           ) as merchant_rn
+    from deduped d2
+    where d2.sku_rn = 1
   )
   select r.slug, r.country, r.lastmod
   from ranked r
+  where r.merchant_rn <= 150
   order by r.rn asc, r.score desc, r.slug asc
   limit greatest(p_limit, 0)
   offset greatest(p_offset, 0);
@@ -833,3 +882,87 @@ create table if not exists public.merchant_promotions (
 create index if not exists merchant_promotions_adv_idx
   on public.merchant_promotions (advertiser_id, status, ends_at);
 alter table public.merchant_promotions enable row level security;
+
+-- ── Bounded storage pruning RPCs (R3.5) ──────────────────────────────────────
+-- Deletes stale hidden orphan deals in bounded batches while preserving any
+-- deal referenced by an unnotified price alert.
+create or replace function public.purge_stale_orphan_deals(
+  p_stale_days int default 7,
+  p_batch_limit int default 5000
+)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_stale_days int := greatest(coalesce(p_stale_days, 7), 1);
+  v_limit int := least(greatest(coalesce(p_batch_limit, 5000), 1), 10000);
+  v_deleted int;
+begin
+  with doomed as (
+    select d.product_id
+    from public.deals d
+    where d.hidden = true
+      and d.last_updated < now() - make_interval(days => v_stale_days)
+      and not exists (
+        select 1
+        from public.price_alerts pa
+        where pa.product_id = d.product_id
+          and pa.notified = false
+      )
+    order by d.last_updated asc, d.product_id asc
+    limit v_limit
+  )
+  delete from public.deals d
+  using doomed
+  where d.product_id = doomed.product_id;
+
+  get diagnostics v_deleted = row_count;
+  return v_deleted;
+end;
+$$;
+
+revoke all on function public.purge_stale_orphan_deals(int, int) from public, anon, authenticated;
+grant execute on function public.purge_stale_orphan_deals(int, int) to service_role;
+
+-- Deletes old price_history rows for product_ids no longer present in deals.
+-- No ORDER BY on unindexed day so Postgres stops after finding v_limit rows
+-- without triggering a 7M+ row sort (stays safely under 60s statement_timeout).
+create or replace function public.purge_orphan_price_history(
+  p_retain_days int default 90,
+  p_batch_limit int default 5000
+)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_retain_days int := greatest(coalesce(p_retain_days, 90), 1);
+  v_limit int := least(greatest(coalesce(p_batch_limit, 5000), 1), 10000);
+  v_deleted int;
+begin
+  with doomed as (
+    select ph.product_id, ph.day
+    from public.price_history ph
+    where ph.day < (current_date - v_retain_days)
+      and not exists (
+        select 1
+        from public.deals d
+        where d.product_id = ph.product_id
+      )
+    limit v_limit
+  )
+  delete from public.price_history ph
+  using doomed
+  where ph.product_id = doomed.product_id
+    and ph.day = doomed.day;
+
+  get diagnostics v_deleted = row_count;
+  return v_deleted;
+end;
+$$;
+
+revoke all on function public.purge_orphan_price_history(int, int) from public, anon, authenticated;
+grant execute on function public.purge_orphan_price_history(int, int) to service_role;

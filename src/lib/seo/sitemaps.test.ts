@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { SitemapDeal } from '@/lib/db/deals.repo';
 
 const h = vi.hoisted(() => ({ deals: [] as SitemapDeal[] }));
@@ -74,5 +76,53 @@ describe('staticSitemap', () => {
     expect(xml).toContain('<url><loc>https://dealradar.me/de/developers</loc></url>');
     expect(xml).not.toContain('/en/solar-speicher-preisindex');
     expect(xml).not.toContain('/fi/gutscheine');
+  });
+});
+
+describe('supabase/schema.sql sitemap & migration safety invariants', () => {
+  const schemaPath = path.resolve(process.cwd(), 'supabase/schema.sql');
+  const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+
+  it('keeps a single 3-arg sitemap_deals definition and zero duplicate functions/triggers (matching db-migrate.yml)', () => {
+    const defMatches = [...schemaSql.matchAll(/create or replace function public\.([a-z_]+)|^create trigger ([a-z_]+)/gim)]
+      .map((m) => (m[1] || m[2]).toLowerCase());
+    const counts = new Map<string, number>();
+    for (const name of defMatches) counts.set(name, (counts.get(name) ?? 0) + 1);
+    const dups = [...counts.entries()].filter(([, n]) => n > 1);
+    expect(dups).toEqual([]);
+
+    expect(counts.get('sitemap_deals')).toBe(1);
+    expect(counts.get('purge_stale_orphan_deals')).toBe(1);
+    expect(counts.get('purge_orphan_price_history')).toBe(1);
+  });
+
+  it('upgrades sitemap_deals with PostgreSQL-safe MHD regex (no \\b/\\s), guarded make_date, KPI join, SKU dedupe, and 150/merchant cap', () => {
+    const start = schemaSql.indexOf('create or replace function public.sitemap_deals(');
+    const end = schemaSql.indexOf('$$;', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const body = schemaSql.slice(start, end);
+
+    // Exact 3-arg signature
+    expect(body).toContain('p_limit int default 1000');
+    expect(body).toContain("p_countries text[] default array['DE']");
+    expect(body).toContain('p_offset int default 0');
+
+    // PostgreSQL-safe POSIX word boundary & space class — never PCRE \b or \s
+    expect(body).toContain('\\ymhd');
+    expect(body).not.toContain('\\b');
+    expect(body).not.toContain('\\s');
+
+    // Guarded make_date (1..12) so malformed mhd-99-2026 cannot crash sitemap generation
+    expect(body).toContain('between 1 and 12');
+    expect(body).toContain('make_date(');
+
+    // SKU deduplication + real affiliate_programmes KPIs + per-merchant cap <= 150
+    expect(body).toContain("regexp_replace(d.slug, '-awin-.*$', '')");
+    expect(body).toContain('left join public.affiliate_programmes ap');
+    expect(body).toContain('commission_max_pct');
+    expect(body).toContain('approval_rate');
+    expect(body).toContain('epc_eur');
+    expect(body).toContain('merchant_rn <= 150');
   });
 });
