@@ -1,13 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { createTranslator } from 'next-intl';
+import { getTranslations } from 'next-intl/server';
 import { verifyConfirmToken } from '@/lib/utils/crypto';
 import { confirmPriceAlert } from '@/lib/db/alerts.repo';
-import { routing } from '@/i18n/routing';
+import { LOCALES, DEFAULT_LOCALE, type Locale } from '@/lib/i18n/config';
 import { unsubscribePageHtml } from '@/lib/email/unsubscribe-page';
 
 export const runtime = 'nodejs';
 
-function pickLocale(raw: string | null): string {
-  return raw && (routing.locales as readonly string[]).includes(raw) ? raw : routing.defaultLocale;
+function pickLocale(raw: string | null): Locale {
+  const base = raw?.split(/[-_]/)[0]?.toLowerCase() ?? '';
+  return (LOCALES as readonly string[]).includes(base) ? (base as Locale) : DEFAULT_LOCALE;
+}
+
+async function getConfirmTranslator(locale: Locale) {
+  try {
+    return await getTranslations({ locale, namespace: 'alertConfirm' });
+  } catch {
+    const enMessages = (await import('@/messages/en.json')).default;
+    const locMessages = locale === 'en' ? enMessages : (await import(`@/messages/${locale}.json`)).default;
+    const messages = {
+      ...enMessages,
+      ...locMessages,
+      alertConfirm: { ...enMessages.alertConfirm, ...(locMessages.alertConfirm ?? {}) },
+    };
+    return createTranslator({ locale, messages, namespace: 'alertConfirm' });
+  }
 }
 
 const HEADERS = {
@@ -16,14 +34,12 @@ const HEADERS = {
   'X-Robots-Tag': 'noindex, nofollow',
 };
 
-function invalidHtml(locale: string) {
-  const isDe = locale.startsWith('de');
+async function invalidHtml(locale: Locale) {
+  const t = await getConfirmTranslator(locale);
   return unsubscribePageHtml({
     locale,
-    title: isDe ? 'Bestätigungslink ungültig' : 'Invalid confirmation link',
-    body: isDe
-      ? 'Der Bestätigungslink ist abgelaufen oder unvollständig. Bitte richte den Preisalarm erneut ein.'
-      : 'We could not verify this confirmation link. Please subscribe again on the deal page.',
+    title: t('invalidTitle'),
+    body: t('invalidBody'),
   });
 }
 
@@ -39,17 +55,15 @@ export async function GET(req: NextRequest) {
   const locale = pickLocale(searchParams.get('locale'));
 
   if (!verifyConfirmToken(email, productId, token)) {
-    return new NextResponse(invalidHtml(locale), { status: 400, headers: HEADERS });
+    return new NextResponse(await invalidHtml(locale), { status: 400, headers: HEADERS });
   }
 
-  const isDe = locale.startsWith('de');
+  const t = await getConfirmTranslator(locale);
   const html = unsubscribePageHtml({
     locale,
-    title: isDe ? 'Preisalarm bestätigen' : 'Confirm your price alert',
-    body: isDe
-      ? 'Klicke auf den Button, um deine E-Mail-Adresse für diesen Preisalarm verbindlich zu bestätigen.'
-      : 'Click the button below to confirm your email address and activate this price alert.',
-    buttonText: isDe ? 'Preisalarm jetzt aktivieren' : 'Activate price alert',
+    title: t('promptTitle'),
+    body: t('promptBody'),
+    buttonText: t('promptCta'),
   });
 
   return new NextResponse(html, { status: 200, headers: HEADERS });
@@ -66,18 +80,16 @@ export async function POST(req: NextRequest) {
   const locale = pickLocale(searchParams.get('locale'));
 
   if (!verifyConfirmToken(email, productId, token)) {
-    return new NextResponse(invalidHtml(locale), { status: 400, headers: HEADERS });
+    return new NextResponse(await invalidHtml(locale), { status: 400, headers: HEADERS });
   }
 
   await confirmPriceAlert(email, productId);
 
-  const isDe = locale.startsWith('de');
+  const t = await getConfirmTranslator(locale);
   const html = unsubscribePageHtml({
     locale,
-    title: isDe ? 'Preisalarm bestätigt' : 'Price alert confirmed',
-    body: isDe
-      ? 'Dein Preisalarm ist jetzt aktiv. Wir benachrichtigen dich, sobald der Preis sinkt.'
-      : 'Your price alert is now active. We will email you when the price drops.',
+    title: t('successTitle'),
+    body: t('successBody'),
   });
 
   return new NextResponse(html, { status: 200, headers: HEADERS });

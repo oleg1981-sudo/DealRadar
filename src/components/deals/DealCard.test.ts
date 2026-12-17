@@ -60,4 +60,17 @@ describe('Affiliate disclosure badge presence', () => {
     expect(callSites.some(f => f.endsWith('DealCard.tsx'))).toBe(true);
     expect(callSites.some(f => f.endsWith('page.tsx'))).toBe(true);
   });
+
+  it('routes DealCard outbound CTA via /go/[slug]?c=card and renders PAngV § 11 reference price basis labels', () => {
+    const cardPath = path.resolve(process.cwd(), 'src/components/deals/DealCard.tsx');
+    const content = fs.readFileSync(cardPath, 'utf8');
+
+    expect(content).toContain('`/go/${encodeURIComponent(dealSlug)}?c=card`');
+    expect(content).toContain("deal.referencePriceBasis === 'uvp'");
+    expect(content).toContain("t('basisUvp')");
+    expect(content).toContain("deal.referencePriceBasis === 'observed_history'");
+    expect(content).toContain("t('basisObservedHistory')");
+    expect(content).toContain("t('basisMerchantPrevious')");
+    expect(content).toContain('{basisLabel &&');
+  });
 });

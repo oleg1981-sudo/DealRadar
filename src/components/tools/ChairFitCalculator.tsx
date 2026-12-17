@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react';
 import Link from 'next/link';
+import { useTranslations } from 'next-intl';
 import { CHAIR_SPECS, evaluateChairFit } from '@/lib/tools/chair-specs';
 import { formatPrice } from '@/lib/utils/format';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
@@ -22,6 +23,7 @@ export function ChairFitCalculator({
   locale: string;
   liveOffers: LiveChairOffer[];
 }) {
+  const t = useTranslations('chairFit');
   const [deskClearanceCm, setDeskClearanceCm] = useState(66);
   const [userHeightCm, setUserHeightCm] = useState(178);
   const [deskDepthCm, setDeskDepthCm] = useState(75);
@@ -33,14 +35,14 @@ export function ChairFitCalculator({
 
   const findOfferFor = (searchQuery: string): LiveChairOffer | undefined => {
     const tokens = searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
-    return liveOffers.find((o) => tokens.every((t) => o.title.toLowerCase().includes(t)));
+    return liveOffers.find((o) => tokens.every((tok) => o.title.toLowerCase().includes(tok)));
   };
 
   return (
     <div className="space-y-8">
       <div className="grid gap-6 rounded-2xl border border-zinc-200 bg-zinc-50 p-6 sm:grid-cols-3">
         <label className="block text-sm">
-          <span className="font-semibold text-zinc-900">Tisch-Unterkante: {deskClearanceCm} cm</span>
+          <span className="font-semibold text-zinc-900">{t('deskClearanceLabel', { cm: deskClearanceCm })}</span>
           <input
             type="range"
             min={58}
@@ -49,11 +51,11 @@ export function ChairFitCalculator({
             onChange={(e) => setDeskClearanceCm(Number(e.target.value))}
             className="mt-2 w-full accent-orange-600"
           />
-          <span className="mt-1 block text-xs text-zinc-500">Boden bis Unterseite Tischplatte / Zarge</span>
+          <span className="mt-1 block text-xs text-zinc-500">{t('deskClearanceHint')}</span>
         </label>
 
         <label className="block text-sm">
-          <span className="font-semibold text-zinc-900">Körpergröße: {userHeightCm} cm</span>
+          <span className="font-semibold text-zinc-900">{t('userHeightLabel', { cm: userHeightCm })}</span>
           <input
             type="range"
             min={150}
@@ -62,11 +64,11 @@ export function ChairFitCalculator({
             onChange={(e) => setUserHeightCm(Number(e.target.value))}
             className="mt-2 w-full accent-orange-600"
           />
-          <span className="mt-1 block text-xs text-zinc-500">Für Sitzhöhe (~25,5% Körpergröße) & Rückenlehne</span>
+          <span className="mt-1 block text-xs text-zinc-500">{t('userHeightHint')}</span>
         </label>
 
         <label className="block text-sm">
-          <span className="font-semibold text-zinc-900">Schreibtisch-Tiefe: {deskDepthCm} cm</span>
+          <span className="font-semibold text-zinc-900">{t('deskDepthLabel', { cm: deskDepthCm })}</span>
           <input
             type="range"
             min={50}
@@ -75,7 +77,7 @@ export function ChairFitCalculator({
             onChange={(e) => setDeskDepthCm(Number(e.target.value))}
             className="mt-2 w-full accent-orange-600"
           />
-          <span className="mt-1 block text-xs text-zinc-500">Beinfreiheit unter dem Schreibtisch</span>
+          <span className="mt-1 block text-xs text-zinc-500">{t('deskDepthHint')}</span>
         </label>
       </div>
 
@@ -98,18 +100,26 @@ export function ChairFitCalculator({
                       }`}
                     >
                       {fitsUnderDesk
-                        ? `Passt unter Tisch (+${clearanceDeltaCm} cm Spielraum)`
-                        : `Armlehne klemmt (${clearanceDeltaCm} cm)`}
+                        ? t('fitsBadge', { cm: clearanceDeltaCm })
+                        : t('tightBadge', { cm: clearanceDeltaCm })}
                     </span>
                     <span className="text-xs font-medium text-zinc-500">{spec.brand}</span>
                   </div>
                   <h2 className="mt-2 text-lg font-bold text-zinc-900">{spec.name}</h2>
-                  <p className="mt-1 text-sm text-zinc-600">{spec.notesDe}</p>
+                  <p className="mt-1 text-sm text-zinc-600">{t(`notes.${spec.id}`)}</p>
                   <ul className="mt-3 flex flex-wrap gap-3 text-xs text-zinc-600">
-                    <li>Armlehne: {spec.armrestMinCm}–{spec.armrestMaxCm} cm</li>
-                    <li>Sitzhöhe: {spec.seatHeightMinCm}–{spec.seatHeightMaxCm} cm {ergoSeatMatch ? '✓' : '·'}</li>
-                    <li>Größe: {spec.recommendedMinHeightCm}–{spec.recommendedMaxHeightCm} cm {heightMatch ? '✓' : '·'}</li>
-                    <li>Tiefe ab {spec.seatDepthCm + 8} cm {depthFit ? '✓' : '·'}</li>
+                    <li>{t('armrestRange', { min: spec.armrestMinCm, max: spec.armrestMaxCm })}</li>
+                    <li>
+                      {t('seatHeightRange', { min: spec.seatHeightMinCm, max: spec.seatHeightMaxCm })}{' '}
+                      {ergoSeatMatch ? '✓' : '·'}
+                    </li>
+                    <li>
+                      {t('heightRange', { min: spec.recommendedMinHeightCm, max: spec.recommendedMaxHeightCm })}{' '}
+                      {heightMatch ? '✓' : '·'}
+                    </li>
+                    <li>
+                      {t('depthFrom', { cm: spec.seatDepthCm + 8 })} {depthFit ? '✓' : '·'}
+                    </li>
                   </ul>
                 </div>
 
@@ -121,7 +131,9 @@ export function ChairFitCalculator({
                           {formatPrice(offer.effectivePrice, offer.currency, locale)}
                         </span>
                         {offer.voucherCode && (
-                          <p className="text-xs font-medium text-amber-700">Mit Code {offer.voucherCode}</p>
+                          <p className="text-xs font-medium text-amber-700">
+                            {t('withCode', { code: offer.voucherCode })}
+                          </p>
                         )}
                       </div>
                       <div className="flex items-center gap-2">
@@ -130,7 +142,7 @@ export function ChairFitCalculator({
                           href={`/${locale}/deal/${offer.slug}`}
                           className="rounded-lg border border-zinc-200 px-3 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
                         >
-                          Preisverlauf
+                          {t('priceHistory')}
                         </Link>
                         <a
                           href={`/go/${encodeURIComponent(offer.slug)}?c=tool`}
@@ -138,7 +150,7 @@ export function ChairFitCalculator({
                           rel="noopener noreferrer nofollow sponsored"
                           className="rounded-lg bg-accent-hover px-3.5 py-2 text-xs font-semibold text-white hover:bg-accent-deep"
                         >
-                          Zum Angebot
+                          {t('viewDeal')}
                         </a>
                       </div>
                     </>
@@ -147,7 +159,7 @@ export function ChairFitCalculator({
                       href={`/${locale}/search?q=${encodeURIComponent(spec.brand)}`}
                       className="rounded-lg border border-zinc-200 px-3.5 py-2 text-xs font-semibold text-zinc-800 hover:bg-zinc-100"
                     >
-                      Aktuelle {spec.brand}-Angebote prüfen
+                      {t('checkBrandOffers', { brand: spec.brand })}
                     </Link>
                   )}
                 </div>

@@ -8,6 +8,8 @@
  * with an empty .env.
  */
 import 'server-only';
+import { createTranslator } from 'next-intl';
+import { getTranslations } from 'next-intl/server';
 import { supabase, supabaseConfigured } from './supabase';
 import { dealsByIds } from './deals.repo';
 import { sendEmail } from '../email/send';
@@ -16,7 +18,29 @@ import { generateConfirmToken, generateUnsubscribeToken } from '../utils/crypto'
 import { decorateAffiliateUrl } from '../utils/affiliate';
 import { siteUrl } from '../utils/site-url';
 import { escapeHtml } from '../utils/escape-html';
+import { LOCALES, DEFAULT_LOCALE, type Locale } from '../i18n/config';
 import type { NormalizedDeal } from '../providers/types';
+
+function normalizeLocale(raw: string | null | undefined): Locale {
+  const base = raw?.split(/[-_]/)[0]?.toLowerCase() ?? '';
+  return (LOCALES as readonly string[]).includes(base) ? (base as Locale) : DEFAULT_LOCALE;
+}
+
+async function getEmailTranslator(rawLocale: string) {
+  const locale = normalizeLocale(rawLocale);
+  try {
+    return await getTranslations({ locale, namespace: 'alertEmail' });
+  } catch {
+    const enMessages = (await import('@/messages/en.json')).default;
+    const locMessages = locale === 'en' ? enMessages : (await import(`@/messages/${locale}.json`)).default;
+    const messages = {
+      ...enMessages,
+      ...locMessages,
+      alertEmail: { ...enMessages.alertEmail, ...(locMessages.alertEmail ?? {}) },
+    };
+    return createTranslator({ locale, messages, namespace: 'alertEmail' });
+  }
+}
 
 const TABLE = 'price_alerts';
 
@@ -76,27 +100,22 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
   const locale = a.locale || 'de';
   const token = generateConfirmToken(normalizedEmail, a.productId);
   const confirmUrl = `${siteUrl()}/api/alerts/confirm?email=${encodeURIComponent(normalizedEmail)}&productId=${encodeURIComponent(a.productId)}&token=${token}&locale=${encodeURIComponent(locale)}`;
-  const isDe = locale.startsWith('de');
+  const t = await getEmailTranslator(locale);
   const safeName = escapeHtml(a.productName);
   const targetFormatted = escapeHtml(formatPrice(a.targetPrice, a.currency, locale));
+  const heading = escapeHtml(t('confirmHeading'));
+  const body = t('confirmBody', { productName: `<strong>${safeName}</strong>`, price: targetFormatted });
+  const cta = escapeHtml(t('confirmCta'));
+  const ignore = escapeHtml(t('confirmIgnore'));
 
   await sendEmail({
     to: normalizedEmail,
-    subject: isDe
-      ? `Bitte bestätige deinen Preisalarm: ${a.productName}`
-      : `Confirm your price alert: ${a.productName}`,
-    html: isDe
-      ? `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
-  <h2 style="margin:0 0 12px">Preisalarm bestätigen</h2>
-  <p style="margin:0 0 12px">Bitte bestätige deine E-Mail-Adresse für den Preisalarm zu <strong>${safeName}</strong> (aktuell ${targetFormatted}).</p>
-  <p style="margin:0 0 20px"><a href="${escapeHtml(confirmUrl)}" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">Preisalarm aktivieren</a></p>
-  <p style="color:#71717a;font-size:12px;margin:0">Falls du diesen Preisalarm nicht angefordert hast, kannst du diese E-Mail ignorieren.</p>
-</div>`
-      : `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
-  <h2 style="margin:0 0 12px">Confirm your price alert</h2>
-  <p style="margin:0 0 12px">Click below to activate your price-drop alert for <strong>${safeName}</strong> (target below ${targetFormatted}).</p>
-  <p style="margin:0 0 20px"><a href="${escapeHtml(confirmUrl)}" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">Activate price alert</a></p>
-  <p style="color:#71717a;font-size:12px;margin:0">If you didn't request this alert, you can safely ignore this email.</p>
+    subject: t('confirmSubject', { productName: a.productName }),
+    html: `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
+  <h2 style="margin:0 0 12px">${heading}</h2>
+  <p style="margin:0 0 12px">${body}</p>
+  <p style="margin:0 0 20px"><a href="${escapeHtml(confirmUrl)}" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">${cta}</a></p>
+  <p style="color:#71717a;font-size:12px;margin:0">${ignore}</p>
 </div>`,
   }).catch(() => false);
 }
@@ -174,11 +193,11 @@ export async function notifyPriceDrops(deals: NormalizedDeal[]): Promise<number>
           channel: 'alert',
         });
 
-    const isDe = locale.startsWith('de');
+    const t = await getEmailTranslator(locale);
     const ok = await sendEmail({
       to: recipientEmail,
-      subject: isDe ? `Preissenkung: ${deal.productName}` : `Price drop: ${deal.productName}`,
-      html: priceDropEmail(deal, Number(row.target_price), unsubUrl, ctaUrl, locale),
+      subject: t('dropSubject', { productName: deal.productName }),
+      html: priceDropEmail(deal, Number(row.target_price), unsubUrl, ctaUrl, locale, t),
       headers: unsubUrl
         ? { 'List-Unsubscribe': `<${unsubUrl}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }
         : undefined,
@@ -227,27 +246,28 @@ function priceDropEmail(
   unsubUrl: string | null,
   ctaUrl: string,
   locale: string,
+  t: Awaited<ReturnType<typeof getEmailTranslator>>,
 ): string {
-  const now = formatPrice(deal.salePrice, deal.currency, locale);
-  const was = formatPrice(targetPrice, deal.currency, locale);
+  const now = escapeHtml(formatPrice(deal.salePrice, deal.currency, locale));
+  const was = escapeHtml(formatPrice(targetPrice, deal.currency, locale));
   const name = escapeHtml(deal.productName);
   const shop = escapeHtml(deal.shopName);
-  const isDe = locale.startsWith('de');
   const unsubFooter = unsubUrl
-    ? ` · <a href="${escapeHtml(unsubUrl)}" style="color:#71717a">${isDe ? 'Abmelden' : 'Unsubscribe'}</a>`
+    ? ` · <a href="${escapeHtml(unsubUrl)}" style="color:#71717a">${escapeHtml(t('unsubscribe'))}</a>`
     : '';
-  if (isDe) {
-    return `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
-  <h2 style="margin:0 0 12px">Gute Nachrichten — der Preis ist gefallen</h2>
-  <p style="margin:0 0 12px"><strong>${name}</strong> kostet jetzt <strong>${now}</strong> (zuvor ${was}) bei ${shop}.</p>
-  <p style="margin:0 0 20px"><a href="${escapeHtml(ctaUrl)}" rel="noopener noreferrer nofollow sponsored" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">Zum Angebot</a></p>
-  <p style="color:#71717a;font-size:12px;margin:0">Du erhältst diese Nachricht wegen deines bestätigten Preisalarms auf DealRadar.${unsubFooter}</p>
-</div>`;
-  }
+  const heading = escapeHtml(t('dropHeading'));
+  const body = t('dropBody', {
+    productName: `<strong>${name}</strong>`,
+    now: `<strong>${now}</strong>`,
+    was,
+    shop,
+  });
+  const cta = escapeHtml(t('dropCta'));
+  const reason = escapeHtml(t('dropReason'));
   return `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
-  <h2 style="margin:0 0 12px">Good news — the price dropped 🎉</h2>
-  <p style="margin:0 0 12px"><strong>${name}</strong> is now <strong>${now}</strong> (was ${was}) at ${shop}.</p>
-  <p style="margin:0 0 20px"><a href="${escapeHtml(ctaUrl)}" rel="noopener noreferrer nofollow sponsored" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">View the deal</a></p>
-  <p style="color:#71717a;font-size:12px;margin:0">You're receiving this because you set a price alert on DealRadar.${unsubFooter}</p>
+  <h2 style="margin:0 0 12px">${heading}</h2>
+  <p style="margin:0 0 12px">${body}</p>
+  <p style="margin:0 0 20px"><a href="${escapeHtml(ctaUrl)}" rel="noopener noreferrer nofollow sponsored" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">${cta}</a></p>
+  <p style="color:#71717a;font-size:12px;margin:0">${reason}${unsubFooter}</p>
 </div>`;
 }

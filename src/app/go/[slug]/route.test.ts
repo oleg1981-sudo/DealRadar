@@ -153,4 +153,27 @@ describe('GET /go/[slug]', () => {
     expect(u.searchParams.get('clickref3')).toBe('GA1.1.123456.1720000000_987654321');
     expect(u.searchParams.get('clickref4')).toBe('web');
   });
+
+  it('accepts c=card for human DealCard clicks while rejecting bots on c=card', async () => {
+    const humanReq = new NextRequest('https://dealradar.me/go/renogy-lifepo4-200ah-awin-1?c=card', {
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      },
+    });
+    const humanRes = await GET(humanReq, { params: { slug: 'renogy-lifepo4-200ah-awin-1' } });
+    expect(humanRes.status).toBe(302);
+    const u = new URL(humanRes.headers.get('location') ?? '');
+    expect(u.hostname).toBe('www.awin1.com');
+    expect(u.searchParams.get('clickref4')).toBe('card');
+    expect(h.clicks).toHaveLength(1);
+    expect(h.clicks[0].channel).toBe('card');
+
+    const botReq = new NextRequest('https://dealradar.me/go/renogy-lifepo4-200ah-awin-1?c=card', {
+      headers: { 'user-agent': 'PerplexityBot/1.0' },
+    });
+    const botRes = await GET(botReq, { params: { slug: 'renogy-lifepo4-200ah-awin-1' } });
+    expect(botRes.status).toBe(302);
+    expect(botRes.headers.get('location')).toBe('https://dealradar.me/de/deal/renogy-lifepo4-200ah-awin-1');
+    expect(h.clicks).toHaveLength(1);
+  });
 });

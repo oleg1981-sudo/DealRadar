@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { setRequestLocale } from 'next-intl/server';
+import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getAllActiveAndRevokedPromotions, type MerchantPromotion } from '@/lib/db/promotions.repo';
 import { queryDeals } from '@/lib/db/deals.repo';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
@@ -24,6 +24,7 @@ function matchMerchantPromos(promos: MerchantPromotion[], merchantSlug: string) 
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const t = await getTranslations({ locale: params.locale, namespace: 'vouchersHub' });
   const allPromos = await getAllActiveAndRevokedPromotions();
   const matched = matchMerchantPromos(allPromos, params.merchant);
   const nowMs = Date.now();
@@ -33,8 +34,8 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
   const merchantLabel = matched[0]?.advertiserName || params.merchant.replace(/-/g, ' ');
   return {
-    title: `${merchantLabel} Gutscheine & geprüfte Rabatte | DealRadar`,
-    description: `Verifizierte Gutscheincodes, Effektivpreise und Stornierungs-Hinweise für ${merchantLabel} im deutschen Markt.`,
+    title: t('merchantMetaTitle', { merchant: merchantLabel }),
+    description: t('merchantMetaDescription', { merchant: merchantLabel }),
     robots: shouldIndex ? { index: true, follow: true } : { index: false, follow: true },
     alternates: { canonical: `${siteUrl()}/de/gutscheine/${params.merchant}` },
   };
@@ -42,6 +43,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function MerchantVoucherHubPage({ params }: Props) {
   setRequestLocale(params.locale);
+  const t = await getTranslations({ locale: params.locale, namespace: 'vouchersHub' });
   const base = siteUrl();
   const allPromos = await getAllActiveAndRevokedPromotions();
   const matched = matchMerchantPromos(allPromos, params.merchant);
@@ -69,22 +71,25 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
     <div className="mx-auto max-w-4xl px-4 py-10">
       <nav className="mb-4 text-xs text-zinc-500">
         <Link href={`/${params.locale}/gutscheine`} className="hover:underline">
-          Alle Gutscheine
+          {t('breadcrumbAll')}
         </Link>{' '}
         › <span>{merchantName}</span>
       </nav>
 
       <header className="mb-8">
-        <h1 className="text-3xl font-bold tracking-tight text-zinc-900">{merchantName} Gutscheine & Angebote</h1>
-        <p className="mt-2 text-sm text-zinc-600">
-          Geprüfte Gutscheincodes mit automatischem Abgleich gegen den jeweiligen Einzelproduktpreis.
-        </p>
+        <h1 className="text-3xl font-bold tracking-tight text-zinc-900">
+          {t('merchantTitle', { merchant: merchantName })}
+        </h1>
+        <p className="mt-2 text-sm text-zinc-600">{t('merchantSubtitle')}</p>
       </header>
 
       <section className="space-y-4">
         {activePromos.length === 0 ? (
           <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-5 text-sm text-zinc-600">
-            Für <strong>{merchantName}</strong> liegt aktuell kein aktiver AWIN-Gutscheincode vor.
+            {t.rich('noActivePromo', {
+              merchant: merchantName,
+              strong: (chunks) => <strong>{chunks}</strong>,
+            })}
           </div>
         ) : (
           activePromos.map((promo) => {
@@ -105,11 +110,11 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                   endsAt={promo.endsAt}
                   terms={promo.terms}
                   labels={{
-                    heading: 'Aktiver Gutscheincode',
-                    effectivePrice: 'Beispiel-Effektivpreis',
-                    copyAndGo: 'Code kopieren & zum Shop',
-                    copied: 'Kopiert',
-                    validUntil: 'Gültig bis',
+                    heading: t('voucherHeading'),
+                    effectivePrice: t('voucherEffectivePrice'),
+                    copyAndGo: t('voucherCopyAndGo'),
+                    copied: t('voucherCopied'),
+                    validUntil: t('voucherValidUntil'),
                   }}
                 />
               );
@@ -119,7 +124,8 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                 <p className="font-semibold text-zinc-900">{promo.title}</p>
                 {promo.code && (
                   <p className="mt-1">
-                    Code: <code className="rounded bg-white px-2 py-0.5 font-mono font-bold">{promo.code}</code>
+                    {t('codeLabel')}{' '}
+                    <code className="rounded bg-white px-2 py-0.5 font-mono font-bold">{promo.code}</code>
                   </p>
                 )}
                 {promo.terms && <p className="mt-1 text-xs text-zinc-600">{promo.terms}</p>}
@@ -130,11 +136,11 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
 
         {revokedPromos.length > 0 && (
           <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 text-xs text-zinc-700">
-            <p className="font-semibold text-zinc-900">Widerrufene / beendete Codes (Transparenz-Log)</p>
+            <p className="font-semibold text-zinc-900">{t('revokedHeading')}</p>
             <ul className="mt-2 list-disc pl-4 space-y-1">
               {revokedPromos.map((r) => (
                 <li key={r.promotionId}>
-                  <code className="font-mono font-semibold">{r.code || r.promotionId}</code> — {r.title} (Widerrufen)
+                  <code className="font-mono font-semibold">{r.code || r.promotionId}</code> — {r.title} ({t('revokedTag')})
                 </li>
               ))}
             </ul>
@@ -144,7 +150,9 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
 
       {scopedDeals.length > 0 && (
         <section className="mt-10">
-          <h2 className="mb-4 text-xl font-bold text-zinc-900">Top-Produkte von {merchantName}</h2>
+          <h2 className="mb-4 text-xl font-bold text-zinc-900">
+            {t('topProductsHeading', { merchant: merchantName })}
+          </h2>
           <div className="grid gap-4 sm:grid-cols-2">
             {scopedDeals.map((d) => {
               const offer = resolveVerifiedOffer({ deal: d, promotions: matched, baseUrl: base });
@@ -169,7 +177,7 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                       rel="noopener noreferrer nofollow sponsored"
                       className="rounded-lg bg-accent-hover px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-deep"
                     >
-                      Zum Angebot
+                      {t('viewDeal')}
                     </a>
                   </div>
                 </div>

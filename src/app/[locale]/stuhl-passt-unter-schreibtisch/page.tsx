@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { setRequestLocale } from 'next-intl/server';
+import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { queryDeals } from '@/lib/db/deals.repo';
 import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
@@ -12,17 +12,18 @@ interface Props {
   params: { locale: string };
 }
 
-export async function generateMetadata(): Promise<Metadata> {
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const t = await getTranslations({ locale: params.locale, namespace: 'chairFit' });
   return {
-    title: 'Passt der Stuhl unter meinen Schreibtisch? Rechner & Preise | DealRadar',
-    description:
-      'Interaktiver Größen- und Armlehnen-Rechner für ergonomische Bürostühle (AutoFull, COLAMY) gegen deine exakte Schreibtisch-Unterkante.',
+    title: t('metaTitle'),
+    description: t('metaDescription'),
     alternates: { canonical: `${siteUrl()}/de/stuhl-passt-unter-schreibtisch` },
   };
 }
 
 export default async function ChairFitPage({ params }: Props) {
   setRequestLocale(params.locale);
+  const t = await getTranslations({ locale: params.locale, namespace: 'chairFit' });
   const base = siteUrl();
 
   const [autofull, colamy, ergo] = await Promise.all([
@@ -57,13 +58,9 @@ export default async function ChairFitPage({ params }: Props) {
   return (
     <div className="mx-auto max-w-4xl px-4 py-10">
       <header className="mb-8">
-        <p className="text-xs font-semibold uppercase tracking-wider text-accent-hover">Ergonomie-Check · Maße & Live-Preise</p>
-        <h1 className="mt-2 text-3xl font-bold tracking-tight text-zinc-900">
-          Passt der Stuhl unter meinen Schreibtisch?
-        </h1>
-        <p className="mt-2 text-sm text-zinc-600">
-          Gib deine gemessene Tisch-Unterkante, Körpergröße und Schreibtisch-Tiefe an — wir prüfen sofort Armlehnen-Freiraum und Sitzhöhe gegen geprüfte Shop-Angebote.
-        </p>
+        <p className="text-xs font-semibold uppercase tracking-wider text-accent-hover">{t('eyebrow')}</p>
+        <h1 className="mt-2 text-3xl font-bold tracking-tight text-zinc-900">{t('title')}</h1>
+        <p className="mt-2 text-sm text-zinc-600">{t('subtitle')}</p>
       </header>
 
       <ChairFitCalculator locale={params.locale} liveOffers={liveOffers} />

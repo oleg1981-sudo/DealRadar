@@ -11,8 +11,9 @@ import {
   isActiveCountry,
   resolveActiveCountry,
 } from './countries';
-// routing.ts is the shipped list (13) — lib/i18n/config.ts still lists only 10.
+// routing.ts is the shipped list (13) — lib/i18n/config.ts must re-export all 13.
 import { LOCALES } from '../../i18n/routing';
+import { LOCALES as CONFIG_LOCALES, DEFAULT_LOCALE } from '../i18n/config';
 
 describe('countryName', () => {
   it('localises the country into the reader’s language', () => {
@@ -66,5 +67,14 @@ describe('active market resolution', () => {
     expect(resolveActiveCountry('FR')).toBe('DE');
     expect(resolveActiveCountry('US')).toBe('DE');
     expect(resolveActiveCountry(undefined)).toBe('DE');
+  });
+
+  it('keeps @/lib/i18n/config LOCALES synchronized with all 13 locales in @/i18n/routing', () => {
+    expect(CONFIG_LOCALES).toEqual(LOCALES);
+    expect(CONFIG_LOCALES).toHaveLength(13);
+    for (const nordic of ['da', 'fi', 'no']) {
+      expect(CONFIG_LOCALES).toContain(nordic);
+    }
+    expect(DEFAULT_LOCALE).toBe('en');
   });
 });

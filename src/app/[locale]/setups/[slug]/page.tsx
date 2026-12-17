@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import { setRequestLocale } from 'next-intl/server';
+import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { CURATED_SETUPS, resolveSetupItems } from '@/lib/tools/setups';
 import { formatPrice } from '@/lib/utils/format';
 import { siteUrl } from '@/lib/utils/site-url';
@@ -16,9 +16,12 @@ interface Props {
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const setup = CURATED_SETUPS.find((s) => s.slug === params.slug);
   if (!setup) return {};
+  const t = await getTranslations({ locale: params.locale, namespace: 'setupsHub' });
+  const title = t(`items.${setup.slug}.title`);
+  const summary = t(`items.${setup.slug}.summary`);
   return {
-    title: `${setup.title} | DealRadar`,
-    description: setup.summary,
+    title: t('detailMetaTitle', { title }),
+    description: summary,
     alternates: { canonical: `${siteUrl()}/de/setups/${setup.slug}` },
   };
 }
@@ -28,29 +31,35 @@ export default async function SetupDetailPage({ params }: Props) {
   const setup = CURATED_SETUPS.find((s) => s.slug === params.slug);
   if (!setup) notFound();
 
+  const t = await getTranslations({ locale: params.locale, namespace: 'setupsHub' });
   const base = siteUrl();
   const items = await resolveSetupItems(setup, base);
   const iframeSnippet = `<iframe src="${base}/api/widget/${setup.slug}" width="100%" height="240" loading="lazy" style="border:0;border-radius:12px"></iframe>`;
+  const localizedTitle = t(`items.${setup.slug}.title`);
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-10">
       <nav className="mb-4 text-xs text-zinc-500">
         <Link href={`/${params.locale}/setups`} className="hover:underline">
-          Alle Setups
+          {t('breadcrumbAll')}
         </Link>{' '}
-        › <span>{setup.title}</span>
+        › <span>{localizedTitle}</span>
       </nav>
 
       <header className="mb-8">
-        <span className="text-xs font-semibold uppercase tracking-wider text-accent-hover">{setup.audience}</span>
-        <h1 className="mt-2 text-3xl font-bold tracking-tight text-zinc-900">{setup.title}</h1>
-        <p className="mt-2 text-sm text-zinc-600">{setup.summary}</p>
+        <span className="text-xs font-semibold uppercase tracking-wider text-accent-hover">
+          {t(`items.${setup.slug}.audience`)}
+        </span>
+        <h1 className="mt-2 text-3xl font-bold tracking-tight text-zinc-900">{localizedTitle}</h1>
+        <p className="mt-2 text-sm text-zinc-600">{t(`items.${setup.slug}.summary`)}</p>
       </header>
 
       <div className="space-y-4">
-        {items.map((item) => (
+        {items.map((item, idx) => (
           <div key={item.role} className="rounded-2xl border border-zinc-200 bg-white p-5">
-            <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">{item.role}</p>
+            <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+              {t(`items.${setup.slug}.slot${idx}`)}
+            </p>
             {item.deal ? (
               <div className="mt-2 flex flex-wrap items-center justify-between gap-4">
                 <div>
@@ -62,7 +71,7 @@ export default async function SetupDetailPage({ params }: Props) {
                   </Link>
                   <p className="mt-1 text-xs text-zinc-500">
                     {item.deal.shopName}
-                    {item.voucherCode ? ` · Gutschein: ${item.voucherCode}` : ''}
+                    {item.voucherCode ? ` · ${t('voucherLabel', { code: item.voucherCode })}` : ''}
                   </p>
                 </div>
                 <div className="flex items-center gap-3">
@@ -77,22 +86,25 @@ export default async function SetupDetailPage({ params }: Props) {
                       rel="noopener noreferrer nofollow sponsored"
                       className="rounded-lg bg-accent-hover px-3.5 py-2 text-xs font-semibold text-white hover:bg-accent-deep"
                     >
-                      Zum Angebot
+                      {t('viewDeal')}
                     </a>
                   )}
                 </div>
               </div>
             ) : (
-              <p className="mt-2 text-sm text-zinc-500">Derzeit kein aktives Angebot in diesem Slot gelistet.</p>
+              <p className="mt-2 text-sm text-zinc-500">{t('noActiveDeal')}</p>
             )}
           </div>
         ))}
       </div>
 
       <section className="mt-10 rounded-2xl border border-zinc-200 bg-zinc-50 p-6">
-        <h2 className="text-base font-bold text-zinc-900">Live-Preis-Widget für Blogs & Creator</h2>
+        <h2 className="text-base font-bold text-zinc-900">{t('widgetHeading')}</h2>
         <p className="mt-1 text-xs text-zinc-600">
-          Automatisch aktualisierte Preisbox (JSON unter <code>/api/widget/{setup.slug}?format=json</code>):
+          {t.rich('widgetDescription', {
+            slug: setup.slug,
+            code: (chunks) => <code>{chunks}</code>,
+          })}
         </p>
         <pre className="mt-3 overflow-x-auto rounded-lg border border-zinc-200 bg-white p-3 text-xs text-zinc-800">
           {iframeSnippet}

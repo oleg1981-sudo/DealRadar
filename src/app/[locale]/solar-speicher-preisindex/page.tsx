@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { setRequestLocale } from 'next-intl/server';
+import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { queryDeals } from '@/lib/db/deals.repo';
 import { getPromotionsForMerchant, type MerchantPromotion } from '@/lib/db/promotions.repo';
 import { buildSolarIndexRows } from '@/lib/tools/solar-index';
@@ -14,17 +14,18 @@ interface Props {
   params: { locale: string };
 }
 
-export async function generateMetadata(): Promise<Metadata> {
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const t = await getTranslations({ locale: params.locale, namespace: 'solarIndex' });
   return {
-    title: 'Solar- & LiFePO4 Speicher-Preisindex (€/kWh) | DealRadar',
-    description:
-      'Aktuelle Lieferpreise pro Kilowattstunde (€/kWh) für LiFePO4-Batterien, Balkonkraftwerk-Speicher und Solar-Kits in Deutschland inklusive geprüfter Gutscheincodes.',
+    title: t('metaTitle'),
+    description: t('metaDescription'),
     alternates: { canonical: `${siteUrl()}/de/solar-speicher-preisindex` },
   };
 }
 
 export default async function SolarIndexPage({ params }: Props) {
   setRequestLocale(params.locale);
+  const t = await getTranslations({ locale: params.locale, namespace: 'solarIndex' });
   const base = siteUrl();
 
   const [lifepoPool, renogyPool, solarPool] = await Promise.all([
@@ -48,7 +49,7 @@ export default async function SolarIndexPage({ params }: Props) {
   const jsonLd = {
     '@context': 'https://schema.org/',
     '@type': 'ItemList',
-    name: 'Solar- & LiFePO4 Speicher-Preisindex (€/kWh)',
+    name: t('title'),
     numberOfItems: rows.length,
     itemListElement: rows.slice(0, 20).map((row, idx) => ({
       '@type': 'ListItem',
@@ -65,42 +66,41 @@ export default async function SolarIndexPage({ params }: Props) {
         dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd).replace(/</g, '\\u003c') }}
       />
       <header className="mb-8">
-        <p className="text-xs font-semibold uppercase tracking-wider text-accent-hover">DACH Preis-Evidenz · LiFePO4 & Solar</p>
-        <h1 className="mt-2 text-3xl font-bold tracking-tight text-zinc-900">
-          Solar- & LiFePO4 Speicher-Preisindex (€/kWh)
-        </h1>
-        <p className="mt-2 max-w-3xl text-sm text-zinc-600">
-          Sortiert nach dem effektiven Bruttopreis pro kWh Speicherkapazität — inklusive automatischer Einrechnung verifizierter Händler-Gutscheine.
-        </p>
+        <p className="text-xs font-semibold uppercase tracking-wider text-accent-hover">{t('eyebrow')}</p>
+        <h1 className="mt-2 text-3xl font-bold tracking-tight text-zinc-900">{t('title')}</h1>
+        <p className="mt-2 max-w-3xl text-sm text-zinc-600">{t('subtitle')}</p>
         <div className="mt-4 flex flex-wrap items-center gap-3 text-xs">
           <SponsoredBadge />
           <Link href={`/${params.locale}/gutscheine/renogy-de`} className="rounded-lg border border-zinc-200 px-3 py-1.5 font-medium text-zinc-800 hover:bg-zinc-50">
-            Renogy DE Gutscheine
+            {t('renogyVouchersLink')}
           </Link>
           <Link href={`/${params.locale}/setups/renogy-camper-lifepo4`} className="rounded-lg border border-zinc-200 px-3 py-1.5 font-medium text-zinc-800 hover:bg-zinc-50">
-            Camper LiFePO4 Setup
+            {t('camperSetupLink')}
           </Link>
         </div>
       </header>
 
       {rows.length === 0 ? (
         <div className="rounded-2xl border border-zinc-200 bg-zinc-50 p-8 text-center text-sm text-zinc-600">
-          Aktuell werden die neuesten Batterie- und Solar-Feeds synchronisiert. Schau in Kürze wieder vorbei oder prüfe direkt unsere{' '}
-          <Link href={`/${params.locale}/gutscheine`} className="font-semibold text-accent underline">
-            geprüften Händler-Gutscheine
-          </Link>.
+          {t.rich('emptyState', {
+            link: (chunks) => (
+              <Link href={`/${params.locale}/gutscheine`} className="font-semibold text-accent underline">
+                {chunks}
+              </Link>
+            ),
+          })}
         </div>
       ) : (
         <div className="overflow-x-auto rounded-2xl border border-zinc-200 bg-white">
           <table className="w-full text-left text-sm">
             <thead className="border-b border-zinc-200 bg-zinc-50 text-xs uppercase text-zinc-500">
               <tr>
-                <th className="px-4 py-3">Modell</th>
-                <th className="px-4 py-3">Kapazität</th>
-                <th className="px-4 py-3">Effektivpreis</th>
-                <th className="px-4 py-3">€/kWh</th>
-                <th className="px-4 py-3">Shop</th>
-                <th className="px-4 py-3 text-right">Aktion</th>
+                <th className="px-4 py-3">{t('colModel')}</th>
+                <th className="px-4 py-3">{t('colCapacity')}</th>
+                <th className="px-4 py-3">{t('colEffectivePrice')}</th>
+                <th className="px-4 py-3">{t('colEurPerKwh')}</th>
+                <th className="px-4 py-3">{t('colShop')}</th>
+                <th className="px-4 py-3 text-right">{t('colAction')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-100">
@@ -115,7 +115,7 @@ export default async function SolarIndexPage({ params }: Props) {
                     </Link>
                     {r.voucherCode && (
                       <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-semibold text-amber-900">
-                        Code: {r.voucherCode}
+                        {t('codePrefix', { code: r.voucherCode })}
                       </span>
                     )}
                   </td>
@@ -136,7 +136,7 @@ export default async function SolarIndexPage({ params }: Props) {
                       rel="noopener noreferrer nofollow sponsored"
                       className="inline-flex rounded-lg bg-accent-hover px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-deep"
                     >
-                      Zum Angebot
+                      {t('viewDeal')}
                     </a>
                   </td>
                 </tr>

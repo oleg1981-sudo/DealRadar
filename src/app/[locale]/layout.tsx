@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { Inter } from 'next/font/google';
 import { notFound } from 'next/navigation';
 import { NextIntlClientProvider } from 'next-intl';
-import { getMessages, setRequestLocale } from 'next-intl/server';
+import { getMessages, getTranslations, setRequestLocale } from 'next-intl/server';
 import { routing, type Locale } from '@/i18n/routing';
 import { Header } from '@/components/layout/Header';
 import { CategoryMenu } from '@/components/layout/CategoryMenu';
@@ -18,29 +18,50 @@ import '../globals.css';
 
 const inter = Inter({ subsets: ['latin'], variable: '--font-inter', display: 'swap' });
 
-export const metadata: Metadata = {
-  metadataBase: new URL(siteUrl()),
-  title: { default: 'DealRadar — best local deals across Europe', template: '%s · DealRadar' },
-  description: 'Geo-located European price comparison: the biggest discounts from local shops, by category.',
-  openGraph: {
-    siteName: 'DealRadar',
-    type: 'website',
-    // Square brand mark (828×828) — accepted by OG consumers and AI answer
-    // engines; PDPs override with product imagery where available.
-    images: [{ url: '/dealradar-logo.png', width: 828, height: 828, alt: 'DealRadar — European deal radar logo' }],
-  },
-  twitter: {
-    card: 'summary',
-    images: ['/dealradar-logo.png'],
-  },
-};
+export async function generateMetadata({
+  params,
+}: {
+  params: Promise<{ locale: string }>;
+}): Promise<Metadata> {
+  const { locale } = await params;
+  if (!routing.locales.includes(locale as Locale)) notFound();
+  const t = await getTranslations({ locale, namespace: 'site' });
+  return {
+    metadataBase: new URL(siteUrl()),
+    title: { default: t('title'), template: t('titleTemplate') },
+    description: t('description'),
+    openGraph: {
+      siteName: 'DealRadar',
+      type: 'website',
+      // Square brand mark (828×828) — accepted by OG consumers and AI answer
+      // engines; PDPs override with product imagery where available.
+      images: [{ url: '/dealradar-logo.png', width: 828, height: 828, alt: t('logoAlt') }],
+    },
+    twitter: {
+      card: 'summary',
+      images: ['/dealradar-logo.png'],
+    },
+  };
+}
+
+const PLACEHOLDER_COMPANY = 'DealRadar Europe Ltd.';
+const PLACEHOLDER_VAT = 'BE 0123.456.789';
 
 // Brand-entity signal for search/answer engines (GEO/AEO): one Organization
 // node with description, domain expertise, and contact point on every page.
 function buildOrgJsonLd(): string {
   const base = siteUrl();
-  const email = process.env.IMPRINT_EMAIL?.trim();
-  const address = process.env.IMPRINT_ADDRESS?.trim();
+  const company = process.env.IMPRINT_COMPANY_NAME?.trim();
+  const vat = process.env.IMPRINT_VAT_ID?.trim();
+  const isPlaceholder = company === PLACEHOLDER_COMPANY || vat === PLACEHOLDER_VAT;
+  const email = !isPlaceholder ? process.env.IMPRINT_EMAIL?.trim() : undefined;
+  const addressLines = !isPlaceholder
+    ? (process.env.IMPRINT_ADDRESS_LINES?.trim() || '')
+        .split('|')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const address = addressLines.join(', ');
   return JSON.stringify({
     '@context': 'https://schema.org',
     '@type': 'Organization',
@@ -64,7 +85,6 @@ function buildOrgJsonLd(): string {
     ...(address ? { address: { '@type': 'PostalAddress', streetAddress: address } } : {}),
   }).replace(/</g, '\\u003c');
 }
-const ORG_JSONLD = buildOrgJsonLd();
 
 export function generateStaticParams() {
   return routing.locales.map((locale) => ({ locale }));
@@ -85,11 +105,12 @@ export default async function LocaleLayout({
   await initProviders();
 
   const messages = await getMessages();
+  const orgJsonLd = buildOrgJsonLd();
 
   return (
     <html lang={locale} className={inter.variable}>
       <body className="font-sans">
-        <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: ORG_JSONLD }} />
+        <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: orgJsonLd }} />
         <NextIntlClientProvider messages={messages}>
           <LocationProvider>
             <Header />

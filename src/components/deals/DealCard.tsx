@@ -12,7 +12,6 @@ import { DealIndexBadge } from './DealIndexBadge';
 import { SponsoredBadge } from './SponsoredBadge';
 import { formatPrice, formatDiscount } from '@/lib/utils/format';
 import { priceWindow, priceSeries } from '@/lib/utils/price-history';
-import { decorateAffiliateUrl } from '@/lib/utils/affiliate';
 import { displayShopName } from '@/lib/utils/shop';
 import { gaItemAttr } from '@/lib/analytics/items';
 import { slugify } from '@/lib/utils/slug';
@@ -24,13 +23,6 @@ import type { NormalizedDeal } from '@/lib/providers/types';
 export function DealCard({ deal, priority = false, listName }: { deal: NormalizedDeal; priority?: boolean; listName?: string }) {
   const t = useTranslations('deal');
   const locale = useLocale();
-  const href = decorateAffiliateUrl({
-    shopUrl: deal.shopUrl,
-    source: deal.source,
-    country: deal.country,
-    category: deal.category,
-    productId: deal.productId,
-  });
   // Recorded series (batch-fetched in DealGrid) → the card plots the SAME real
   // cardiogram as the detail page; empty falls back to the compare-at range.
   const history = deal.priceHistory ?? [];
@@ -38,6 +30,15 @@ export function DealCard({ deal, priority = false, listName }: { deal: Normalize
   const series = priceSeries(deal, history);
   const dealSlug = deal.slug || `${slugify(deal.productName)}-${deal.productId.replace(/[^a-z0-9]/gi, '-')}`;
   const dealPageUrl = `/${locale}/deal/${dealSlug}`;
+  const href = `/go/${encodeURIComponent(dealSlug)}?c=card`;
+  const basisLabel =
+    deal.discountPercent > 0
+      ? deal.referencePriceBasis === 'uvp'
+        ? t('basisUvp')
+        : deal.referencePriceBasis === 'observed_history'
+          ? t('basisObservedHistory')
+          : t('basisMerchantPrevious')
+      : null;
 
   return (
     <Card className="group flex flex-col overflow-hidden">
@@ -92,14 +93,17 @@ export function DealCard({ deal, priority = false, listName }: { deal: Normalize
           <span>{displayShopName(deal.shopName)}</span>
         </div>
 
-        <div className="mt-auto flex items-baseline gap-2 pt-2">
+        <div className="mt-auto flex flex-wrap items-baseline gap-x-2 gap-y-0.5 pt-2">
           <span className="text-lg font-semibold text-zinc-900">
             {formatPrice(deal.salePrice, deal.currency, locale)}
           </span>
           {deal.discountPercent > 0 && (
-            <s className="text-sm text-zinc-500">
-              {formatPrice(deal.originalPrice, deal.currency, locale)}
-            </s>
+            <span className="inline-flex items-baseline gap-1 text-zinc-500">
+              <s className="text-sm">
+                {formatPrice(deal.originalPrice, deal.currency, locale)}
+              </s>
+              {basisLabel && <span className="text-[11px] leading-tight">({basisLabel})</span>}
+            </span>
           )}
         </div>
         {/* Regular-price rows: the last RECORDED deal price as honest context

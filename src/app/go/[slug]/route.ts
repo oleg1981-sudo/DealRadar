@@ -9,7 +9,7 @@ import { siteUrl } from '@/lib/utils/site-url';
 
 export const runtime = 'nodejs';
 
-const ALLOWED_CHANNELS = new Set(['web', 'voucher', 'mcp', 'md', 'alert', 'tool', 'widget', 'api']);
+const ALLOWED_CHANNELS = new Set(['web', 'card', 'voucher', 'mcp', 'md', 'alert', 'tool', 'widget', 'api']);
 
 const SAFE_RESPONSE_HEADERS = {
   'Cache-Control': 'private, no-store',

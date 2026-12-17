@@ -185,4 +185,44 @@ describe('notifyPendingAlerts', () => {
     expect(h.eqCalls).toContainEqual(['confirmed', true]);
     expect(h.emails[0].html).toContain('/go/product-awin%3ADE%3Aadv127459%3A1?c=alert');
   });
+
+  it('localizes DOI confirmation and price-drop emails into de, en, fr, pl, da, fi, no via createTranslator fallback', async () => {
+    const testLocales = ['de', 'en', 'fr', 'pl', 'da', 'fi', 'no'] as const;
+    const confirmSubjects = new Set<string>();
+    const dropSubjects = new Set<string>();
+
+    for (const loc of testLocales) {
+      h.emails.length = 0;
+      await createPriceAlert({
+        email: `user-${loc}@example.com`,
+        productId: `p-${loc}`,
+        productName: 'Test Item',
+        targetPrice: 199,
+        currency: 'EUR',
+        locale: loc,
+      });
+      expect(h.emails).toHaveLength(1);
+      expect(h.emails[0].subject).toContain('Test Item');
+      expect(h.emails[0].html).toContain(`locale=${loc}`);
+      confirmSubjects.add(h.emails[0].subject);
+
+      h.emails.length = 0;
+      h.rows.length = 0;
+      h.rows.push({
+        id: `id-${loc}`,
+        email: `user-${loc}@example.com`,
+        target_price: 199,
+        product_id: `p-${loc}`,
+        locale: loc,
+      });
+      const sent = await notifyPriceDrops([deal(`p-${loc}`, 149)]);
+      expect(sent).toBe(1);
+      expect(h.emails).toHaveLength(1);
+      expect(h.emails[0].subject).toContain(`Product p-${loc}`);
+      dropSubjects.add(h.emails[0].subject);
+    }
+
+    expect(confirmSubjects.size).toBe(testLocales.length);
+    expect(dropSubjects.size).toBe(testLocales.length);
+  });
 });
