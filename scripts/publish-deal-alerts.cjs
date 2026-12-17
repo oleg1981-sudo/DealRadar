@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 /**
- * Outbound High-EV Deal & Voucher Alert Broadcaster (Telegram / Discord).
+ * Outbound High-EV Deal & Voucher Alert Broadcaster
+ * (Telegram / Discord / WhatsApp Cloud API / Opt-In Distribution Webhook).
  *
- * Selects newly promoted DACH hardware deals (sale_price >= 80 EUR with >=15%
- * discount or active AWIN voucher), deduplicates against previously announced
- * IDs in ops_metrics, and posts concise German notifications when webhook / bot
- * credentials are configured. No-ops cleanly when secrets are unset.
+ * Anti-spam & compliance rules:
+ * - Max 3 broadcasts per run (`MAX_BROADCASTS_PER_RUN = 3`), max 1 item per merchant.
+ * - Strict quality floor: `sale_price >= 80 EUR` and (`discount_percent >= 15` or active promo).
+ * - Mandatory `[Anzeige]` commercial disclosure + `/go/<slug>?c=alert` tracking link.
+ * - Opt-in / owned channels ONLY — automated posting to community forums such as
+ *   mydealz.de or Reddit is strictly prohibited.
+ * - No-ops cleanly when channel credentials are unset.
  */
 'use strict';
 
@@ -13,6 +17,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const IS_MAIN = require.main === module;
+const MAX_BROADCASTS_PER_RUN = 3;
+const ANTI_SPAM_POLICY = Object.freeze({
+  maxBroadcastsPerRun: MAX_BROADCASTS_PER_RUN,
+  maxPerMerchantPerRun: 1,
+  minSalePriceEur: 80,
+  minDiscountPercent: 15,
+  requireDisclosure: '[Anzeige]',
+  prohibitedCommunities: ['mydealz.de', 'reddit'],
+});
 
 function loadEnvLocal() {
   const p = path.join(process.cwd(), '.env.local');
@@ -29,20 +42,47 @@ function loadEnvLocal() {
   }
 }
 
+function parseRecipientList(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  return [...new Set(
+    raw
+      .split(/[,;\n]/)
+      .map((s) => s.trim().replace(/[^\d+]/g, '').replace(/^\+/, ''))
+      .filter((s) => s.length >= 6),
+  )];
+}
+
 function selectPublishableDeals(deals, alreadySentSet = new Set(), promoByMerchant = new Map(), maxItems = 3) {
+  const cap = Math.min(MAX_BROADCASTS_PER_RUN, Math.max(0, Number(maxItems) || 0));
+  if (!Array.isArray(deals) || cap === 0) return [];
+
   const candidates = [];
   for (const d of deals) {
-    if (d.hidden || alreadySentSet.has(d.product_id)) continue;
+    if (!d || d.hidden || alreadySentSet.has(d.product_id)) continue;
     const price = Number(d.sale_price);
     const discount = Number(d.discount_percent || 0);
-    const hasPromo = d.merchant_id && promoByMerchant.has(String(d.merchant_id));
-    if (!Number.isFinite(price) || price < 80) continue;
-    if (discount < 15 && !hasPromo) continue;
+    const hasPromo = Boolean(d.merchant_id && promoByMerchant.has(String(d.merchant_id)));
+    if (!Number.isFinite(price) || price < ANTI_SPAM_POLICY.minSalePriceEur) continue;
+    if (discount < ANTI_SPAM_POLICY.minDiscountPercent && !hasPromo) continue;
     candidates.push({ deal: d, promo: hasPromo ? promoByMerchant.get(String(d.merchant_id)) : null });
   }
-  return candidates
-    .sort((a, b) => Number(b.deal.discount_percent || 0) - Number(a.deal.discount_percent || 0) || Number(b.deal.sale_price) - Number(a.deal.sale_price))
-    .slice(0, maxItems);
+
+  candidates.sort(
+    (a, b) =>
+      Number(b.deal.discount_percent || 0) - Number(a.deal.discount_percent || 0) ||
+      Number(b.deal.sale_price) - Number(a.deal.sale_price),
+  );
+
+  const seenMerchants = new Set();
+  const selected = [];
+  for (const item of candidates) {
+    const diversityKey = String(item.deal.merchant_id || item.deal.shop_name || item.deal.product_id);
+    if (seenMerchants.has(diversityKey)) continue;
+    seenMerchants.add(diversityKey);
+    selected.push(item);
+    if (selected.length >= cap) break;
+  }
+  return selected;
 }
 
 function formatAlertMessage({ deal, promo }, siteBase = 'https://dealradar.me') {
@@ -61,17 +101,99 @@ function formatAlertMessage({ deal, promo }, siteBase = 'https://dealradar.me') 
     .join('\n');
 }
 
+async function broadcastItem(item, channels, siteBase, fetchImpl = fetch) {
+  const text = formatAlertMessage(item, siteBase);
+  const slug = item.deal.slug || item.deal.product_id;
+  const base = siteBase.replace(/\/+$/, '');
+  const goUrl = `${base}/go/${encodeURIComponent(slug)}?c=alert`;
+  const pdpUrl = `${base}/de/deal/${encodeURIComponent(slug)}`;
+  let deliveredCount = 0;
+
+  if (channels.tgToken && channels.tgChat) {
+    const res = await fetchImpl(`https://api.telegram.org/bot${channels.tgToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: channels.tgChat, text, disable_web_page_preview: false }),
+    });
+    if (res.ok) deliveredCount++;
+    else console.warn(`[publish-alerts] Telegram HTTP ${res.status}`);
+  }
+
+  if (channels.discordUrl) {
+    const res = await fetchImpl(channels.discordUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: text }),
+    });
+    if (res.ok) deliveredCount++;
+    else console.warn(`[publish-alerts] Discord HTTP ${res.status}`);
+  }
+
+  if (channels.waToken && channels.waPhoneId && channels.waRecipients.length > 0) {
+    for (const to of channels.waRecipients) {
+      const res = await fetchImpl(`https://graph.facebook.com/v21.0/${encodeURIComponent(channels.waPhoneId)}/messages`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${channels.waToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          to,
+          type: 'text',
+          text: { preview_url: true, body: text },
+        }),
+      });
+      if (res.ok) deliveredCount++;
+      else console.warn(`[publish-alerts] WhatsApp (${to.slice(-4)}) HTTP ${res.status}`);
+    }
+  }
+
+  if (channels.distributionWebhookUrl) {
+    const res = await fetchImpl(channels.distributionWebhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'dealradar-alert',
+        disclosure: ANTI_SPAM_POLICY.requireDisclosure,
+        productId: item.deal.product_id,
+        slug,
+        productName: item.deal.product_name,
+        shopName: item.deal.shop_name,
+        salePrice: Number(item.deal.sale_price),
+        currency: item.deal.currency || 'EUR',
+        discountPercent: Number(item.deal.discount_percent || 0),
+        voucherCode: item.promo?.code || null,
+        goUrl,
+        pdpUrl,
+        text,
+        publishedAt: new Date().toISOString(),
+      }),
+    });
+    if (res.ok) deliveredCount++;
+    else console.warn(`[publish-alerts] Distribution webhook HTTP ${res.status}`);
+  }
+
+  return deliveredCount;
+}
+
 async function main() {
   loadEnvLocal();
   const tgToken = process.env.TELEGRAM_BOT_TOKEN || '';
   const tgChat = process.env.TELEGRAM_CHAT_ID || '';
   const discordUrl = process.env.DISCORD_WEBHOOK_URL || '';
+  const waToken = process.env.WHATSAPP_ACCESS_TOKEN || '';
+  const waPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
+  const waRecipients = parseRecipientList(process.env.WHATSAPP_RECIPIENT_LIST || '');
+  const distributionWebhookUrl = process.env.DISTRIBUTION_WEBHOOK_URL || '';
   const supaUrl = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
   const srk = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
   const siteBase = (process.env.NEXT_PUBLIC_SITE_URL || 'https://dealradar.me').replace(/\/+$/, '');
 
-  if (!tgToken && !discordUrl) {
-    console.log('[publish-alerts] No TELEGRAM_BOT_TOKEN or DISCORD_WEBHOOK_URL set — clean no-op.');
+  const tgReady = Boolean(tgToken && tgChat);
+  const waReady = Boolean(waToken && waPhoneId && waRecipients.length > 0);
+  if (!tgReady && !discordUrl && !waReady && !distributionWebhookUrl) {
+    console.log('[publish-alerts] No broadcast channel credentials configured (Telegram/Discord/WhatsApp/Webhook) — clean no-op.');
     return;
   }
   if (!supaUrl || !srk) {
@@ -99,45 +221,47 @@ async function main() {
     }
   }
 
-  const chosen = selectPublishableDeals(deals, sentSet, promoByMerchant, 3);
+  const chosen = selectPublishableDeals(deals, sentSet, promoByMerchant, MAX_BROADCASTS_PER_RUN);
   if (chosen.length === 0) {
     console.log('[publish-alerts] 0 new qualifying deals to broadcast.');
     return;
   }
 
+  const channels = {
+    tgToken,
+    tgChat,
+    discordUrl,
+    waToken,
+    waPhoneId,
+    waRecipients,
+    distributionWebhookUrl,
+  };
+
+  let broadcasted = 0;
   for (const item of chosen) {
-    const text = formatAlertMessage(item, siteBase);
-    if (tgToken && tgChat) {
-      await fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: tgChat, text, disable_web_page_preview: false }),
-      });
+    const delivered = await broadcastItem(item, channels, siteBase);
+    if (delivered > 0) {
+      sentSet.add(item.deal.product_id);
+      broadcasted++;
     }
-    if (discordUrl) {
-      await fetch(discordUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: text }),
-      });
-    }
-    sentSet.add(item.deal.product_id);
   }
 
-  await fetch(`${supaUrl}/rest/v1/ops_metrics?on_conflict=key`, {
-    method: 'POST',
-    headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body: JSON.stringify([
-      {
-        key: 'published_alert_ids',
-        value: sentSet.size,
-        recorded_at: new Date().toISOString(),
-        meta: { ids: [...sentSet].slice(-200) },
-      },
-    ]),
-  });
+  if (broadcasted > 0) {
+    await fetch(`${supaUrl}/rest/v1/ops_metrics?on_conflict=key`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify([
+        {
+          key: 'published_alert_ids',
+          value: sentSet.size,
+          recorded_at: new Date().toISOString(),
+          meta: { ids: [...sentSet].slice(-200) },
+        },
+      ]),
+    });
+  }
 
-  console.log(`[publish-alerts] broadcasted ${chosen.length} qualifying high-EV deals.`);
+  console.log(`[publish-alerts] broadcasted ${broadcasted}/${chosen.length} qualifying high-EV deals.`);
 }
 
 if (IS_MAIN) {
@@ -147,4 +271,11 @@ if (IS_MAIN) {
   });
 }
 
-module.exports = { selectPublishableDeals, formatAlertMessage };
+module.exports = {
+  ANTI_SPAM_POLICY,
+  MAX_BROADCASTS_PER_RUN,
+  parseRecipientList,
+  selectPublishableDeals,
+  formatAlertMessage,
+  broadcastItem,
+};

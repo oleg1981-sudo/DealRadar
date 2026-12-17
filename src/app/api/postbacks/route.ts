@@ -25,10 +25,26 @@ const STATUS_MAP: Record<string, 'pending' | 'approved' | 'declined' | 'paid'> =
 
 /** Per-network body field that carries our outbound sub-id (and its tertiary). */
 const PRIMARY_SUBID_FIELD: Record<string, string> = {
-  awin: 'clickref', kelkoo: 'custom1', tradedoubler: 'epi', strackr: 'subid',
+  awin: 'clickref',
+  kelkoo: 'custom1',
+  tradedoubler: 'epi',
+  strackr: 'subid',
+  adcell: 'subid',
+  belboon: 'subid',
+  financeads: 'subid',
+  impact: 'subId1',
+  cj: 'sid',
 };
 const TERTIARY_SUBID_FIELD: Record<string, string> = {
-  awin: 'clickref3', kelkoo: 'custom3', tradedoubler: 'epi3', strackr: 'subid3',
+  awin: 'clickref3',
+  kelkoo: 'custom3',
+  tradedoubler: 'epi3',
+  strackr: 'subid3',
+  adcell: 'subid3',
+  belboon: 'subid3',
+  financeads: 'subid3',
+  impact: 'subId3',
+  cj: 'subid3',
 };
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -214,10 +230,10 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
   const primaryField = PRIMARY_SUBID_FIELD[network];
   const subid =
     (primaryField ? str(body[primaryField]) : '') ||
-    str(body.subid) || str(body.clickref) || str(body.custom1) || str(body.epi);
+    str(body.subid) || str(body.clickref) || str(body.custom1) || str(body.epi) || str(body.subId1) || str(body.sid);
   const tertiaryField = TERTIARY_SUBID_FIELD[network];
   const subid3 =
-    ((tertiaryField ? str(body[tertiaryField]) : '') || str(body.subid3) || str(body.clickref3)) || null;
+    ((tertiaryField ? str(body[tertiaryField]) : '') || str(body.subid3) || str(body.clickref3) || str(body.subId3)) || null;
 
   // Recover the exact productId from primary sub-id, preferring clickref2/subid2
   // when AWIN truncated clickref at its 50-char cap (which leaves even hex on 8/12 categories).

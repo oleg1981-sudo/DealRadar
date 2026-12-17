@@ -17,6 +17,11 @@ const SUBID_PARAM: Record<string, string> = {
   awin: 'clickref',
   tradedoubler: 'epi',
   strackr: 'subid',
+  adcell: 'subid',
+  belboon: 'subid',
+  financeads: 'subid',
+  impact: 'subId1',
+  cj: 'sid',
 };
 
 const SUBID_PREFIX = 'dealradar';
@@ -75,6 +80,11 @@ const TERTIARY_SUBID_PARAM: Record<string, string> = {
   awin: 'clickref3',
   tradedoubler: 'epi3',
   strackr: 'subid3',
+  adcell: 'subid3',
+  belboon: 'subid3',
+  financeads: 'subid3',
+  impact: 'subId3',
+  cj: 'subid3',
 };
 
 export interface AffiliateDecorationOptions {

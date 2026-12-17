@@ -61,9 +61,38 @@ async function awinGet(relationship) {
 }
 
 const BLOCKED_PROGRAMME_IDS = new Set([19024, 131962]);
-const BLOCKED_TEXT_RE = /\b(erotic|erotik|sextoy|sexshop|adult|cbd|cannabis|thc|hanf|casino|sportsbook|gl[üu]cksspiel|sportwetten|rezeptpflichtig|escort)\b/i;
+const BLOCKED_TEXT_RE = /(?:\b(?:erotic|erotik|sextoy|sexshop|adult|cbd|cannabis|thc|hanf|casino|sportsbook|gl[üu]cksspiel|sportwetten|rezeptpflichtig|escort)\b|hanfsamen|cannabis\s*seeds?|blimburn|growshop|vape|vaper|e-zigarette|nikotin|tobacco|tabak)/i;
 const HIGH_TICKET_HARDWARE_RE = /\b(nas|lifepo4|solar|powerstation|wechselrichter|ergonom|b[üu]rostuhl|gaming\s*stuhl|e-bike|navimow|m[äa]hroboter|objektiv|gimbal|kamera|saugroboter|kaffeevollautomat|espressomaschine|airfryer)\b/i;
 const LOW_EV_PARTS_RE = /\b(ersatzteil|handyh[üu]lle|schutzfolie|kleinteil|spare\s*part)\b/i;
+
+function isBlockedProgramme(programmeOrName, description = '') {
+  if (programmeOrName && typeof programmeOrName === 'object') {
+    const pid = Number(programmeOrName.programme_id ?? programmeOrName.advertiserId ?? programmeOrName.id ?? 0);
+    const text = `${programmeOrName.name || programmeOrName.advertiserName || ''} ${programmeOrName.description || ''}`;
+    return (pid > 0 && BLOCKED_PROGRAMME_IDS.has(pid)) || BLOCKED_TEXT_RE.test(text);
+  }
+  return BLOCKED_TEXT_RE.test(`${programmeOrName || ''} ${description || ''}`);
+}
+
+function parseAcceptIds(argv = process.argv) {
+  const ids = new Set();
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i] || '');
+    let raw = '';
+    if (arg.startsWith('--approved-ids=')) {
+      raw = arg.slice('--approved-ids='.length);
+    } else if (arg === '--approved-ids' && i + 1 < argv.length) {
+      raw = String(argv[i + 1] || '');
+      i++;
+    }
+    if (!raw) continue;
+    for (const part of raw.split(',')) {
+      const n = Number(part.trim());
+      if (Number.isInteger(n) && n > 0) ids.add(n);
+    }
+  }
+  return [...ids];
+}
 
 function estimateProgrammeEconomics(p) {
   const ratePct = Number(p.commission_max_pct ?? p.commission_min_pct ?? p.raw?.commissionRange?.[0]?.max ?? 0);
@@ -79,7 +108,7 @@ function estimateProgrammeEconomics(p) {
 function policy(p) {
   const pid = Number(p.programme_id ?? p.id ?? 0);
   const text = `${p.name || ''} ${p.description || ''}`.toLowerCase();
-  if (BLOCKED_PROGRAMME_IDS.has(pid) || BLOCKED_TEXT_RE.test(text)) {
+  if (isBlockedProgramme({ programme_id: pid, name: p.name, description: p.description })) {
     return { score: 0, verdict: 'skip' };
   }
 
@@ -103,6 +132,179 @@ function policy(p) {
   score = Math.max(0, score);
   const verdict = score >= APPLY_AT ? 'apply' : score >= CONSIDER_AT ? 'consider' : 'skip';
   return { score, verdict };
+}
+
+function normalizeInvitation(a) {
+  return {
+    id: Number(a?.id ?? a?.advertiserId ?? 0),
+    name: String(a?.name ?? a?.advertiserName ?? '').trim(),
+    description: String(a?.description ?? ''),
+    country: String(a?.primaryRegion?.countryCode ?? a?.countryCode ?? 'DE'),
+    currency: String(a?.currencyCode ?? 'EUR'),
+    displayUrl: a?.displayUrl || a?.url || null,
+    raw: a,
+  };
+}
+
+function evaluateInvitation(inv, details = null) {
+  const desc = `${inv.description || ''} ${details?.programmeInfo?.description || ''}`.trim();
+  const commissionRange = details?.commissionRange || inv.raw?.commissionRange || [];
+  const ratePctRaw = Number(
+    commissionRange?.[0]?.max ??
+    commissionRange?.[0]?.min ??
+    details?.kpi?.commissionMaxPct ??
+    0,
+  );
+  const candidate = {
+    programme_id: inv.id,
+    name: inv.name,
+    description: desc,
+    country_code: inv.country,
+    currency_code: inv.currency,
+    display_url: inv.displayUrl,
+    commission_max_pct: Number.isFinite(ratePctRaw) && ratePctRaw > 0 ? ratePctRaw : undefined,
+    est_aov: Number(details?.kpi?.averageOrderValue || 0) || undefined,
+    approval_rate: Number(details?.kpi?.approvalPercentage || 0) || undefined,
+    raw: { commissionRange },
+  };
+  const blocked = isBlockedProgramme(candidate);
+  const { score, verdict } = policy(candidate);
+  const econ = estimateProgrammeEconomics(candidate);
+  const economicOk = !blocked && (verdict === 'apply' || verdict === 'consider' || (econ.ratePct !== null && econ.ratePct >= 1));
+  return {
+    id: inv.id,
+    name: inv.name,
+    country: inv.country,
+    currency: inv.currency,
+    blocked,
+    score,
+    verdict,
+    ratePct: econ.ratePct,
+    expectedNetEur: econ.expectedNetEur,
+    economicOk,
+    termsSummary: details?.programmeInfo?.termsAndConditions ? String(details.programmeInfo.termsAndConditions).slice(0, 240) : null,
+  };
+}
+
+async function fetchPendingInvitations(token = TOKEN, fetchImpl = fetch) {
+  const url = `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers?partnershipStatus=INVITE_PENDING&limit=50`;
+  const res = await fetchImpl(url, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+  });
+  if (!res.ok) throw new Error(`INVITE_PENDING fetch failed: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
+  const json = await res.json();
+  const list = Array.isArray(json?.results)
+    ? json.results
+    : Array.isArray(json?.advertisers)
+      ? json.advertisers
+      : Array.isArray(json)
+        ? json
+        : [];
+  return list.map(normalizeInvitation).filter((a) => a.id > 0);
+}
+
+async function fetchProgrammeDetails(advertiserId, token = TOKEN, fetchImpl = fetch) {
+  const url = `${API}/publishers/${PUBLISHER_ID}/programmedetails?advertiserId=${encodeURIComponent(String(advertiserId))}`;
+  const res = await fetchImpl(url, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+  });
+  if (!res.ok) return { ok: false, status: res.status, data: null };
+  return { ok: true, status: res.status, data: await res.json() };
+}
+
+async function probeAcceptInvitationEndpoint(advertiserId, token = TOKEN, fetchImpl = fetch) {
+  const url = `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers/${encodeURIComponent(String(advertiserId))}/accept-invitation`;
+  const res = await fetchImpl(url, {
+    method: 'OPTIONS',
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+  });
+  const allow = res.headers?.get?.('allow') || '';
+  const contentType = res.headers?.get?.('content-type') || '';
+  const bodySnippet = (await res.text().catch(() => '')).slice(0, 300);
+  return { url, status: res.status, allow, contentType, bodySnippet };
+}
+
+async function verifyInvitations({ token = TOKEN, fetchImpl = fetch } = {}) {
+  if (!token) throw new Error('AWIN_API_TOKEN is required for --verify-invitations');
+  const pending = await fetchPendingInvitations(token, fetchImpl);
+  const shortlist = [];
+  const blocked = [];
+  const rejected = [];
+  let endpointProbe = null;
+
+  for (const inv of pending) {
+    if (isBlockedProgramme(inv)) {
+      blocked.push({ id: inv.id, name: inv.name, country: inv.country, reason: 'blocked_category_or_id' });
+      continue;
+    }
+    const detailsRes = await fetchProgrammeDetails(inv.id, token, fetchImpl);
+    const evaluated = evaluateInvitation(inv, detailsRes.ok ? detailsRes.data : null);
+    if (!endpointProbe) {
+      endpointProbe = await probeAcceptInvitationEndpoint(inv.id, token, fetchImpl);
+    }
+    if (evaluated.blocked) {
+      blocked.push({ id: inv.id, name: inv.name, country: inv.country, reason: 'blocked_terms' });
+    } else if (!evaluated.economicOk) {
+      rejected.push({ ...evaluated, reason: 'economic_gate_failed' });
+    } else {
+      shortlist.push(evaluated);
+    }
+  }
+
+  console.log(`[awin-sync] --verify-invitations: ${pending.length} pending · ${shortlist.length} brand-safe shortlist · ${blocked.length} blocked · ${rejected.length} economic-skip`);
+  if (endpointProbe) {
+    console.log(`[awin-sync] OPTIONS accept-invitation probe: status=${endpointProbe.status} allow="${endpointProbe.allow}" contentType="${endpointProbe.contentType}" body="${endpointProbe.bodySnippet}"`);
+  }
+  for (const item of shortlist) {
+    console.log(`  SHORTLIST #${item.id} ${item.name} (${item.country}, score=${item.score}, verdict=${item.verdict}, rate=${item.ratePct ?? 'n/a'}%)`);
+  }
+  for (const item of blocked) {
+    console.log(`  BLOCKED   #${item.id} ${item.name} (${item.reason})`);
+  }
+  return { total: pending.length, shortlist, blocked, rejected, endpointProbe };
+}
+
+async function acceptInvitations({ token = TOKEN, approvedIds = parseAcceptIds(process.argv), dryRun = DRY, fetchImpl = fetch } = {}) {
+  if (!token) throw new Error('AWIN_API_TOKEN is required for --accept-invitations');
+  if (!Array.isArray(approvedIds) || approvedIds.length === 0) {
+    throw new Error('Refusing --accept-invitations without explicit --approved-ids=<comma-list> (AWIN Publisher Terms §3.7.4)');
+  }
+  const pending = await fetchPendingInvitations(token, fetchImpl);
+  const pendingById = new Map(pending.map((p) => [p.id, p]));
+  const results = [];
+
+  for (const id of approvedIds) {
+    const inv = pendingById.get(id);
+    if (!inv) {
+      results.push({ id, status: 'skipped', reason: 'not_in_invite_pending' });
+      console.warn(`[awin-sync] SKIP #${id}: not found in INVITE_PENDING`);
+      continue;
+    }
+    if (isBlockedProgramme(inv)) {
+      results.push({ id, name: inv.name, status: 'rejected', reason: 'blocked_programme' });
+      console.warn(`[awin-sync] REJECT #${id} (${inv.name}): matches brand-safety blocklist`);
+      continue;
+    }
+    const url = `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers/${encodeURIComponent(String(id))}/accept-invitation`;
+    if (dryRun) {
+      results.push({ id, name: inv.name, status: 'dry-run', url });
+      console.log(`[awin-sync] DRY-RUN accept #${id} (${inv.name}) -> POST ${url}`);
+      continue;
+    }
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Content-Type': 'application/json' },
+    });
+    const body = (await res.text().catch(() => '')).slice(0, 300);
+    if (!res.ok) {
+      results.push({ id, name: inv.name, status: 'error', httpStatus: res.status, body });
+      console.error(`[awin-sync] ACCEPT FAILED #${id} (${inv.name}): HTTP ${res.status} ${body}`);
+    } else {
+      results.push({ id, name: inv.name, status: 'accepted', httpStatus: res.status, body });
+      console.log(`[awin-sync] ACCEPTED #${id} (${inv.name}): HTTP ${res.status}`);
+    }
+  }
+  return results;
 }
 
 async function fetchExisting() {
@@ -341,7 +543,13 @@ async function githubIssue(title, body) {
   console.log(`[awin-sync] digest issue: ${created ? `#${created.number}` : 'failed'}`);
 }
 
-async function runMain() {
+async function runMain(argv = process.argv) {
+  if (argv.includes('--verify-invitations')) {
+    return verifyInvitations();
+  }
+  if (argv.includes('--accept-invitations')) {
+    return acceptInvitations({ approvedIds: parseAcceptIds(argv), dryRun: argv.includes('--dry-run') });
+  }
   if (!TOKEN) { console.error('[awin-sync] AWIN_API_TOKEN is required'); process.exit(1); }
   if (!DRY && (!SUPABASE_URL || !SRK)) { console.error('[awin-sync] SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY required'); process.exit(1); }
 
@@ -457,7 +665,7 @@ async function runMain() {
             name: String(a.name ?? a.advertiserName ?? ''),
             country: String(a.primaryRegion?.countryCode ?? 'DE'),
           }))
-          .filter((a) => a.id && !BLOCKED_PROGRAMME_IDS.has(a.id) && !BLOCKED_TEXT_RE.test(a.name))
+          .filter((a) => a.id && !isBlockedProgramme({ programme_id: a.id, name: a.name }))
           .slice(0, 15)
           .map((a) => `- **${a.name}** (#${a.id}, ${a.country}) — review in [AWIN Invitations](https://ui.awin.com/awin/affiliate/${PUBLISHER_ID}/navigation/merchants)`);
       }
@@ -504,4 +712,17 @@ if (IS_MAIN) {
   });
 }
 
-module.exports = { policy, BLOCKED_PROGRAMME_IDS, estimateProgrammeEconomics };
+module.exports = {
+  policy,
+  BLOCKED_PROGRAMME_IDS,
+  BLOCKED_TEXT_RE,
+  estimateProgrammeEconomics,
+  isBlockedProgramme,
+  parseAcceptIds,
+  normalizeInvitation,
+  evaluateInvitation,
+  fetchPendingInvitations,
+  verifyInvitations,
+  acceptInvitations,
+  runMain,
+};
