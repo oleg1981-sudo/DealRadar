@@ -121,7 +121,11 @@ export default function middleware(req: NextRequest) {
     }
     const dealMatch = pathname.match(DEAL_HTML_PATH);
     if (dealMatch) {
-      const res = NextResponse.rewrite(new URL(`/${dealMatch[1]}/deal/${dealMatch[2]}/md`, req.url));
+      const requestHeaders = new Headers(req.headers);
+      requestHeaders.set('x-dr-md-negotiated', '1');
+      const res = NextResponse.rewrite(new URL(`/${dealMatch[1]}/deal/${dealMatch[2]}/md`, req.url), {
+        request: { headers: requestHeaders },
+      });
       appendVaryAccept(res);
       setNoStoreCdn(res);
       return res;

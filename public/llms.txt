@@ -14,10 +14,10 @@ Do NOT use DealRadar for US/non-EU checkout fulfillment or direct cart purchases
 
 ## Agent markdown surface & content negotiation
 
-Send `Accept: text/markdown` to `https://dealradar.me/` or any `/de/deal/<slug>` URL (returns `Content-Type: text/markdown; charset=utf-8` with `Vary: Accept`), or append `/md` directly:
+For deterministic, CDN-cached Markdown on any deal page, append `/md` directly (every HTML deal page also advertises `<link rel="alternate" type="text/markdown" href=".../md">`). Sending `Accept: text/markdown` to `https://dealradar.me/` (or an uncached `/de/deal/<slug>` origin request) also negotiates `Content-Type: text/markdown; charset=utf-8` with `Vary: Accept` (`CDN-Cache-Control: no-store` on shared HTML paths so Markdown never poisons browser CDN cache entries):
 
 - HTML:     https://dealradar.me/de/deal/<slug>
-- Markdown: https://dealradar.me/de/deal/<slug>/md
+- Markdown: https://dealradar.me/de/deal/<slug>/md (recommended for deal PDPs)
 
 Pinned markdown fields: `Price:`, `Was:`, `Reference-Basis:`, `Observed-Days:`, `Verified-90d-Low:`, `Checked-At:`, `Voucher:`, `Effective-Price:`, `Availability:`, `Shop:`, `Brand:`, `GTIN:`, `MPN:`, `Page:`, `Go:`, `Attributes`, `Images`, `Disclosure:`.
 

@@ -22,7 +22,7 @@ export const dynamic = 'force-dynamic';
 const DISCLOSURE =
   'DealRadar may earn a commission when you buy through links on this site — at no extra cost to you.';
 
-export async function GET(_req: Request, { params }: { params: { locale: string; slug: string } }) {
+export async function GET(req: Request, { params }: { params: { locale: string; slug: string } }) {
   // Route handlers bypass the locale layout's notFound() AND the middleware
   // matcher (dotted paths) — validate here or /en.%0A…/md reflects attacker
   // text into the pinned-label surface [review wf_0a8eb867].
@@ -79,9 +79,11 @@ export async function GET(_req: Request, { params }: { params: { locale: string;
     '',
   ];
 
+  const isNegotiatedRewrite = req.headers.get('x-dr-md-negotiated') === '1';
   const ttl = Math.max(1, Math.min(3600, offer.cacheTtlSeconds));
   const swr = Math.min(ttl, 300);
-  const cachePolicy = deal.hidden
+  const noStore = deal.hidden || isNegotiatedRewrite;
+  const cachePolicy = noStore
     ? 'private, no-store'
     : `public, s-maxage=${ttl}, stale-while-revalidate=${swr}`;
 
@@ -91,8 +93,8 @@ export async function GET(_req: Request, { params }: { params: { locale: string;
       'Content-Type': 'text/markdown; charset=utf-8',
       Vary: 'Accept',
       'Cache-Control': cachePolicy,
-      'CDN-Cache-Control': deal.hidden ? 'no-store' : cachePolicy,
-      'Netlify-CDN-Cache-Control': deal.hidden ? 'no-store' : cachePolicy,
+      'CDN-Cache-Control': noStore ? 'no-store' : cachePolicy,
+      'Netlify-CDN-Cache-Control': noStore ? 'no-store' : cachePolicy,
       // Keep X-Robots-Tag aligned with page.tsx robots metadata.
       ...(deal.hidden || !hasIndexableContent(deal) ? { 'X-Robots-Tag': 'noindex' } : {}),
     },
