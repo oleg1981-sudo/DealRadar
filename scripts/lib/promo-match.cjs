@@ -21,8 +21,14 @@ const STALE_VERIFY_WINDOW_MS = 48 * 3600 * 1000;
 const MULTI_BUY_BUNDLE_RE =
   /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st[üu]ck))\b/i;
 
+const NEW_CUSTOMER_ONLY_RE =
+  /\b(?:nur\s+f[üu]r\s+neukunden|neukunden(?:gutschein|rabatt)?\b|alle\s+neukunden\b|(?:f[üu]r\s+)?die\s+erste\s+bestellung\b|1\.\s*bestellung\b|new\s+customers?\s+only\b|first\s+order\b|welcome\s+order\b|willkommensgutschein\b)/i;
+
 const GENERIC_TARGET_RE =
-  /^(?:alles\b|alle\s+(?:produkte|artikel|neukunden)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|die\s+erste\s+bestellung\b|1\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
+  /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
+
+const BOILERPLATE_EXCLUSION_RE =
+  /^(?:andere[nr]?\s+(?:aktionen|rabatte|gutscheine|codes)|mit\s+anderen\s+(?:aktionen|rabatten|gutscheinen)|kombinierbar|geschenkgutscheine|gutscheinkarten|gift\s+cards?|versand(?:kosten)?|shipping)\b/i;
 
 const UNIT_OR_GENERIC_TOKEN_RE = /^(?:\d+(?:hz|ah|kwh|wh|mah|gb|tb|mb|mm|cm|kg|w|v)|lifepo4|3-in-1|2-in-1|202\d)$/i;
 
@@ -32,8 +38,13 @@ function canonicalizeModelText(text) {
   return String(text || '')
     .toLowerCase()
     .replace(/\bgen(?:eration)?[\s.-]*(\d+)\b/g, ' gen$1 ')
-    .replace(/\b(\d+)\.\s*gen(?:eration)?\b/g, ' gen$1 ')
+    .replace(/\b(\d+)(?:\.|st|nd|rd|th)\s*gen(?:eration)?\b/g, ' gen$1 ')
     .replace(/-/g, ' ');
+}
+
+function hasWholeToken(haystack, tok) {
+  const esc = String(tok).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9äöüß])${esc}(?:$|[^a-z0-9äöüß])`, 'i').test(haystack);
 }
 
 const TARGET_STOP_WORDS = new Set([
@@ -71,6 +82,7 @@ function normalizePromo(p) {
     code: p?.code ? String(p.code).trim() : null,
     title: String(p?.title ?? '').trim(),
     description: p?.description ? String(p.description).trim() : '',
+    terms: p?.terms ? String(p.terms).trim() : '',
     discountType: p?.discount_type ?? p?.discountType ?? null,
     discountValue: (p?.discount_value ?? p?.discountValue) != null ? Number(p.discount_value ?? p.discountValue) : null,
     minSpend: (p?.min_spend ?? p?.minSpend) != null ? Number(p.min_spend ?? p.minSpend) : null,
@@ -108,21 +120,73 @@ function extractExplicitSkuTokens(text, code) {
   return [...new Set(out)];
 }
 
+function hasExclusionConflict(deal, canonDealHaystack, fullPromoText) {
+  const re =
+    /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar)\s+(?:auf|f[üu]r)|gilt\s+nicht\s+(?:auf|f[üu]r)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*([^\n.;]{2,240})/gi;
+  let m;
+  while ((m = re.exec(fullPromoText)) !== null) {
+    const clause = m[1].trim();
+    if (!clause || BOILERPLATE_EXCLUSION_RE.test(clause)) continue;
+
+    if (/^-\s+\S/.test(clause)) return true;
+
+    if (/\b(?:reduzierte|sale|outlet|bereits\s+reduziert)\b/i.test(clause) && deal.discountPercent > 0) {
+      return true;
+    }
+
+    const capMatch = clause.match(/(?:[üu]ber|ab|over|above)\s*(\d{1,5}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b)/i);
+    if (capMatch) {
+      const cap = Number(capMatch[1].replace(/,-$/, '').replace(',', '.'));
+      if (Number.isFinite(cap) && cap > 0 && deal.salePrice > cap) return true;
+    }
+
+    const exclTokens = canonicalizeModelText(clause)
+      .split(/[^a-z0-9äöüß]+/)
+      .filter((t) => t.length >= 3 && !TARGET_STOP_WORDS.has(t));
+    if (exclTokens.some((t) => hasWholeToken(canonDealHaystack, t))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   const deal = normalizeDeal(rawDeal);
   const promo = normalizePromo(rawPromo);
   const title = promo.title;
   const description = promo.description;
+  const terms = promo.terms;
   const combined = `${title} ${description}`;
+  const fullPromoText = `${title}\n${description}\n${terms}`;
 
-  if (MULTI_BUY_BUNDLE_RE.test(combined)) return false;
+  if (MULTI_BUY_BUNDLE_RE.test(fullPromoText)) return false;
+  if (NEW_CUSTOMER_ONLY_RE.test(fullPromoText)) return false;
+
+  if (promo.discountType === 'fixed' && promo.discountValue != null) {
+    if (deal.salePrice <= 0 || promo.discountValue >= deal.salePrice) return false;
+  }
 
   const dealHaystack = `${deal.productName} ${deal.slug} ${deal.mpn} ${deal.modelNumber}`.toLowerCase();
+  const dealDehyphenated = dealHaystack.replace(/-/g, '');
   const dealCompact = dealHaystack.replace(/[^a-z0-9]+/g, '');
+  const canonDealHaystack = canonicalizeModelText(dealHaystack);
+
+  if (hasExclusionConflict(deal, canonDealHaystack, fullPromoText)) return false;
 
   const skus = extractExplicitSkuTokens(combined, promo.code);
   if (skus.length > 0) {
-    return skus.some((sku) => dealCompact.includes(sku.toLowerCase()));
+    if (
+      promo.discountType === 'fixed' &&
+      promo.discountValue != null &&
+      promo.minSpend == null &&
+      promo.discountValue >= deal.salePrice * 0.85
+    ) {
+      return false;
+    }
+    return skus.some((sku) => {
+      const lower = sku.toLowerCase();
+      return hasWholeToken(dealHaystack, lower) || hasWholeToken(dealDehyphenated, lower);
+    });
   }
 
   if (
@@ -139,7 +203,7 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   if (!targetMatch) return true;
 
   const rawTarget = targetMatch[1]
-    .replace(/\b(?:mit\s+dem\s+code|with\s+(?:the\s+)?code).*$/i, '')
+    .replace(/\b(?:mit\s+dem(?:\s+code)?|with\s+(?:the\s+)?code)\b.*$/i, '')
     .replace(/[!.:;]+$/, '')
     .trim();
   if (!rawTarget || GENERIC_TARGET_RE.test(rawTarget)) return true;
@@ -150,7 +214,6 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
       .split(/[^a-z0-9äöüß]+/)
       .filter((w) => w.length >= 2),
   );
-  const canonDealHaystack = canonicalizeModelText(dealHaystack);
   const tokens = canonicalizeModelText(rawTarget)
     .split(/[^a-z0-9äöüß]+/)
     .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t) && !brandWords.has(t));
@@ -158,12 +221,12 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   if (tokens.length === 0) return true;
 
   const qualifierTokens = tokens.filter((t) => MODEL_QUALIFIER_RE.test(t));
-  if (qualifierTokens.length > 0 && !qualifierTokens.every((q) => new RegExp(`\\b${q}\\b`).test(canonDealHaystack))) {
+  if (qualifierTokens.length > 0 && !qualifierTokens.every((q) => hasWholeToken(canonDealHaystack, q))) {
     return false;
   }
 
   const numericTokens = tokens.filter((t) => /^\d{2,4}$/.test(t));
-  if (numericTokens.length > 0 && !numericTokens.every((n) => new RegExp(`\\b${n}\\b`).test(canonDealHaystack))) {
+  if (numericTokens.length > 0 && !numericTokens.every((n) => hasWholeToken(canonDealHaystack, n))) {
     return false;
   }
 
@@ -172,21 +235,22 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
     return false;
   }
 
-  const matched = tokens.filter((t) => canonDealHaystack.includes(t));
+  const matched = tokens.filter((t) => hasWholeToken(canonDealHaystack, t));
   const needed = Math.max(1, Math.ceil(tokens.length * 0.6));
   return matched.length >= needed;
 }
 
 function computeVoucherSavings(salePrice, rawPromo) {
   const promo = rawPromo && rawPromo.discountType !== undefined ? rawPromo : normalizePromo(rawPromo);
-  if (!promo.code || !promo.discountValue || promo.discountValue <= 0) return 0;
+  if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
   if (promo.minSpend != null && salePrice < promo.minSpend) return 0;
   if (promo.discountType === 'percentage') {
     const pct = Math.min(90, Math.max(0, promo.discountValue));
     return Number((salePrice * (pct / 100)).toFixed(2));
   }
   if (promo.discountType === 'fixed') {
-    return Number(Math.max(0, Math.min(salePrice - 0.01, promo.discountValue)).toFixed(2));
+    if (promo.discountValue >= salePrice) return 0;
+    return Number(promo.discountValue.toFixed(2));
   }
   return 0;
 }
@@ -220,6 +284,7 @@ function filterActivePromotions(promotions, now = new Date()) {
 function evaluateAllowlistLifecycle(deals, promotions, {
   allowlistIds = HIGH_EV_LEGACY_ALLOWLIST,
   staleFeedAdvIds = new Set(),
+  staleMetadataUnavailable = false,
   now = new Date(),
 } = {}) {
   const allowSet = allowlistIds instanceof Set ? allowlistIds : new Set((allowlistIds || []).map(String));
@@ -249,8 +314,10 @@ function evaluateAllowlistLifecycle(deals, promotions, {
 
     if (hasMatch) matched++;
 
-    if (d.hidden && hasMatch && hasDesc) {
-      if (staleSet.has(advId)) {
+    const isUnavailableOutcome = d.lastVerifyOutcome === 'out-of-stock' || d.lastVerifyOutcome === 'gone';
+
+    if (d.hidden && hasMatch && hasDesc && !isUnavailableOutcome) {
+      if (staleMetadataUnavailable || staleSet.has(advId)) {
         const verifiedMs = d.lastVerified ? Date.parse(d.lastVerified) : NaN;
         const freshVerify = Number.isFinite(verifiedMs) && verifiedMs >= (nowMs - STALE_VERIFY_WINDOW_MS);
         const outcomeOk = d.lastVerifyOutcome === 'ok-live' || d.lastVerifyOutcome === 'no-discount';
@@ -262,7 +329,7 @@ function evaluateAllowlistLifecycle(deals, promotions, {
       } else {
         unlockIds.push(d.productId);
       }
-    } else if (!d.hidden && !hasMatch && !(d.originalPrice > d.salePrice)) {
+    } else if (!d.hidden && (!hasMatch || isUnavailableOutcome) && !(d.originalPrice > d.salePrice)) {
       rehideIds.push(d.productId);
     }
   }
@@ -307,7 +374,7 @@ async function patchVisibilityBatch(baseUrl, headers, ids, hidden, nowIso, fetch
 async function fetchStaleFeedAdvertiserIds(baseUrl, headers, fetchFn = fetch) {
   try {
     const res = await fetchFn(`${baseUrl}/rest/v1/ops_metrics?key=eq.awin_stale_feeds&select=meta`, { headers });
-    if (!res.ok) return new Set();
+    if (!res.ok) return null;
     const rows = await res.json();
     const meta = rows?.[0]?.meta;
     if (!meta) return new Set();
@@ -318,7 +385,7 @@ async function fetchStaleFeedAdvertiserIds(baseUrl, headers, fetchFn = fetch) {
     }
     return ids;
   } catch {
-    return new Set();
+    return null;
   }
 }
 
@@ -343,14 +410,16 @@ async function matchAndUnlockAllowlistDeals({
   }
 
   const headers = { apikey: key, Authorization: `Bearer ${key}` };
-  const resolvedStale = staleFeedAdvIds != null
+  const rawStale = staleFeedAdvIds != null
     ? (staleFeedAdvIds instanceof Set ? staleFeedAdvIds : new Set((staleFeedAdvIds || []).map(String)))
     : await fetchStaleFeedAdvertiserIds(baseUrl, headers, fetchFn);
+  const staleMetadataUnavailable = rawStale === null;
+  const resolvedStale = rawStale || new Set();
 
   const promotions = await fetchPaged(
     baseUrl,
     headers,
-    'merchant_promotions?status=in.(active,revoked)&select=promotion_id,advertiser_id,code,title,description,discount_type,discount_value,min_spend,attributable,starts_at,ends_at,status&order=promotion_id.asc',
+    'merchant_promotions?status=in.(active,revoked)&select=promotion_id,advertiser_id,code,title,description,terms,discount_type,discount_value,min_spend,attributable,starts_at,ends_at,status&order=promotion_id.asc',
     fetchFn,
   );
 
@@ -367,6 +436,7 @@ async function matchAndUnlockAllowlistDeals({
   const result = evaluateAllowlistLifecycle(deals, promotions, {
     allowlistIds: allowSet,
     staleFeedAdvIds: resolvedStale,
+    staleMetadataUnavailable,
     now: nowDate,
   });
 

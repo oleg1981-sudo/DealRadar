@@ -3,9 +3,9 @@ import { getDealBySlug, queryDeals } from '@/lib/db/deals.repo';
 import { lookupDealsByGtin } from '@/lib/db/gtin';
 import { queryPriceHistory } from '@/lib/db/price-history.repo';
 import { getAllActiveAndRevokedPromotions, getPromotionsForMerchant } from '@/lib/db/promotions.repo';
-import { rateLimitDeals } from '@/lib/cache/redis';
+import { rateLimitPublicApi } from '@/lib/cache/redis';
 import { isActiveCountry } from '@/lib/geo/countries';
-import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { CATEGORY_SLUGS, type CategorySlug, type CountryCode } from '@/lib/providers/types';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
 import { clientIp } from '@/lib/utils/request-ip';
@@ -43,7 +43,7 @@ const TOOLS = [
         slug: { type: 'string', description: 'DealRadar product slug' },
         product_id: { type: 'string', description: 'Direct provider product_id (fallback when slug is omitted)' },
       },
-      required: ['slug'],
+      required: [],
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -91,20 +91,45 @@ function isAllowedOrigin(origin: string | null): boolean {
   if (!origin) return true; // Non-browser MCP clients do not send Origin
   try {
     const parsed = new URL(origin);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const trusted = new URL(siteUrl());
+    return (
+      parsed.origin === trusted.origin ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1'
+    );
   } catch {
     return false;
   }
 }
 
-function rpcOk(id: unknown, result: unknown) {
-  return NextResponse.json({ jsonrpc: '2.0', id: id ?? null, result }, { status: 200, headers: CORS_HEADERS });
+function corsHeadersFor(origin: string | null): Record<string, string> {
+  const allowOrigin = origin && isAllowedOrigin(origin) ? origin : siteUrl();
+  return {
+    ...CORS_HEADERS,
+    'Access-Control-Allow-Origin': allowOrigin,
+    Vary: 'Origin',
+  };
 }
 
-function rpcErr(id: unknown, code: number, message: string, httpStatus = 200, extraHeaders?: Record<string, string>) {
+function rpcOk(id: unknown, result: unknown, origin: string | null = null) {
+  return NextResponse.json(
+    { jsonrpc: '2.0', id: id ?? null, result },
+    { status: 200, headers: corsHeadersFor(origin) },
+  );
+}
+
+function rpcErr(
+  id: unknown,
+  code: number,
+  message: string,
+  httpStatus = 200,
+  extraHeaders?: Record<string, string>,
+  origin: string | null = null,
+) {
   return NextResponse.json(
     { jsonrpc: '2.0', id: id ?? null, error: { code, message } },
-    { status: httpStatus, headers: { ...CORS_HEADERS, ...extraHeaders } },
+    { status: httpStatus, headers: { ...corsHeadersFor(origin), ...extraHeaders } },
   );
 }
 
@@ -121,11 +146,11 @@ async function runTool(name: string, args: Record<string, unknown>) {
     let deal = slug ? await getDealBySlug(slug, market as CountryCode) : null;
     if (!deal && gtin) {
       const gtinMatches = await lookupDealsByGtin(gtin, market as CountryCode);
-      deal = gtinMatches[0] ?? null;
+      deal = gtinMatches.find((d) => !d.hidden) ?? null;
     }
     if (!deal && query) {
       const pool = await queryDeals({ country: market as CountryCode, q: query, limit: 10 });
-      deal = pool[0] ?? null;
+      deal = pool.find((d) => !d.hidden) ?? null;
     }
     if (!deal) return { found: false, offers: [] };
     const [history, promos] = await Promise.all([
@@ -140,16 +165,18 @@ async function runTool(name: string, args: Record<string, unknown>) {
       title: deal.productName,
       shop_name: deal.shopName,
       gtin: deal.eanCode || deal.upcCode || null,
+      availability: deal.hidden ? 'out_of_stock' : 'in_stock',
       sale_price: deal.salePrice,
-      effective_price: offer.effectivePrice,
+      effective_price: deal.hidden ? deal.salePrice : offer.effectivePrice,
       currency: deal.currency,
       reference_basis: offer.referenceBasis,
       observed_days: offer.observedDays,
       is_verified_historical_low: offer.isVerifiedHistoricalLow,
       checked_at: offer.checkedAt,
-      best_voucher: offer.bestVoucher,
+      verified_at: offer.verifiedAt,
+      best_voucher: deal.hidden ? null : offer.bestVoucher,
       canonical_url: dealCanonicalUrl(base, deal.slug ?? deal.productId, deal.country),
-      go_url: offer.goUrl('mcp'),
+      go_url: deal.hidden ? null : offer.goUrl('mcp'),
       disclosure: DISCLOSURE,
     };
   }
@@ -160,18 +187,19 @@ async function runTool(name: string, args: Record<string, unknown>) {
     const pid = deal?.productId || (typeof args.product_id === 'string' ? args.product_id.trim() : '');
     if (!pid) return { found: false, points: [] };
     const history = await queryPriceHistory(pid).catch(() => []);
+    if (!deal && history.length === 0) return { found: false, points: [] };
     const offer = deal ? resolveVerifiedOffer({ deal, history, promotions: [], baseUrl: base }) : null;
     const prices = history.map((h) => h.salePrice);
     return {
       found: true,
       product_id: pid,
-      slug: deal?.slug ?? slug,
+      slug: deal?.slug ?? (slug || null),
       observed_days: new Set(history.map((h) => h.day)).size,
       min_observed: prices.length ? Math.min(...prices) : null,
       max_observed: prices.length ? Math.max(...prices) : null,
       is_verified_historical_low: offer?.isVerifiedHistoricalLow ?? false,
       points: history.slice(-30),
-      go_url: offer?.goUrl('mcp') ?? null,
+      go_url: deal && !deal.hidden ? (offer?.goUrl('mcp') ?? null) : null,
       disclosure: DISCLOSURE,
     };
   }
@@ -179,7 +207,22 @@ async function runTool(name: string, args: Record<string, unknown>) {
   if (name === 'check_voucher') {
     const slug = typeof args.slug === 'string' ? args.slug.trim() : '';
     const merchantArg = typeof args.merchant === 'string' ? args.merchant.trim() : '';
+    if (!slug && !merchantArg) {
+      return { error: 'missing_target', detail: 'Pass either slug or merchant.', isToolError: true };
+    }
     const deal = slug ? await getDealBySlug(slug) : null;
+    if (slug && !deal) {
+      return {
+        found: false,
+        error: 'deal_not_found',
+        merchant: null,
+        active_count: 0,
+        active_promotions: [],
+        revoked_promotions: [],
+        go_url: null,
+        disclosure: DISCLOSURE,
+      };
+    }
     const advertiserId = deal?.merchantId || (/^\d+$/.test(merchantArg) ? merchantArg : '');
     let promos = advertiserId
       ? await getPromotionsForMerchant(advertiserId).catch(() => [])
@@ -189,16 +232,25 @@ async function runTool(name: string, args: Record<string, unknown>) {
       promos = promos.filter((p) => (p.advertiserName || '').toLowerCase().includes(needle));
     }
     const nowMs = Date.now();
-    const active = promos.filter(
-      (p) => p.status === 'active' && (!p.endsAt || Date.parse(p.endsAt) > nowMs),
-    );
     const revoked = promos.filter((p) => p.status === 'revoked');
+    const revokedCodes = new Set(
+      revoked.map((p) => p.code?.trim().toUpperCase()).filter((c): c is string => Boolean(c)),
+    );
+    const active = promos.filter(
+      (p) =>
+        p.status === 'active' &&
+        (!p.code || !revokedCodes.has(p.code.trim().toUpperCase())) &&
+        (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
+        (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs) &&
+        (!deal || !p.code || isPromotionApplicableToDeal(deal, p)),
+    );
     return {
-      merchant: merchantArg || deal?.shopName || advertiserId || 'all',
+      found: true,
+      merchant: merchantArg || deal?.shopName || advertiserId || null,
       active_count: active.length,
       active_promotions: active.slice(0, 15),
       revoked_promotions: revoked.slice(0, 10),
-      go_url: deal?.slug ? `${base}/go/${encodeURIComponent(deal.slug)}?c=mcp` : null,
+      go_url: deal?.slug && !deal.hidden ? `${base}/go/${encodeURIComponent(deal.slug)}?c=mcp` : null,
       disclosure: DISCLOSURE,
     };
   }
@@ -238,8 +290,12 @@ async function runTool(name: string, args: Record<string, unknown>) {
   throw new Error(`unknown_tool:${name}`);
 }
 
-export async function OPTIONS() {
-  return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
+export async function OPTIONS(req: NextRequest) {
+  const origin = req.headers.get('origin');
+  if (!isAllowedOrigin(origin)) {
+    return new NextResponse(null, { status: 403, headers: corsHeadersFor(null) });
+  }
+  return new NextResponse(null, { status: 204, headers: corsHeadersFor(origin) });
 }
 
 /**
@@ -268,7 +324,8 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
-  if (!isAllowedOrigin(req.headers.get('origin'))) {
+  const origin = req.headers.get('origin');
+  if (!isAllowedOrigin(origin)) {
     return new NextResponse(
       JSON.stringify({
         type: 'https://dealradar.me/de/developers#mcp',
@@ -276,48 +333,61 @@ export async function POST(req: NextRequest) {
         status: 403,
         code: 'invalid_origin',
         detail: 'The Origin header is invalid or unsupported.',
-        resolution: 'Send a valid http/https Origin header or omit it from server-side MCP clients.',
+        resolution: 'Send requests from https://dealradar.me, localhost, or omit Origin from server-side MCP clients.',
       }),
-      { status: 403, headers: { ...CORS_HEADERS, 'Content-Type': 'application/problem+json; charset=utf-8' } },
+      { status: 403, headers: { ...corsHeadersFor(null), 'Content-Type': 'application/problem+json; charset=utf-8' } },
     );
   }
 
-  const { success } = await rateLimitDeals(clientIp(req));
+  const { success } = await rateLimitPublicApi(clientIp(req));
   if (!success) {
-    return rpcErr(null, -32029, 'Rate limit exceeded', 429, { 'Retry-After': '60' });
+    return rpcErr(null, -32029, 'Rate limit exceeded', 429, { 'Retry-After': '60' }, origin);
   }
 
-  let body: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
+  let parsedBody: unknown;
   try {
-    body = await req.json();
+    parsedBody = await req.json();
   } catch {
-    return rpcErr(null, -32700, 'Parse error', 400);
+    return rpcErr(null, -32700, 'Parse error', 400, undefined, origin);
   }
 
-  const { id, method, params } = body ?? {};
-
-  // MCP Streamable HTTP spec: JSON-RPC notifications (no id) MUST return 202 Accepted with no body.
-  const isNotification =
-    id === undefined || (typeof method === 'string' && method.startsWith('notifications/'));
-  if (isNotification && method !== 'initialize' && method !== 'tools/list' && method !== 'tools/call' && method !== 'ping') {
-    return new NextResponse(null, { status: 202, headers: CORS_HEADERS });
+  if (
+    !parsedBody ||
+    typeof parsedBody !== 'object' ||
+    Array.isArray(parsedBody) ||
+    (parsedBody as { jsonrpc?: unknown }).jsonrpc !== '2.0' ||
+    typeof (parsedBody as { method?: unknown }).method !== 'string'
+  ) {
+    return rpcErr(null, -32600, 'Invalid Request', 400, undefined, origin);
   }
-  if (method === 'notifications/initialized') {
-    return new NextResponse(null, { status: 202, headers: CORS_HEADERS });
+
+  const body = parsedBody as { jsonrpc: string; id?: unknown; method: string; params?: Record<string, unknown> };
+  const { id, method, params } = body;
+
+  // MCP Streamable HTTP spec: JSON-RPC notifications (notifications/* with no id) return 202 Accepted with no body.
+  if (id === undefined && method.startsWith('notifications/')) {
+    return new NextResponse(null, { status: 202, headers: corsHeadersFor(origin) });
+  }
+  if (id === undefined) {
+    return rpcErr(null, -32600, 'Invalid Request: missing id for non-notification method', 400, undefined, origin);
   }
 
   if (method === 'initialize') {
-    return rpcOk(id, {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: { tools: {} },
-      serverInfo: { name: 'dealradar-mcp', version: '1.0.0' },
-    });
+    return rpcOk(
+      id,
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'dealradar-mcp', version: '1.0.0' },
+      },
+      origin,
+    );
   }
   if (method === 'ping') {
-    return rpcOk(id, {});
+    return rpcOk(id, {}, origin);
   }
   if (method === 'tools/list') {
-    return rpcOk(id, { tools: TOOLS });
+    return rpcOk(id, { tools: TOOLS }, origin);
   }
   if (method === 'tools/call') {
     const toolName = String(params?.name ?? '');
@@ -325,24 +395,37 @@ export async function POST(req: NextRequest) {
     try {
       const payload = await runTool(toolName, args);
       if ('isToolError' in payload && payload.isToolError) {
-        return rpcOk(id, {
-          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-          isError: true,
-        });
+        return rpcOk(
+          id,
+          {
+            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+            isError: true,
+          },
+          origin,
+        );
       }
-      return rpcOk(id, {
-        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-        structuredContent: payload,
-      });
+      return rpcOk(
+        id,
+        {
+          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+          structuredContent: payload,
+        },
+        origin,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.startsWith('unknown_tool:')) return rpcErr(id, -32601, `Tool not found: ${toolName}`);
-      return rpcOk(id, {
-        content: [{ type: 'text', text: JSON.stringify({ error: msg }) }],
-        isError: true,
-      });
+      if (msg.startsWith('unknown_tool:')) return rpcErr(id, -32601, `Tool not found: ${toolName}`, 200, undefined, origin);
+      console.warn('[api/mcp] tool execution error:', msg);
+      return rpcOk(
+        id,
+        {
+          content: [{ type: 'text', text: JSON.stringify({ error: 'tool_execution_failed' }) }],
+          isError: true,
+        },
+        origin,
+      );
     }
   }
 
-  return rpcErr(id, -32601, `Method not found: ${String(method)}`);
+  return rpcErr(id, -32601, `Method not found: ${String(method)}`, 200, undefined, origin);
 }

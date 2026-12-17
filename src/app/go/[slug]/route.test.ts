@@ -176,4 +176,30 @@ describe('GET /go/[slug]', () => {
     expect(botRes.headers.get('location')).toBe('https://dealradar.me/de/deal/renogy-lifepo4-200ah-awin-1');
     expect(h.clicks).toHaveLength(1);
   });
+
+  it('allows real CUBOT Android smartphones, blocks Sec-Purpose: prefetch, and accepts long slugs + setup/rss channels', async () => {
+    const cubotUa =
+      'Mozilla/5.0 (Linux; Android 13; CUBOT P80) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Mobile Safari/537.36';
+    expect(isAutomatedBotUserAgent(cubotUa)).toBe(false);
+
+    const longSlug = `${'a'.repeat(240)}-awin-1`;
+    h.deal = makeDeal({ slug: longSlug });
+    const cubotReq = new NextRequest(`https://dealradar.me/go/${longSlug}?c=setup`, {
+      headers: { 'user-agent': cubotUa },
+    });
+    const cubotRes = await GET(cubotReq, { params: { slug: longSlug } });
+    expect(cubotRes.status).toBe(302);
+    const u = new URL(cubotRes.headers.get('location') ?? '');
+    expect(u.hostname).toBe('www.awin1.com');
+    expect(u.searchParams.get('clickref4')).toBe('setup');
+    expect(h.clicks).toHaveLength(1);
+
+    const prefetchReq = new NextRequest(`https://dealradar.me/go/${longSlug}?c=rss`, {
+      headers: { 'user-agent': cubotUa, 'sec-purpose': 'prefetch;prerender' },
+    });
+    const prefetchRes = await GET(prefetchReq, { params: { slug: longSlug } });
+    expect(prefetchRes.status).toBe(302);
+    expect(prefetchRes.headers.get('location')).toBe(`https://dealradar.me/de/deal/${longSlug}`);
+    expect(h.clicks).toHaveLength(1);
+  });
 });

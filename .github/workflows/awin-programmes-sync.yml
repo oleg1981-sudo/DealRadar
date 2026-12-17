@@ -65,7 +65,15 @@ jobs:
           VERIFY_INVITATIONS: ${{ github.event.inputs.verify_invitations }}
           APPROVED_IDS: ${{ github.event.inputs.accept_approved_ids }}
         run: |
+          if [ -n "$APPROVED_IDS" ] && [ "$VERIFY_INVITATIONS" = "true" ]; then
+            echo "::error::Refusing contradictory inputs: specify either verify_invitations OR accept_approved_ids, not both."
+            exit 1
+          fi
           if [ -n "$APPROVED_IDS" ]; then
+            if [[ ! "$APPROVED_IDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+              echo "::error::Invalid accept_approved_ids format (expected comma-separated numeric IDs)."
+              exit 1
+            fi
             if [ "$DRY_RUN" = "true" ]; then
               node scripts/awin-programmes-sync.cjs --accept-invitations "--approved-ids=$APPROVED_IDS" --dry-run
             else

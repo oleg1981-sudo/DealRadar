@@ -12,7 +12,7 @@ export async function GET(req: NextRequest, { params }: { params: { slug: string
   }
 
   const base = siteUrl();
-  const items = await resolveSetupItems(setup, base);
+  const items = await resolveSetupItems(setup, base, 'widget');
   const headers = {
     'Cache-Control': 'public, s-maxage=1800, stale-while-revalidate=3600',
     'X-Robots-Tag': 'noindex, nofollow',
@@ -43,9 +43,12 @@ export async function GET(req: NextRequest, { params }: { params: { slug: string
       const title = escapeHtml(i.deal!.productName);
       const role = escapeHtml(i.role);
       const price = `${(i.effectivePrice ?? i.deal!.salePrice).toFixed(2)} ${escapeHtml(i.deal!.currency)}`;
+      const codeBadge = i.voucherCode
+        ? `<div style="font-size:11px;color:#b45309;font-weight:600">mit Code <code>${escapeHtml(i.voucherCode)}</code></div>`
+        : '';
       const goHref = escapeHtml(i.goUrl || `${base}/de/setups/${setup.slug}`);
       return `<li style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #f4f4f5;gap:12px">
-        <div><div style="font-size:11px;color:#71717a">${role}</div><div style="font-size:13px;font-weight:600;color:#18181b">${title}</div></div>
+        <div><div style="font-size:11px;color:#71717a">${role}</div><div style="font-size:13px;font-weight:600;color:#18181b">${title}</div>${codeBadge}</div>
         <a href="${goHref}" target="_blank" rel="noopener noreferrer nofollow sponsored" style="white-space:nowrap;background:#EA580C;color:#fff;padding:6px 12px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:600">${price}</a>
       </li>`;
     })

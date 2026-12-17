@@ -16,7 +16,7 @@ const CATEGORY_EXACT = {
   'Input Devices': 'electronics', 'Mobile Phone Accessories': 'electronics', 'Printers': 'electronics',
   'Printer Consumables': 'electronics', 'Peripherals': 'electronics', 'RAM': 'electronics',
   'Software': 'electronics', 'Power Supplies': 'electronics', 'Cameras': 'electronics',
-  'Monitors': 'electronics', 'Storage': 'electronics', 'Networking': 'electronics', 'Keyboards': 'electronics',
+  'Monitors': 'electronics', 'Networking': 'electronics', 'Keyboards': 'electronics',
   // home & garden
   'Bathrooms & Accessories': 'home-garden', 'Lighting': 'home-garden', 'Tables': 'home-garden',
   'House Accessories': 'home-garden', 'Power Tools': 'home-garden', 'Tools': 'home-garden',
@@ -42,6 +42,12 @@ const CATEGORY_EXACT = {
 
 const CATEGORY_RULES = [
   // Disambiguate known cross-category substrings before broader rules run.
+  [/\btischtennis\b|\btischkicker\b|\bbillardtisch/i, 'sports'],
+  [/\bnotebooks?\b|\bmacbooks?\b|\bchromebooks?\b/i, 'electronics'],
+  [/\bnotizb[üu]ch\w*/i, 'home-garden'],
+  [/\bkindersitz\w*|\bbabyschale\w*/i, 'home-garden'],
+  [/hundem[öo]bel|hundesofa|katzenhaus|kratzm[öo]bel/i, 'pets'],
+  [/gesichtsreiniger|reinigungsschaum|reinigungsgel|reinigungsmilch|mizellenwasser|abschmink/i, 'beauty'],
   [/\btablets?\b/i, 'electronics'],
   [/\boffice\s+(software|suite)\b/i, 'electronics'],
   [/\baudio\s*books?\b|\bhörbüch/i, 'books'],
@@ -49,16 +55,16 @@ const CATEGORY_RULES = [
   [/\b(food\s+storage|storage\s+(box|boxes|bin|bins|container|basket|rack|shelf|cabinet))\b/i, 'home-garden'],
   [/\bcoffee\s*makers?\b/i, 'home-garden'],
   [/outerwear|footwear|trouser|underwear|hosiery|jewell|\bbags?\b|dress|\bshoe|clothing|apparel|scarf|\btops?\b|suspender|garter|lingerie|swimwear|strumpfband|\bschmuck\b|\bbekleidung\b|\bkleidung\b|\bschuhe?\b|\bsneakers?\b|\bstiefel\b|\bjacken?\b|\bhosen?\b|\bpullover\b|\btaschen?\b|\brucks(?:ack|äcke)\b|\b(?:armband)?uhren?\b/i, 'fashion'],
-  [/bath|lighting|furnitur|kitchen|garden|\btools?\b|\btables?\b|bedroom|decor|house|\boffice\s+(suppl|furniture|desk|chair)|m[öo]bel|garten|k[üu]che|wohnen|haushalt|\bdeko(?:ration)?\b|beleuchtung|lampen?|schrank|\bsofa\b|sessel|stuhl|tisch|regal|pavillon|gew[äa]chshaus|werkzeug/i, 'home-garden'],
-  [/cable|printer|periph|\bram\b|software|power suppl|camera|headset|input|monitor|storage|network|electronic|computer|phone|laptop|tablet|audio|\btv\b/i, 'electronics'],
+  [/bath|lighting|furnitur|kitchen|garden|\btools?\b|\btables?\b|bedroom|decor|house|\boffice\s+(suppl|furniture|desk|chair)|m[öo]bel|garten|k[üu]che|wohnen|haushalt|\bdeko(?:ration)?\b|beleuchtung|\blampen?\b|\bschr(?:ank|[äa]nke)\b|\bsofas?\b|\bsessel\b|\bst(?:uhl|[üu]hle)\b|\btische?\b|\bregale?\b|pavillon|gew[äa]chshaus|werkzeug/i, 'home-garden'],
+  [/cable|printer|periph|\bram\b|software|power suppl|camera|headset|input|monitor|\b(?:data\s+storage|external\s+storage|ssd|hdd|nvme|sd\s*cards?|memory\s*cards?|flash\s*drives?|hard\s*drives?)\b|network|electronic|computer|phone|laptop|tablet|audio|\btv\b/i, 'electronics'],
   [/fitness|sport|outdoor|cycl|\bbike|football|soccer|basketball|tennis|golf|running|hiking|camping|fishing|trikot|e-?scooter|e-?bike|fahrrad|laufband|hantel|ergometer|fitnessger[äa]t|sportger[äa]t/i, 'sports'],
   [/\bpets?\b|tierfutter|hundefutter|katzenfutter|veterin|aquari|terrar|haustier|tierbedarf|hundebett|hundeh[üu]tte|kratzbaum|vogelvoliere|katzenklappe/i, 'pets'],
   [/beaut|cosmetic|skincare|fragrance|perfume|parf[üu]m|kosmetik|hautpflege|haarpflege|k[öo]rperpflege/i, 'beauty'],
   [/\bhealth\b|pharma|apotheke|supplement|medical|medizin|gesundheit/i, 'health'],
   [/wine|food|drink|grocer|beverage|coffee/i, 'food-grocery'],
   [/\btoys?\b|model|\bgame|lego|puzzle|spielzeug|kinderfahrzeug|rutsche|schaukel|baukasten|kuscheltier/i, 'toys'],
-  [/book|ebook/i, 'books'],
-  [/\bcar\b|auto|tyre|tire|motor|\breifen\b|felge|\bkfz\b|wallbox|e-?auto/i, 'automotive'],
+  [/\b(?:books?|ebooks?|b[üu]cher|buch)\b/i, 'books'],
+  [/\bcars?\b|\bautos?\b|\bautomotive\b|tyre|tire|\bmotor(?:rad|cycle|oil|[öo]l)?\b|\breifen\b|felge|\bkfz\b|wallbox|e-?auto/i, 'automotive'],
   [/\besim\b|\breise(?:n|zubeh[öo]r|koffer)?\b|\bkoffer\b|\bgep[äa]ck\b/i, 'travel'],
 ];
 
@@ -68,6 +74,8 @@ const NAME_CATEGORY_OVERRIDES = [
   [/lecker\.?pet|lyra\s*pet|lyra\s*horse|katzenfutter|hundefutter|pferdefutter|mineralfutter|fleischmahlzeit|entenhälse|flohspray|katzenstreu|tierfutter/i, 'pets'],
   // Health (pharmacies & home medical devices): strong unambiguous signals only.
   [/nahrungsergänzung|mikronährstoffe|brausetabletten|\bampullen?\b|\bglobuli\b|homöopath|arznei|orthomol|fresubin|fortimel|blutdruckmess|\bblood\s+pressure\s+monitor|\bpulsoximeter\b/i, 'health'],
+  // Facial & cosmetic cleansers must precede household cleaning chemicals ("reiniger").
+  [/gesichtsreiniger|reinigungsschaum|reinigungsgel|reinigungsmilch|mizellenwasser|abschmink/i, 'beauty'],
   // Household cleaning/care chemicals.
   [/reiniger|reinigungs|putzmittel|spülmittel|waschmittel|entkalker|enteiser|entfeuchter|scheibenklar|allzweckreiniger/i, 'home-garden'],
   // Bedding & sleepwear (Zizzz.de).
@@ -77,8 +85,8 @@ const NAME_CATEGORY_OVERRIDES = [
   [/schmusetuch/i, 'toys'],
   // Hair-care / styling appliances (Shark Beauty).
   [/flexstyle|speedstyle|cryoglow|smoothstyle|haartrockner|haarstyler|lockenstab|warmluftb[üu]rste/i, 'beauty'],
-  // Small home, kitchen, cooling & floor-care appliances (SharkNinja DE).
-  [/hei[ßs]{1,2}luftfritteuse|air\s?fryer|staubsauger|akku-?staubsauger|saugroboter|wischsauger|hydrovac|dampfreiniger|dampfmopp|teppichreiniger|k[üu]hlbox|frostvault|ventilator|flex\s?breeze|luftreiniger|eismaschine|standmixer|multikocher|foodi|slushi|messerblock|kaffeemaschine|espressomaschine|kaffeevollautomat|\bcoffee\s*maker\b|\btoaster\b|wasserkocher|kontaktgrill|\bshark\s+(?:detect|stratos|matrix|power\s?detect)\b|\bninja\s+(?:woodfire|creami|crispi|blast|thirsti|detect|luxe|double\s*stack|possible\s?cooker)\b|woodfire|creami/i, 'home-garden'],
+  // Small home, kitchen, cooling, laundry, furniture & floor-care appliances.
+  [/hei[ßs]{1,2}luftfritteuse|air\s?fryer|pizzaofen|backofen|mikrowelle|dunstabzug|w[äa]schetrockner|ablufttrockner|waschmaschine|geschirrsp[üu]ler|k[üu]hlschrank|gefrierschrank|badezimmerm[öo]bel|toilettenpapierhalter|kleiderschrank|schuhschrank|kommode|garderobe|gartenschuppen|ger[äa]teschuppen|b[üu]rostuhl|schreibtischstuhl|loungesessel|gaming[-\s]?stuhl|staubsauger|akku-?staubsauger|saugroboter|wischsauger|hydrovac|dampfreiniger|dampfmopp|teppichreiniger|k[üu]hlbox|frostvault|ventilator|flex\s?breeze|luftreiniger|eismaschine|standmixer|multikocher|foodi|slushi|messerblock|kaffeemaschine|espressomaschine|kaffeevollautomat|\bcoffee\s*maker\b|\btoaster\b|wasserkocher|kontaktgrill|\bshark\s+(?:detect|stratos|matrix|power\s?detect)\b|\bninja\s+(?:woodfire|creami|crispi|blast|thirsti|detect|luxe|double\s*stack|possible\s?cooker|artisan)\b|woodfire|creami/i, 'home-garden'],
 ];
 
 function nameOverrideCategory(productName) {
@@ -125,6 +133,15 @@ const ADVERTISER_CATEGORY = [
   [/\bitehil\b/i, 'electronics'],
   [/\bgeberich\b/i, 'health'],
   [/\bbraingood\b/i, 'health'],
+  [/\bugreen\b/i, 'electronics'],
+  [/\brenogy\b/i, 'electronics'],
+  [/\bhollyland\b/i, 'electronics'],
+  [/blazevideo/i, 'electronics'],
+  [/\bwelax\b|\bomidi\b|\bautofull\b/i, 'home-garden'],
+  [/\banthbot\b/i, 'home-garden'],
+  [/kochblume/i, 'home-garden'],
+  [/\bkuishi\b/i, 'home-garden'],
+  [/\brockbros\b/i, 'sports'],
 ];
 
 function advertiserCategory(advertiserName) {
@@ -146,10 +163,14 @@ function classifyCategory({ categoryName = '', merchantCategory = '', advertiser
   if (byName) return { slug: byName, defaulted: false };
   const mapped = mapCategory(categoryName, merchantCategory);
   if (!mapped.defaulted) return mapped;
-  // Mixed-catalog home/lifestyle advertisers fall back to home-garden instead of
-  // defaulting unmapped German feed categories into electronics.
-  if (/shark\s*ninja|aosom|vulpes\s*goods|amazgifts/i.test(advertiserName || '')) {
+  // SharkNinja is an appliance vertical whose beauty SKUs match NAME_CATEGORY_OVERRIDES above.
+  if (/shark\s*ninja/i.test(advertiserName || '')) {
     return { slug: 'home-garden', defaulted: false };
+  }
+  // Mixed-catalog home/lifestyle advertisers avoid electronics mis-shelving on unmapped German categories,
+  // while keeping defaulted: true so reportUncategorised() tracks unmapped fall-throughs honestly.
+  if (/aosom|vulpes\s*goods|amazgifts/i.test(advertiserName || '')) {
+    return { slug: 'home-garden', defaulted: true };
   }
   return mapped;
 }

@@ -6,6 +6,7 @@ import { queryDeals } from '@/lib/db/deals.repo';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { VoucherBox } from '@/components/deals/VoucherBox';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
+import { gaItemAttr } from '@/lib/analytics/items';
 import { slugify } from '@/lib/utils/slug';
 import { formatPrice } from '@/lib/utils/format';
 import { siteUrl } from '@/lib/utils/site-url';
@@ -17,22 +18,39 @@ interface Props {
 }
 
 function matchMerchantPromos(promos: MerchantPromotion[], merchantSlug: string) {
-  return promos.filter((p) => {
+  const direct = promos.filter((p) => {
     const candidate = slugify(p.advertiserName || p.advertiserId);
     return candidate === merchantSlug || slugify(p.advertiserId) === merchantSlug;
   });
+  const advIds = new Set(direct.map((p) => p.advertiserId).filter(Boolean));
+  if (advIds.size === 0) return direct;
+  return promos.filter((p) => advIds.has(p.advertiserId));
+}
+
+function splitMerchantPromos(matched: MerchantPromotion[], nowMs: number) {
+  const revoked = matched.filter((p) => p.status === 'revoked');
+  const revokedCodes = new Set(
+    revoked.map((p) => p.code?.trim().toUpperCase()).filter((c): c is string => Boolean(c)),
+  );
+  const active = matched.filter(
+    (p) =>
+      p.status === 'active' &&
+      (!p.code || !revokedCodes.has(p.code.trim().toUpperCase())) &&
+      (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
+      (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs),
+  );
+  return { active, revoked };
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const t = await getTranslations({ locale: params.locale, namespace: 'vouchersHub' });
   const allPromos = await getAllActiveAndRevokedPromotions();
   const matched = matchMerchantPromos(allPromos, params.merchant);
-  const nowMs = Date.now();
-  const active = matched.filter((p) => p.status === 'active' && (!p.endsAt || Date.parse(p.endsAt) > nowMs));
-  const revoked = matched.filter((p) => p.status === 'revoked');
+  const { active, revoked } = splitMerchantPromos(matched, Date.now());
   const shouldIndex = active.length > 0 || revoked.length > 0;
 
-  const merchantLabel = matched[0]?.advertiserName || params.merchant.replace(/-/g, ' ');
+  const namedPromo = matched.find((p) => p.advertiserName);
+  const merchantLabel = namedPromo?.advertiserName || params.merchant.replace(/-/g, ' ');
   return {
     title: t('merchantMetaTitle', { merchant: merchantLabel }),
     description: t('merchantMetaDescription', { merchant: merchantLabel }),
@@ -47,19 +65,17 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
   const base = siteUrl();
   const allPromos = await getAllActiveAndRevokedPromotions();
   const matched = matchMerchantPromos(allPromos, params.merchant);
-  const merchantName = matched[0]?.advertiserName || params.merchant.replace(/-/g, ' ');
+  const namedPromo = matched.find((p) => p.advertiserName);
+  const merchantName = namedPromo?.advertiserName || params.merchant.replace(/-/g, ' ');
   const advertiserId = matched[0]?.advertiserId;
 
-  const nowMs = Date.now();
-  const activePromos = matched.filter((p) => p.status === 'active' && (!p.endsAt || Date.parse(p.endsAt) > nowMs));
-  const revokedPromos = matched.filter((p) => p.status === 'revoked');
+  const { active: activePromos, revoked: revokedPromos } = splitMerchantPromos(matched, Date.now());
 
   const deals = await queryDeals({
     country: 'DE',
-    shop: matched[0]?.advertiserName || undefined,
-    q: matched[0]?.advertiserName ? undefined : params.merchant.split('-')[0],
-    limit: 16,
-    minPrice: 20,
+    shop: namedPromo?.advertiserName || undefined,
+    q: namedPromo?.advertiserName ? undefined : params.merchant.split('-')[0],
+    limit: 24,
     sort: 'discount',
   }).catch(() => []);
 
@@ -93,22 +109,32 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
           </div>
         ) : (
           activePromos.map((promo) => {
-            const targetDeal = scopedDeals[0];
-            const offer = targetDeal ? resolveVerifiedOffer({ deal: targetDeal, promotions: [promo], baseUrl: base }) : null;
-            if (promo.code && offer?.bestVoucher) {
+            let matchedDeal = null;
+            let matchedOffer = null;
+            for (const d of scopedDeals) {
+              const candidateOffer = resolveVerifiedOffer({ deal: d, promotions: [promo], baseUrl: base });
+              if (candidateOffer.bestVoucher) {
+                matchedDeal = d;
+                matchedOffer = candidateOffer;
+                break;
+              }
+            }
+            if (promo.code && matchedDeal && matchedOffer?.bestVoucher) {
               return (
                 <VoucherBox
                   key={promo.promotionId}
                   code={promo.code}
                   title={promo.title}
-                  effectivePrice={offer.effectivePrice}
-                  savingsEur={offer.bestVoucher.savingsEur}
-                  currency="EUR"
+                  effectivePrice={matchedOffer.effectivePrice}
+                  savingsEur={matchedOffer.bestVoucher.savingsEur}
+                  currency={matchedDeal.currency}
                   locale={params.locale}
-                  goHref={offer.goUrl('voucher')}
+                  goHref={matchedOffer.goUrl('voucher')}
                   shopName={merchantName}
                   endsAt={promo.endsAt}
                   terms={promo.terms}
+                  analyticsItem={gaItemAttr(matchedDeal)}
+                  analyticsList="voucher_hub"
                   labels={{
                     heading: t('voucherHeading'),
                     effectivePrice: t('voucherEffectivePrice'),
@@ -119,9 +145,16 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                 />
               );
             }
+            const fallbackDeal = scopedDeals[0] ?? null;
+            const fallbackGoHref = fallbackDeal
+              ? `${base}/go/${encodeURIComponent(fallbackDeal.slug ?? fallbackDeal.productId)}?c=voucher`
+              : null;
             return (
               <div key={promo.promotionId} className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 text-sm">
-                <p className="font-semibold text-zinc-900">{promo.title}</p>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-semibold text-zinc-900">{promo.title}</p>
+                  {fallbackGoHref && <SponsoredBadge />}
+                </div>
                 {promo.code && (
                   <p className="mt-1">
                     {t('codeLabel')}{' '}
@@ -129,6 +162,22 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                   </p>
                 )}
                 {promo.terms && <p className="mt-1 text-xs text-zinc-600">{promo.terms}</p>}
+                {fallbackDeal && fallbackGoHref && (
+                  <div className="mt-3">
+                    <a
+                      href={fallbackGoHref}
+                      target="_blank"
+                      rel="noopener noreferrer nofollow sponsored"
+                      data-analytics-event="cta_go_to_deal"
+                      data-analytics-source="voucher"
+                      data-analytics-list="voucher_hub"
+                      data-analytics-item={gaItemAttr(fallbackDeal)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-amber-800"
+                    >
+                      {promo.code ? t('voucherCopyAndGo') : t('viewDeal')}
+                    </a>
+                  </div>
+                )}
               </div>
             );
           })
@@ -175,6 +224,10 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                       href={offer.goUrl('voucher')}
                       target="_blank"
                       rel="noopener noreferrer nofollow sponsored"
+                      data-analytics-event="cta_go_to_deal"
+                      data-analytics-source="voucher_hub_product"
+                      data-analytics-list="voucher_hub"
+                      data-analytics-item={gaItemAttr(d)}
                       className="rounded-lg bg-accent-hover px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-deep"
                     >
                       {t('viewDeal')}

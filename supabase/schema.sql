@@ -257,6 +257,7 @@ begin
     on conflict (product_id, day) do update set
       sale_price = EXCLUDED.sale_price,
       original_price = EXCLUDED.original_price,
+      currency = EXCLUDED.currency,
       recorded_at = EXCLUDED.recorded_at;
   end if;
   return NEW;
@@ -580,6 +581,78 @@ create policy fetch_outcomes_public_read on public.fetch_outcomes for select to 
 -- change, so the ~45k existing rows are not rewritten (the database sits close to
 -- its shared_buffers size). Their value is the migration time — honest about not
 -- knowing when they last changed — and from then on it moves only on real edits.
+-- ── Commercial ledger, voucher engine, click tracking & DOI alerts ──────────
+-- Declared BEFORE triggers and RPCs (sitemap_deals) so clean installs succeed
+-- in one pass under psql ON_ERROR_STOP=1.
+alter table public.deals
+  add column if not exists reference_price_basis text;
+
+alter table public.affiliate_programmes
+  add column if not exists commission_min_pct numeric(6,2),
+  add column if not exists commission_max_pct numeric(6,2),
+  add column if not exists validation_days integer,
+  add column if not exists approval_rate numeric(5,2),
+  add column if not exists epc_eur numeric(8,4);
+
+alter table public.transactions
+  add column if not exists advertiser_id text,
+  add column if not exists sale_amount numeric(10,2),
+  add column if not exists currency text,
+  add column if not exists clickref text,
+  add column if not exists clickref2 text,
+  add column if not exists clickref4 text,
+  add column if not exists transaction_date timestamptz,
+  add column if not exists validation_date timestamptz,
+  add column if not exists sync_source text not null default 'postback';
+
+alter table public.price_alerts
+  add column if not exists confirmed boolean not null default false,
+  add column if not exists confirmed_at timestamptz;
+
+create index if not exists price_alerts_confirmed_pending_idx
+  on public.price_alerts (product_id) where notified = false and confirmed = true;
+
+-- Operational anonymous click ledger (zero PII, IPs, or cookies).
+create table if not exists public.outbound_clicks (
+  id             bigint generated always as identity primary key,
+  click_id       text not null unique,
+  product_id     text,
+  slug           text not null,
+  advertiser_id  text,
+  channel        text not null default 'web',
+  created_at     timestamptz not null default now()
+);
+create index if not exists outbound_clicks_created_idx
+  on public.outbound_clicks (created_at desc);
+create index if not exists outbound_clicks_advertiser_idx
+  on public.outbound_clicks (advertiser_id, created_at desc);
+alter table public.outbound_clicks enable row level security;
+
+-- Authorized vouchers & explicit cancellation tombstones.
+create table if not exists public.merchant_promotions (
+  promotion_id     text primary key,
+  advertiser_id    text not null,
+  advertiser_name  text,
+  code             text,
+  title            text not null,
+  description      text,
+  discount_type    text,
+  discount_value   numeric(10,2),
+  min_spend        numeric(10,2),
+  currency         text default 'EUR',
+  attributable     boolean not null default false,
+  deeplink         text,
+  terms            text,
+  starts_at        timestamptz,
+  ends_at          timestamptz,
+  status           text not null default 'active',
+  source           text not null default 'awin_api',
+  updated_at       timestamptz not null default now()
+);
+create index if not exists merchant_promotions_adv_idx
+  on public.merchant_promotions (advertiser_id, status, ends_at);
+alter table public.merchant_promotions enable row level security;
+
 alter table public.deals
   add column if not exists content_changed_at timestamptz not null default now();
 
@@ -589,13 +662,13 @@ set search_path = public
 as $$
 begin
   if (new.product_name, new.brand, new.shop_name, new.category, new.currency,
-      new.original_price, new.sale_price, new.discount_percent,
+      new.original_price, new.sale_price, new.discount_percent, new.reference_price_basis,
       new.image_url, new.gallery, new.description, new.description_html,
       new.feed_attrs, new.historical_low_price, new.rating_value, new.rating_count,
       new.hidden, new.ean_code, new.mpn, new.model_number, new.merchant_sku)
      is distinct from
      (old.product_name, old.brand, old.shop_name, old.category, old.currency,
-      old.original_price, old.sale_price, old.discount_percent,
+      old.original_price, old.sale_price, old.discount_percent, old.reference_price_basis,
       old.image_url, old.gallery, old.description, old.description_html,
       old.feed_attrs, old.historical_low_price, old.rating_value, old.rating_count,
       old.hidden, old.ean_code, old.mpn, old.model_number, old.merchant_sku)
@@ -720,6 +793,13 @@ as $$
     left join lateral (
       select regexp_match(
         d.product_name || ' ' || coalesce(d.slug, ''),
+        '\ymhd[- /[:space:]:]*([0-9]{1,2})[- /.[:space:]]+([0-9]{1,2})[- /.[:space:]]+(20[0-9]{2})\y',
+        'i'
+      ) as mf
+    ) mhd_full on true
+    left join lateral (
+      select regexp_match(
+        d.product_name || ' ' || coalesce(d.slug, ''),
         '\ymhd[- /[:space:]]*([0-9]{1,2})[- /.[:space:]]*(20[0-9]{2})\y',
         'i'
       ) as m
@@ -728,12 +808,22 @@ as $$
       and d.country = any (p_countries)
       and d.slug is not null
       and d.image_url is not null
-      -- Exclude expired MHD (Mindesthaltbarkeitsdatum) listings safely.
+      -- Exclude expired MHD (Mindesthaltbarkeitsdatum) listings safely (DD.MM.YYYY and MM/YYYY).
       and coalesce(
             case
+              when mhd_full.mf is not null
+               and mhd_full.mf[1]::int between 1 and 31
+               and mhd_full.mf[2]::int between 1 and 12
+              then (
+                make_date(mhd_full.mf[3]::int, mhd_full.mf[2]::int, 1)
+                + (least(
+                     mhd_full.mf[1]::int,
+                     extract(day from (make_date(mhd_full.mf[3]::int, mhd_full.mf[2]::int, 1) + interval '1 month - 1 day'))::int
+                   ) - 1)
+              ) < current_date
               when mhd.m is not null and mhd.m[1]::int between 1 and 12
-              then make_date(mhd.m[2]::int, mhd.m[1]::int, 1)
-            end < date_trunc('month', current_date)::date,
+              then make_date(mhd.m[2]::int, mhd.m[1]::int, 1) < date_trunc('month', current_date)::date
+            end,
             false
           ) = false
       -- A page with no real copy has nothing to index; compare plain text vs
@@ -788,7 +878,7 @@ as $$
   select r.slug, r.country, r.lastmod
   from ranked r
   where r.merchant_rn <= 150
-    and (r.has_active_promo or coalesce(r.epc_eur, 0.25) >= 0.15 or r.merchant_rn <= 25)
+    and (coalesce(r.epc_eur, 0.25) >= 0.15 or r.merchant_rn <= 25)
   order by r.score desc, r.rn asc, r.slug asc
   limit greatest(p_limit, 0)
   offset greatest(p_offset, 0);
@@ -828,84 +918,10 @@ as $$
   offset greatest(p_offset, 0);
 $$;
 
--- ── Commercial ledger, voucher engine, click tracking & DOI alerts ──────────
-alter table public.deals
-  add column if not exists reference_price_basis text;
-
-alter table public.affiliate_programmes
-  add column if not exists commission_min_pct numeric(6,2),
-  add column if not exists commission_max_pct numeric(6,2),
-  add column if not exists validation_days integer,
-  add column if not exists approval_rate numeric(5,2),
-  add column if not exists epc_eur numeric(8,4);
-
-alter table public.transactions
-  add column if not exists advertiser_id text,
-  add column if not exists sale_amount numeric(10,2),
-  add column if not exists currency text,
-  add column if not exists clickref text,
-  add column if not exists clickref2 text,
-  add column if not exists clickref4 text,
-  add column if not exists transaction_date timestamptz,
-  add column if not exists validation_date timestamptz,
-  add column if not exists sync_source text not null default 'postback';
-
-alter table public.price_alerts
-  add column if not exists confirmed boolean not null default false,
-  add column if not exists confirmed_at timestamptz;
-
--- Existing pre-DOI alerts preserve delivery continuity; new inserts start unconfirmed.
-update public.price_alerts
-set confirmed = true, confirmed_at = coalesce(confirmed_at, created_at)
-where confirmed = false and created_at < now() - interval '1 minute';
-
-create index if not exists price_alerts_confirmed_pending_idx
-  on public.price_alerts (product_id) where notified = false and confirmed = true;
-
--- Operational anonymous click ledger (zero PII, IPs, or cookies).
-create table if not exists public.outbound_clicks (
-  id             bigint generated always as identity primary key,
-  click_id       text not null unique,
-  product_id     text,
-  slug           text not null,
-  advertiser_id  text,
-  channel        text not null default 'web',
-  created_at     timestamptz not null default now()
-);
-create index if not exists outbound_clicks_created_idx
-  on public.outbound_clicks (created_at desc);
-create index if not exists outbound_clicks_advertiser_idx
-  on public.outbound_clicks (advertiser_id, created_at desc);
-alter table public.outbound_clicks enable row level security;
-
--- Authorized vouchers & explicit cancellation tombstones.
-create table if not exists public.merchant_promotions (
-  promotion_id     text primary key,
-  advertiser_id    text not null,
-  advertiser_name  text,
-  code             text,
-  title            text not null,
-  description      text,
-  discount_type    text,
-  discount_value   numeric(10,2),
-  min_spend        numeric(10,2),
-  currency         text default 'EUR',
-  attributable     boolean not null default false,
-  deeplink         text,
-  terms            text,
-  starts_at        timestamptz,
-  ends_at          timestamptz,
-  status           text not null default 'active',
-  source           text not null default 'awin_api',
-  updated_at       timestamptz not null default now()
-);
-create index if not exists merchant_promotions_adv_idx
-  on public.merchant_promotions (advertiser_id, status, ends_at);
-alter table public.merchant_promotions enable row level security;
-
 -- ── Bounded storage pruning RPCs (R3.5) ──────────────────────────────────────
--- Deletes stale hidden orphan deals in bounded batches while preserving any
--- deal referenced by an unnotified price alert.
+-- Deletes stale hidden NEVER-PUBLISHED orphan deals in bounded batches while
+-- preserving every previously published product URL (first_published_at IS NOT NULL)
+-- and any deal referenced by an unnotified price alert.
 create or replace function public.purge_stale_orphan_deals(
   p_stale_days int default 7,
   p_batch_limit int default 5000
@@ -920,11 +936,28 @@ declare
   v_limit int := least(greatest(coalesce(p_batch_limit, 5000), 1), 10000);
   v_deleted int;
 begin
-  with doomed as (
-    select d.product_id
+  with ranked_zero as (
+    select d.product_id,
+           d.last_updated,
+           row_number() over (
+             partition by coalesce(nullif(d.merchant_id, ''), d.shop_name)
+             order by d.last_updated desc, (d.sale_price >= 25) desc, d.sale_price desc, d.product_id asc
+           ) as merchant_zero_rn
     from public.deals d
     where d.hidden = true
-      and d.last_updated < now() - make_interval(days => v_stale_days)
+      and d.first_published_at is null
+      and coalesce(d.discount_percent, 0) <= 0
+  ),
+  doomed as (
+    select d.product_id
+    from public.deals d
+    left join ranked_zero rz on rz.product_id = d.product_id
+    where d.hidden = true
+      and d.first_published_at is null
+      and (
+        d.last_updated < now() - make_interval(days => v_stale_days)
+        or coalesce(rz.merchant_zero_rn, 0) > 1000
+      )
       and not exists (
         select 1
         from public.price_alerts pa

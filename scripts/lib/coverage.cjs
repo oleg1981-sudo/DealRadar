@@ -79,7 +79,15 @@ function buildCoverageReport({ feedRows, dealRows, joinedProgrammes = [], ingest
     if (!byAdv.has(id)) byAdv.set(id, { id, name: f['Advertiser Name'], feeds: [] });
     byAdv.get(id).feeds.push(f);
   }
-  const googleAdvertisers = new Set(active.filter((f) => f['Datafeed Format'] === 'Google').map((f) => f['Advertiser ID']));
+  const isLangOk = (f) => {
+    const sameMarket = (f['Primary Region'] || '').toUpperCase() === marketCountry;
+    return f['Language'] === language || (extraLanguages.includes(f['Language']) && sameMarket);
+  };
+  const googleAdvertisers = new Set(
+    active
+      .filter((f) => f['Datafeed Format'] === 'Google' && isLangOk(f) && !!f['URL'])
+      .map((f) => f['Advertiser ID']),
+  );
 
   // Per-advertiser DB attribution: v2 rows by product-id namespace, v1 rows by
   // the merchant_id column the regenerated feed carries.
@@ -119,12 +127,7 @@ function buildCoverageReport({ feedRows, dealRows, joinedProgrammes = [], ingest
     // — the ingest builds its own) unless the advertiser also runs a Google
     // feed (Google wins for dual-format advertisers).
     const consumed = adv.feeds.filter((f) => {
-      // A feed is language-acceptable if it matches the primary language OR if it
-      // is in an extra language AND the advertiser's Primary Region matches the
-      // market country. Defensive default: empty/missing/unrecognised Primary
-      // Region keeps the feed yellow — never over-ingest.
-      const sameMarket = (f['Primary Region'] || '').toUpperCase() === marketCountry;
-      const langOk = f['Language'] === language || (extraLanguages.includes(f['Language']) && sameMarket);
+      const langOk = isLangOk(f);
       return f['Datafeed Format'] === 'Google'
         ? (langOk && !!f['URL'])
         : (langOk && !googleAdvertisers.has(adv.id));

@@ -2,15 +2,15 @@ import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getDealBySlug, queryDeals } from '@/lib/db/deals.repo';
 import { lookupDealsByGtin } from '@/lib/db/gtin';
-import { queryPriceHistory } from '@/lib/db/price-history.repo';
+import { queryPriceHistory, queryPriceHistoryBatch, type PricePoint } from '@/lib/db/price-history.repo';
 import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
 import { getPromotionsForMerchant, type MerchantPromotion } from '@/lib/db/promotions.repo';
-import { rateLimitDeals } from '@/lib/cache/redis';
+import { rateLimitPublicApi } from '@/lib/cache/redis';
 import { isActiveCountry } from '@/lib/geo/countries';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { CATEGORY_SLUGS, type CategorySlug, type CountryCode, type NormalizedDeal } from '@/lib/providers/types';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
-import { computeExpectedYieldScore, extractAdvertiserId } from '@/lib/utils/deal-yield';
+import { computeExpectedYieldScore, extractAdvertiserId, isJunkOffer } from '@/lib/utils/deal-yield';
 import { clientIp } from '@/lib/utils/request-ip';
 import { siteUrl } from '@/lib/utils/site-url';
 
@@ -55,7 +55,7 @@ function problemJson(
 }
 
 export async function GET(req: NextRequest) {
-  const { success } = await rateLimitDeals(clientIp(req));
+  const { success } = await rateLimitPublicApi(clientIp(req));
   if (!success) {
     return problemJson(
       429,
@@ -99,40 +99,78 @@ export async function GET(req: NextRequest) {
   const limit = Number.isFinite(rawLimit) ? Math.min(25, Math.max(1, rawLimit)) : 10;
 
   let deals: NormalizedDeal[] = [];
-  if (slug) {
-    const one = await getDealBySlug(slug, market);
-    if (one) deals = [one];
-  } else if (gtin) {
-    deals = await lookupDealsByGtin(gtin, market);
-  } else {
-    const candidateLimit = Math.min(100, limit * 4);
-    const [candidates, kpis] = await Promise.all([
-      queryDeals({
-        country: market,
-        q: q || undefined,
-        shop: merchant || undefined,
-        category: (category as CategorySlug) || undefined,
-        limit: candidateLimit,
-        sort: 'price-desc',
-      }),
-      getJoinedProgrammeKpis().catch(() => new Map()),
+  let promoMap = new Map<string, MerchantPromotion[]>();
+  let histories: PricePoint[][] = [];
+  let slice: NormalizedDeal[] = [];
+
+  try {
+    if (slug) {
+      const one = await getDealBySlug(slug, market);
+      if (one) deals = [one];
+    } else if (gtin) {
+      const byGtin = await lookupDealsByGtin(gtin, market);
+      deals = byGtin.filter((d) => !d.hidden);
+    } else {
+      const candidateLimit = Math.min(80, limit * 4);
+      const [discountPool, highTicketPool, kpis] = await Promise.all([
+        queryDeals({
+          country: market,
+          q: q || undefined,
+          shop: merchant || undefined,
+          category: (category as CategorySlug) || undefined,
+          limit: candidateLimit,
+          sort: 'discount',
+        }),
+        queryDeals({
+          country: market,
+          q: q || undefined,
+          shop: merchant || undefined,
+          category: (category as CategorySlug) || undefined,
+          limit: candidateLimit,
+          sort: 'price-desc',
+        }),
+        getJoinedProgrammeKpis().catch(() => new Map()),
+      ]);
+      const deduped = new Map<string, NormalizedDeal>();
+      for (const d of [...discountPool, ...highTicketPool]) {
+        if (!d.hidden && !isJunkOffer(d) && !deduped.has(d.productId)) {
+          deduped.set(d.productId, d);
+        }
+      }
+      deals = [...deduped.values()].sort(
+        (a, b) =>
+          computeExpectedYieldScore(b, kpis.get(extractAdvertiserId(b) ?? '') ?? null) -
+          computeExpectedYieldScore(a, kpis.get(extractAdvertiserId(a) ?? '') ?? null),
+      );
+    }
+
+    slice = deals.slice(0, limit);
+    const merchantIds = [...new Set(slice.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
+    const [promoEntries, batchHistory] = await Promise.all([
+      Promise.all(
+        merchantIds.map(async (mid) => [mid, await getPromotionsForMerchant(mid).catch(() => [])] as const),
+      ),
+      slice.length > 1 && typeof queryPriceHistoryBatch === 'function'
+        ? queryPriceHistoryBatch(slice.map((d) => d.productId)).catch(() => null)
+        : Promise.resolve(null),
     ]);
-    deals = [...candidates].sort(
-      (a, b) =>
-        computeExpectedYieldScore(b, kpis.get(extractAdvertiserId(b) ?? '') ?? null) -
-        computeExpectedYieldScore(a, kpis.get(extractAdvertiserId(a) ?? '') ?? null),
+    promoMap = new Map<string, MerchantPromotion[]>(promoEntries.map(([k, v]) => [k, [...v]]));
+
+    if (batchHistory) {
+      histories = slice.map((d) => batchHistory.get(d.productId) ?? []);
+    } else {
+      histories = await Promise.all(slice.map((d) => queryPriceHistory(d.productId).catch(() => [])));
+    }
+  } catch (err) {
+    console.error('[api/v1/offers] lookup failed:', err instanceof Error ? err.message : String(err));
+    return problemJson(
+      500,
+      'internal_error',
+      'Internal Server Error',
+      'An unexpected error occurred while resolving offers.',
+      'Retry the request shortly or check parameters against /openapi.json.',
     );
   }
-
-  const slice = deals.slice(0, limit);
-  const merchantIds = [...new Set(slice.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
-  const promoEntries = await Promise.all(
-    merchantIds.map(async (mid) => [mid, await getPromotionsForMerchant(mid).catch(() => [])] as const),
-  );
-  const promoMap = new Map<string, MerchantPromotion[]>(promoEntries.map(([k, v]) => [k, [...v]]));
-
-  const histories =
-    slice.length <= 5 ? await Promise.all(slice.map((d) => queryPriceHistory(d.productId).catch(() => []))) : slice.map(() => []);
 
   const base = siteUrl();
   let minTtl = 3600;
@@ -162,18 +200,20 @@ export async function GET(req: NextRequest) {
       is_verified_historical_low: offer.isVerifiedHistoricalLow,
       historical_low_price: offer.observedDays >= 21 ? deal.historicalLowPrice ?? null : null,
       checked_at: offer.checkedAt,
-      voucher: offer.bestVoucher
-        ? {
-            code: offer.bestVoucher.code,
-            title: offer.bestVoucher.title,
-            savings_eur: offer.bestVoucher.savingsEur,
-            ends_at: offer.bestVoucher.endsAt,
-            attributable: offer.bestVoucher.attributable,
-          }
-        : null,
+      verified_at: offer.verifiedAt,
+      voucher:
+        !deal.hidden && offer.bestVoucher
+          ? {
+              code: offer.bestVoucher.code,
+              title: offer.bestVoucher.title,
+              savings_eur: offer.bestVoucher.savingsEur,
+              ends_at: offer.bestVoucher.endsAt,
+              attributable: offer.bestVoucher.attributable,
+            }
+          : null,
       canonical_url: canonical,
       markdown_url: `${canonical}/md`,
-      go_url: offer.goUrl('api'),
+      go_url: deal.hidden ? null : offer.goUrl('api'),
       disclosure: DISCLOSURE,
     };
   });
@@ -187,12 +227,13 @@ export async function GET(req: NextRequest) {
   const bodyStr = JSON.stringify(payload);
   const etag = `W/"${crypto.createHash('sha256').update(bodyStr).digest('hex').slice(0, 16)}"`;
   const ifNoneMatch = req.headers.get('if-none-match');
-  const maxAge = Math.max(60, Math.min(300, minTtl));
+  const maxAge = Math.max(1, Math.min(300, minTtl));
+  const swr = Math.min(maxAge, 300);
   const headers = {
     ...STANDARD_API_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     ETag: etag,
-    'Cache-Control': `public, s-maxage=${maxAge}, stale-while-revalidate=600`,
+    'Cache-Control': `public, s-maxage=${maxAge}, stale-while-revalidate=${swr}`,
   };
 
   if (ifNoneMatch === etag) {

@@ -39,7 +39,7 @@ const GOOGLE_TOP_LEVEL = {
   'Electronics': 'electronics',
   'Cameras & Optics': 'electronics',
   'Software': 'electronics',
-  'Office Supplies': 'electronics',
+  'Office Supplies': 'home-garden',
   'Apparel & Accessories': 'fashion',
   // Live feeds use AWIN's taxonomy name at the top level, not Google's
   // ("Clothing & Accessories" — 1,035 rows fell back on the first dry-run).
@@ -111,9 +111,9 @@ function normalizeEnhancedRow(g, ctx) {
   const deepLink = g('aw_deep_link').trim();
   if (!advertiserId || !id || !deepLink) return null;
 
-  // Drop prescription-only medicines — not advertisable to the public (HWG).
-  // Optional-guarded so older callers without the predicate still work.
+  // Drop prescription-only medicines (HWG) and store gift cards (non-product, 0% commission).
   if (ctx.isPrescriptionOnly && ctx.isPrescriptionOnly(g('title'), g('description'))) return null;
+  if (/\b(?:geschenkkarte|geschenkgutschein|gutscheinkarte|gift\s*cards?)\b/i.test(g('title'))) return null;
 
   const price = parseEnhancedPrice(g('price'));
   if (!price || !ctx.allowedCurrencies.has(price.currency)) return null;
@@ -127,9 +127,22 @@ function normalizeEnhancedRow(g, ctx) {
   const originalPrice = price.value;
   const discountPercent = genuine ? Math.round(((originalPrice - salePrice) / originalPrice) * 100) : 0;
 
+  const advCat = ctx.advertiserCategory ? ctx.advertiserCategory(g('advertiser_name')) : null;
   const googleCat = mapGoogleCategory(g('google_product_category'));
   if (!googleCat && g('google_product_category').trim() && ctx.onUnmappedCategory) {
     ctx.onUnmappedCategory(g('google_product_category').trim());
+  }
+  let category;
+  if (advCat || googleCat) {
+    category = advCat ?? googleCat;
+    if (ctx.onMappedCategory) ctx.onMappedCategory(g('advertiser_name'));
+  } else {
+    category = ctx.fallbackCategory(
+      g('title'),
+      g('google_product_category'),
+      g('product_type'),
+      g('advertiser_name'),
+    );
   }
 
   const gallery = [...new Set([g('image_link').trim(), ...parseAdditionalImages(g('additional_image_link'))]
@@ -146,12 +159,7 @@ function normalizeEnhancedRow(g, ctx) {
     discount_percent: discountPercent,
     reference_price_basis: genuine ? 'merchant_previous' : null,
     currency: price.currency,
-    // Advertiser identity is the strongest signal for single-vertical
-    // merchants (a pharmacy's product titles vary wildly but the shop is 100%
-    // health), so it wins over the feed taxonomy and the title fallback.
-    // Optional-guarded so older callers without the field still work.
-    category: (ctx.advertiserCategory && ctx.advertiserCategory(g('advertiser_name')))
-      ?? googleCat ?? ctx.fallbackCategory(g('title')),
+    category,
     brand: normalizeBrand(g('brand').trim()) || null, // census-seeded alias → canonical (FR-4.3)
     image_url: g('image_link').trim() || null,
     gallery: gallery.length ? gallery : null,

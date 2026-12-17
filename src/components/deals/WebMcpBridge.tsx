@@ -28,8 +28,10 @@ export interface WebMcpBridgeProps {
   observedDays: number;
   isVerifiedHistoricalLow: boolean;
   checkedAt: string;
+  verifiedAt?: string | null;
+  availability?: 'in_stock' | 'unavailable';
   voucherCode: string | null;
-  goUrl: string;
+  goUrl: string | null;
 }
 
 export function WebMcpBridge({
@@ -45,6 +47,8 @@ export function WebMcpBridge({
   observedDays,
   isVerifiedHistoricalLow,
   checkedAt,
+  verifiedAt = null,
+  availability = 'in_stock',
   voucherCode,
   goUrl,
 }: WebMcpBridgeProps) {
@@ -83,8 +87,10 @@ export function WebMcpBridge({
                   observed_days: observedDays,
                   is_verified_historical_low: isVerifiedHistoricalLow,
                   checked_at: checkedAt,
+                  verified_at: verifiedAt,
+                  availability,
                   voucher_code: voucherCode,
-                  go_url: goUrl,
+                  go_url: availability === 'in_stock' ? goUrl : null,
                 }),
               },
             ],
@@ -135,6 +141,8 @@ export function WebMcpBridge({
     observedDays,
     isVerifiedHistoricalLow,
     checkedAt,
+    verifiedAt,
+    availability,
     voucherCode,
     goUrl,
   ]);

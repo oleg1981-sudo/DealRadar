@@ -1,8 +1,15 @@
 import type { ProgrammeKpis } from '@/lib/db/programmes.repo';
 import type { NormalizedDeal } from '@/lib/providers/types';
 
-export function isJunkOffer(deal: Pick<NormalizedDeal, 'salePrice' | 'discountPercent' | 'lastVerified' | 'referencePriceBasis'>): boolean {
+const GIFT_CARD_TITLE_RE = /\b(?:geschenkkarte|geschenkgutschein|gutscheinkarte|gift\s*cards?)\b/i;
+
+export function isJunkOffer(
+  deal: Pick<NormalizedDeal, 'salePrice' | 'discountPercent' | 'lastVerified' | 'referencePriceBasis'> & {
+    productName?: string | null;
+  },
+): boolean {
   if (!Number.isFinite(deal.salePrice) || deal.salePrice < 2) return true;
+  if (deal.productName && GIFT_CARD_TITLE_RE.test(deal.productName)) return true;
   if (deal.discountPercent > 85 && !deal.lastVerified && !deal.referencePriceBasis) return true;
   return false;
 }

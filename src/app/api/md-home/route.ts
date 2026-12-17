@@ -6,6 +6,7 @@ import { dealCanonicalUrl } from '@/lib/seo/deal-url';
 import { siteUrl } from '@/lib/utils/site-url';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
   const base = siteUrl();

@@ -15,6 +15,11 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const {
+  filterActivePromotions,
+  isPromotionApplicableToDeal,
+  computeVoucherSavings,
+} = require('./lib/promo-match.cjs');
 
 const IS_MAIN = require.main === module;
 const MAX_BROADCASTS_PER_RUN = 3;
@@ -52,7 +57,34 @@ function parseRecipientList(raw) {
   )];
 }
 
-function selectPublishableDeals(deals, alreadySentSet = new Set(), promoByMerchant = new Map(), maxItems = 3) {
+function resolveBestApplicablePromo(deal, promoEntry, now = new Date()) {
+  if (!promoEntry) return null;
+  const list = Array.isArray(promoEntry) ? promoEntry : [promoEntry];
+  const price = Number(deal?.sale_price);
+  const nowMs = now instanceof Date ? now.getTime() : Date.parse(String(now));
+  let best = null;
+  let bestSavings = 0;
+  for (const p of list) {
+    if (!p || !p.code) continue;
+    const status = String(p.status ?? 'active');
+    if (status !== 'active') continue;
+    const startsAt = p.starts_at ?? p.startsAt;
+    const endsAt = p.ends_at ?? p.endsAt;
+    if (startsAt && Number.isFinite(Date.parse(startsAt)) && Date.parse(startsAt) > nowMs) continue;
+    if (endsAt && Number.isFinite(Date.parse(endsAt)) && Date.parse(endsAt) <= nowMs) continue;
+    if (!isPromotionApplicableToDeal(deal, p)) continue;
+    const hasStructuredDiscount = (p.discount_type ?? p.discountType) != null && (p.discount_value ?? p.discountValue) != null;
+    const savings = hasStructuredDiscount ? computeVoucherSavings(price, p) : 0.01;
+    if (savings <= 0) continue;
+    if (!best || savings > bestSavings) {
+      best = p;
+      bestSavings = savings;
+    }
+  }
+  return best;
+}
+
+function selectPublishableDeals(deals, alreadySentSet = new Set(), promoByMerchant = new Map(), maxItems = 3, now = new Date()) {
   const cap = Math.min(MAX_BROADCASTS_PER_RUN, Math.max(0, Number(maxItems) || 0));
   if (!Array.isArray(deals) || cap === 0) return [];
 
@@ -61,10 +93,11 @@ function selectPublishableDeals(deals, alreadySentSet = new Set(), promoByMercha
     if (!d || d.hidden || alreadySentSet.has(d.product_id)) continue;
     const price = Number(d.sale_price);
     const discount = Number(d.discount_percent || 0);
-    const hasPromo = Boolean(d.merchant_id && promoByMerchant.has(String(d.merchant_id)));
     if (!Number.isFinite(price) || price < ANTI_SPAM_POLICY.minSalePriceEur) continue;
-    if (discount < ANTI_SPAM_POLICY.minDiscountPercent && !hasPromo) continue;
-    candidates.push({ deal: d, promo: hasPromo ? promoByMerchant.get(String(d.merchant_id)) : null });
+    const promoEntry = d.merchant_id ? promoByMerchant.get(String(d.merchant_id)) : null;
+    const matchedPromo = resolveBestApplicablePromo(d, promoEntry, now);
+    if (discount < ANTI_SPAM_POLICY.minDiscountPercent && !matchedPromo) continue;
+    candidates.push({ deal: d, promo: matchedPromo });
   }
 
   candidates.sort(
@@ -204,7 +237,7 @@ async function main() {
   const headers = { apikey: srk, Authorization: `Bearer ${srk}` };
   const [dealsRes, promosRes, sentRes] = await Promise.all([
     fetch(`${supaUrl}/rest/v1/deals?country=eq.DE&hidden=eq.false&sale_price=gte.80&order=last_updated.desc&limit=100`, { headers }),
-    fetch(`${supaUrl}/rest/v1/merchant_promotions?status=eq.active&select=advertiser_id,code,title`, { headers }),
+    fetch(`${supaUrl}/rest/v1/merchant_promotions?status=in.(active,revoked)&select=promotion_id,advertiser_id,code,title,description,terms,discount_type,discount_value,min_spend,starts_at,ends_at,status`, { headers }),
     fetch(`${supaUrl}/rest/v1/ops_metrics?key=eq.published_alert_ids&select=meta`, { headers }),
   ]);
 
@@ -214,14 +247,10 @@ async function main() {
   const prevIds = Array.isArray(sentJson?.[0]?.meta?.ids) ? sentJson[0].meta.ids : [];
   const sentSet = new Set(prevIds);
 
-  const promoByMerchant = new Map();
-  for (const p of promos) {
-    if (p.code && !promoByMerchant.has(String(p.advertiser_id))) {
-      promoByMerchant.set(String(p.advertiser_id), p);
-    }
-  }
+  const now = new Date();
+  const promoByMerchant = filterActivePromotions(promos, now);
 
-  const chosen = selectPublishableDeals(deals, sentSet, promoByMerchant, MAX_BROADCASTS_PER_RUN);
+  const chosen = selectPublishableDeals(deals, sentSet, promoByMerchant, MAX_BROADCASTS_PER_RUN, now);
   if (chosen.length === 0) {
     console.log('[publish-alerts] 0 new qualifying deals to broadcast.');
     return;

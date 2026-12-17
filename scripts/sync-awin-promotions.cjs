@@ -46,34 +46,78 @@ function parseRevokeArgs(argv) {
   return revoked;
 }
 
+const AMT_TOKEN = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,5}(?:[.,]\\d{1,2})?)(?:,-)?';
+
+function parseGermanAmount(raw) {
+  let s = String(raw || '').trim().replace(/,-$/, '');
+  if (!s) return NaN;
+  if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(s)) {
+    s = s.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(s)) {
+    s = s.replace(/,/g, '');
+  } else {
+    s = s.replace(',', '.');
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+
 function inferMinSpend(text) {
   const s = String(text || '');
-  const m =
-    s.match(/\bab\s*(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:€|EUR\b)/i) ||
-    s.match(/Mindestbestellwert(?:\s+von)?\s*(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:€|EUR\b)/i) ||
-    s.match(/min(?:imum)?\s*(?:spend|order)(?:\s+of)?\s*(?:€|EUR\b)?\s*(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:€|EUR\b)?/i);
-  if (!m) return null;
-  const val = Number(m[1].replace(',', '.'));
-  return Number.isFinite(val) && val > 0 ? val : null;
+  const patterns = [
+    new RegExp(`\\bab\\s+(?:einem\\s+)?(?:(?:Mindestbestellwert|Bestellwert|Warenkorb(?:wert)?|Einkaufswert|MBW)(?:\\s+von)?\\s*)?${AMT_TOKEN}\\s*(?:€|EUR\\b)`, 'i'),
+    new RegExp(`(?:Mindestbestellwert|Bestellwert|Warenkorb(?:wert)?|Einkaufswert|MBW)(?:\\s*(?:von|:))?\\s*${AMT_TOKEN}\\s*(?:€|EUR\\b)`, 'i'),
+    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket)(?:\\s+of)?\\s*(?:€|EUR\\b)?\\s*${AMT_TOKEN}\\s*(?:€|EUR\\b)?`, 'i'),
+  ];
+  for (const re of patterns) {
+    const m = s.match(re);
+    if (m) {
+      const val = parseGermanAmount(m[1]);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  }
+  return null;
 }
 
 function inferDiscount(text) {
   const raw = String(text || '');
+  // Strip ambiguous numeric ranges ("10-15 € sparen", "5-10%") first so "-15 €" never masquerades as a fixed coupon.
+  const withoutRanges = raw.replace(/\b\d+(?:[.,]\d+)?\s*[-–—]\s*\d+(?:[.,]\d+)?\s*(?:€|EUR|%)/gi, ' ');
+
   // 1. Prefer explicit negative code amounts ("Exklusiver -15 € Code") over hero "Bis zu 800 €" banners.
-  const explicitNeg = raw.match(/(?:exklusiv\w*\s*|code\s*:?\s*)?-\s*(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:€|EUR)/i);
-  if (explicitNeg) return { type: 'fixed', value: Number(explicitNeg[1].replace(',', '.')) };
+  const explicitNeg = withoutRanges.match(
+    new RegExp(`(?:exklusiv\\w*\\s*|code\\s*:?\\s*)?(?<![0-9A-Za-z-])${-0 === 0 ? '-' : ''}\\s*${AMT_TOKEN}\\s*(?:€|EUR\\b)`, 'i'),
+  );
+  if (explicitNeg) {
+    const v = parseGermanAmount(explicitNeg[1]);
+    if (Number.isFinite(v) && v > 0) return { type: 'fixed', value: v };
+  }
 
   // 2. Strip hero-banner "bis zu / up to" ceilings, price-point tags ("Für nur 99,99€"), and min-spend thresholds.
-  const cleaned = raw
-    .replace(/\b(?:bis\s+zu|up\s+to)\s*\d{1,5}(?:[.,]\d{1,2})?\s*(?:€|EUR|%)/gi, ' ')
-    .replace(/\b(?:f[üu]r\s+nur|nur|for\s+only)\s*\d{1,5}(?:[.,]\d{1,2})?\s*(?:€|EUR)?/gi, ' ')
-    .replace(/\bab\s*\d{1,5}(?:[.,]\d{1,2})?\s*(?:€|EUR)(?:\s*(?:MBW|Bestellwert|Mindestbestellwert))?/gi, ' ')
-    .replace(/Mindestbestellwert(?:\s+von)?\s*\d{1,5}(?:[.,]\d{1,2})?\s*(?:€|EUR)/gi, ' ');
+  const cleaned = withoutRanges
+    .replace(new RegExp(`\\b(?:bis\\s+zu|up\\s+to)\\s*${AMT_TOKEN}\\s*(?:€|EUR|%)`, 'gi'), ' ')
+    .replace(new RegExp(`\\b(?:f[üu]r\\s+nur|nur|for\\s+only)\\s*${AMT_TOKEN}\\s*(?:€|EUR)?`, 'gi'), ' ')
+    .replace(
+      new RegExp(
+        `\\bab\\s+(?:einem\\s+)?(?:(?:Mindestbestellwert|Bestellwert|Warenkorb(?:wert)?|Einkaufswert|MBW)(?:\\s+von)?\\s*)?${AMT_TOKEN}\\s*(?:€|EUR)(?:\\s*(?:MBW|Bestellwert|Mindestbestellwert))?`,
+        'gi',
+      ),
+      ' ',
+    )
+    .replace(
+      new RegExp(`(?:Mindestbestellwert|Bestellwert|Warenkorb(?:wert)?|Einkaufswert|MBW)(?:\\s*(?:von|:))?\\s*${AMT_TOKEN}\\s*(?:€|EUR)`, 'gi'),
+      ' ',
+    );
 
   const pct = cleaned.match(/(\d{1,2}(?:[.,]\d)?)\s*%/);
   if (pct) return { type: 'percentage', value: Number(pct[1].replace(',', '.')) };
-  const eur = cleaned.match(/(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:€|EUR)/i) || cleaned.match(/(?:€|EUR)\s*(\d{1,4}(?:[.,]\d{1,2})?)/i);
-  if (eur) return { type: 'fixed', value: Number(eur[1].replace(',', '.')) };
+  const eur =
+    cleaned.match(new RegExp(`${AMT_TOKEN}\\s*(?:€|EUR\\b)`, 'i')) ||
+    cleaned.match(new RegExp(`(?:€|EUR)\\s*${AMT_TOKEN}`, 'i'));
+  if (eur) {
+    const v = parseGermanAmount(eur[1]);
+    if (Number.isFinite(v) && v > 0) return { type: 'fixed', value: v };
+  }
   if (/versandkostenfrei|free shipping/i.test(cleaned)) return { type: 'free_shipping', value: 0 };
   return { type: null, value: null };
 }
@@ -96,14 +140,14 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   if (!title) return null;
 
   const repairedDesc = raw.description ? repairMojibake(String(raw.description)) : null;
+  const terms = cleanTerms(raw.terms ? repairMojibake(String(raw.terms)) : null);
   const fullText = `${title} ${repairedDesc || ''}`;
   const inferred = inferDiscount(fullText);
-  const inferredMinSpend = inferMinSpend(fullText);
+  const inferredMinSpend = inferMinSpend(`${fullText} ${terms || ''}`);
   const endsAt = raw.endDate || raw.endsAt || null;
   const isExpired = endsAt ? Date.parse(endsAt) < Date.parse(nowIso) : false;
   const advNameRaw = raw.advertiser?.name ?? raw.advertiserName ?? null;
   const advertiserName = advNameRaw ? repairMojibake(String(advNameRaw)).trim() : null;
-  const terms = cleanTerms(raw.terms ? repairMojibake(String(raw.terms)) : null);
 
   return {
     promotion_id: promotionId,
@@ -116,7 +160,7 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     discount_value: raw.discountValue ?? inferred.value,
     min_spend: raw.minSpend != null ? Number(raw.minSpend) : inferredMinSpend,
     currency: 'EUR',
-    attributable: Boolean(raw.voucher?.exclusive || raw.voucher?.attributable || raw.exclusive),
+    attributable: Boolean(raw.voucher?.attributable === true || raw.attributable === true),
     deeplink: raw.urlTracking || raw.url || null,
     terms,
     starts_at: raw.startDate || raw.startsAt || null,
@@ -131,11 +175,20 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
   const revokedIds = new Set();
   const revokedKeys = new Map(explicitRevocations);
 
+  const advNamesById = new Map();
   for (const r of existingRevokedRows) {
+    if (r.advertiser_id && r.advertiser_name) {
+      advNamesById.set(String(r.advertiser_id), String(r.advertiser_name));
+    }
     if (r.status !== 'revoked') continue;
     if (r.promotion_id) revokedIds.add(String(r.promotion_id));
     if (r.advertiser_id && r.code) {
       revokedKeys.set(`${String(r.advertiser_id)}:${String(r.code).toUpperCase()}`, true);
+    }
+  }
+  for (const p of incoming) {
+    if (p.advertiser_id && p.advertiser_name) {
+      advNamesById.set(String(p.advertiser_id), String(p.advertiser_name));
     }
   }
 
@@ -166,9 +219,14 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
         for (const revCode of advRevoked) {
           if (revCode === activeUpper) continue;
           const escaped = revCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const re = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, 'gi');
-          if (typeof title === 'string') title = title.replace(re, p.code);
-          if (typeof description === 'string') description = description.replace(re, p.code);
+          // Only rewrite positive redemption cues ("mit dem Code XMAS12", "Code: XMAS12") and never rewrite
+          // invalidation notes ("XMAS12 ungültig", "ersetzt XMAS12").
+          const positiveCueRe = new RegExp(
+            `(\\b(?:mit\\s+(?:dem\\s+)?code|gutscheincode|rabattcode|coupon|code)\\s*:?\\s*)${escaped}(?![A-Za-z0-9])(?!\\s*(?:ung[üu]ltig|abgelaufen|storniert|deaktiviert|widerrufen|nicht\\b))`,
+            'gi',
+          );
+          if (typeof title === 'string') title = title.replace(positiveCueRe, `$1${p.code}`);
+          if (typeof description === 'string') description = description.replace(positiveCueRe, `$1${p.code}`);
         }
       }
     }
@@ -193,7 +251,7 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
     out.push({
       promotion_id: `revoked:${adv}:${code}`,
       advertiser_id: adv,
-      advertiser_name: null,
+      advertiser_name: advNamesById.get(String(adv)) || null,
       code,
       title: `Code ${code} cancelled`,
       description: 'Promotion withdrawn by advertiser.',
@@ -236,8 +294,9 @@ async function fetchDachJoinedAdvertiserIds(publisherId, token) {
   }
 }
 
-async function fetchAwinPromotions(publisherId, token) {
+async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT', 'CH']) {
   const all = [];
+  let complete = false;
   for (let page = 1; page <= 20; page++) {
     const res = await fetch(`https://api.awin.com/publisher/${publisherId}/promotions`, {
       method: 'POST',
@@ -248,20 +307,29 @@ async function fetchAwinPromotions(publisherId, token) {
       body: JSON.stringify({
         filters: {
           membership: 'joined',
-          regionCodes: ['DE'],
+          regionCodes,
           status: 'active',
           type: 'all',
         },
         pagination: { page, pageSize: 200 },
       }),
     });
-    if (!res.ok) throw new Error(`AWIN promotions HTTP ${res.status} ${await res.text()}`);
+    if (!res.ok) {
+      if (page === 1 && regionCodes.length > 1 && res.status === 400) {
+        return fetchAwinPromotions(publisherId, token, ['DE']);
+      }
+      throw new Error(`AWIN promotions HTTP ${res.status} ${await res.text()}`);
+    }
     const payload = await res.json();
     const list = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : [];
     for (const item of list) all.push(item);
     const total = Number(payload?.pagination?.total);
-    if (list.length < 200 || (Number.isFinite(total) && all.length >= total)) break;
+    if (list.length < 200 || (Number.isFinite(total) && all.length >= total)) {
+      complete = true;
+      break;
+    }
   }
+  all._complete = complete;
   return all;
 }
 
@@ -291,12 +359,21 @@ async function main() {
   const normalized = scopedRaw.map((r) => normalizePromotion(r, nowIso)).filter(Boolean);
 
   let existingRevoked = [];
+  let existingActive = [];
   const pgHeaders = { apikey: srk, Authorization: `Bearer ${srk}` };
   if (supaUrl && srk) {
-    const revRes = await fetch(`${supaUrl}/rest/v1/merchant_promotions?status=eq.revoked&select=promotion_id,advertiser_id,code,status`, {
+    const revRes = await fetch(`${supaUrl}/rest/v1/merchant_promotions?status=eq.revoked&select=promotion_id,advertiser_id,advertiser_name,code,status`, {
       headers: pgHeaders,
     });
-    if (revRes.ok) existingRevoked = await revRes.json();
+    if (!revRes.ok) {
+      throw new Error(`Failed to read revoked promotions tombstone list: HTTP ${revRes.status} ${await revRes.text()}`);
+    }
+    existingRevoked = await revRes.json();
+
+    const actRes = await fetch(`${supaUrl}/rest/v1/merchant_promotions?status=eq.active&source=eq.awin_api&select=promotion_id`, {
+      headers: pgHeaders,
+    });
+    if (actRes.ok) existingActive = await actRes.json();
   }
 
   const merged = mergeWithRevocations(normalized, existingRevoked, explicitRevocations, nowIso);
@@ -312,6 +389,24 @@ async function main() {
       body: JSON.stringify(chunk),
     });
     if (!res.ok) throw new Error(`promotions upsert failed: HTTP ${res.status} ${await res.text()}`);
+  }
+
+  // Retire previously active AWIN promotions absent from a complete sync snapshot.
+  if (raw._complete && existingActive.length > 0) {
+    const seenPromoIds = new Set(merged.map((m) => String(m.promotion_id)));
+    const staleIds = existingActive
+      .map((r) => String(r.promotion_id || ''))
+      .filter((id) => id && !seenPromoIds.has(id) && /^[\w:.-]+$/.test(id));
+    for (let i = 0; i < staleIds.length; i += 80) {
+      const chunk = staleIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
+      const expRes = await fetch(`${supaUrl}/rest/v1/merchant_promotions?promotion_id=in.(${encodeURIComponent(chunk)})&status=eq.active`, {
+        method: 'PATCH',
+        headers: { ...pgHeaders, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+        body: JSON.stringify({ status: 'expired', updated_at: nowIso }),
+      });
+      if (!expRes.ok) console.warn(`[promotions] expire absent promotions warning: HTTP ${expRes.status}`);
+    }
+    if (staleIds.length > 0) console.log(`[promotions] retired ${staleIds.length} withdrawn promotions absent from feed`);
   }
 
   const pm = await matchAndUnlockAllowlistDeals({
@@ -330,4 +425,4 @@ if (IS_MAIN) {
   });
 }
 
-module.exports = { normalizePromotion, inferDiscount, inferMinSpend, parseRevokeArgs, mergeWithRevocations };
+module.exports = { normalizePromotion, parseGermanAmount, inferDiscount, inferMinSpend, parseRevokeArgs, mergeWithRevocations };

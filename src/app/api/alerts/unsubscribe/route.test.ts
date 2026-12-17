@@ -6,6 +6,7 @@ import { generateUnsubscribeToken } from '@/lib/utils/crypto';
 const h = vi.hoisted(() => ({
   deletions: [] as any[],
   supabaseConfigured: true,
+  dbError: null as { message: string } | null,
 }));
 
 vi.mock('@/lib/db/supabase', () => ({
@@ -15,6 +16,7 @@ vi.mock('@/lib/db/supabase', () => ({
       delete: () => ({
         eq: (k1: string, v1: any) => ({
           eq: (k2: string, v2: any) => {
+            if (h.dbError) return Promise.resolve({ error: h.dbError });
             h.deletions.push({ [k1]: v1, [k2]: v2 });
             return Promise.resolve({ error: null });
           },
@@ -39,6 +41,7 @@ let token = '';
 beforeEach(() => {
   h.deletions.length = 0;
   h.supabaseConfigured = true;
+  h.dbError = null;
   process.env.CRON_SECRET = 'test-secret-key';
   token = generateUnsubscribeToken(EMAIL, PRODUCT_ID);
 });
@@ -117,5 +120,20 @@ describe('POST /api/alerts/unsubscribe', () => {
     const html = await res.text();
     expect(html).toContain('trans_errorTitle');
     expect(h.deletions).toHaveLength(0);
+  });
+
+  it('returns HTTP 500 rather than false success when Supabase deletion fails', async () => {
+    h.dbError = { message: 'connection refused' };
+    const req = new NextRequest(
+      `https://dealradar.me/api/alerts/unsubscribe?email=${encodeURIComponent(EMAIL)}&productId=${PRODUCT_ID}&token=${token}&locale=en`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: 'List-Unsubscribe=One-Click',
+      },
+    );
+    const res = await POST(req);
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe('temporary error');
   });
 });

@@ -40,12 +40,18 @@ jobs:
           AWIN_PUBLISHER_ID: '2951525'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          INPUT_REVOKE_CODES: ${{ github.event.inputs.revoke_codes }}
         run: |
-          ARGS=""
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
-            ARGS="$ARGS --dry-run"
+          ARGS=()
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=("--dry-run")
           fi
-          if [ -n "${{ github.event.inputs.revoke_codes }}" ]; then
-            ARGS="$ARGS --revoke-codes=${{ github.event.inputs.revoke_codes }}"
+          if [ -n "$INPUT_REVOKE_CODES" ]; then
+            if [[ ! "$INPUT_REVOKE_CODES" =~ ^[0-9]+:[A-Za-z0-9_-]+(,[0-9]+:[A-Za-z0-9_-]+)*$ ]]; then
+              echo "::error::Invalid revoke_codes format (expected advId:CODE[,advId:CODE])"
+              exit 1
+            fi
+            ARGS+=("--revoke-codes=$INPUT_REVOKE_CODES")
           fi
-          node scripts/sync-awin-promotions.cjs $ARGS
+          node scripts/sync-awin-promotions.cjs "${ARGS[@]}"

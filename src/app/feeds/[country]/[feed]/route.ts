@@ -29,17 +29,28 @@ export async function GET(
 
   const base = siteUrl();
   const selfUrl = `${base}/feeds/${country.toLowerCase()}/${feed}`;
-  const [rawDeals, kpis] = await Promise.all([
+  const minPrice = feed === 'high-ticket.xml' ? 100 : 20;
+  const [highTicketDeals, topDiscountDeals, kpis] = await Promise.all([
     queryDeals({
       country: country as CountryCode,
-      minPrice: feed === 'high-ticket.xml' ? 100 : 20,
+      minPrice,
       sort: 'price-desc',
-      limit: 80,
+      limit: 60,
+    }).catch(() => []),
+    queryDeals({
+      country: country as CountryCode,
+      minPrice,
+      sort: 'discount',
+      limit: 60,
     }).catch(() => []),
     getJoinedProgrammeKpis().catch(() => new Map()),
   ]);
 
-  const cleanDeals = rawDeals.filter((d) => !isJunkOffer(d) && d.discountPercent <= 85);
+  const rawById = new Map<string, (typeof highTicketDeals)[number]>();
+  for (const d of [...topDiscountDeals, ...highTicketDeals]) {
+    if (!rawById.has(d.productId)) rawById.set(d.productId, d);
+  }
+  const cleanDeals = [...rawById.values()].filter((d) => !isJunkOffer(d) && d.discountPercent <= 85);
   const rankedDeals = rankDealsByYield(cleanDeals, {
     kpiMap: kpis,
     maxPerMerchant: 2,
@@ -64,7 +75,7 @@ export async function GET(
   const xmlItems = items
     .map(({ deal, offer }) => {
       const canonical = dealCanonicalUrl(base, deal.slug ?? deal.productId, deal.country);
-      const go = offer.goUrl('alert');
+      const go = offer.goUrl('rss');
       const voucherLine = offer.bestVoucher ? ` | Gutschein: ${offer.bestVoucher.code}` : '';
       const summary = `${deal.shopName} · ${offer.effectivePrice.toFixed(2)} ${deal.currency}${
         offer.effectiveDiscountPercent > 0 ? ` (-${offer.effectiveDiscountPercent}%)` : ''
@@ -90,11 +101,14 @@ ${xmlItems}
 </channel>
 </rss>\n`;
 
+  const minTtl = items.reduce((acc, i) => Math.min(acc, i.offer.cacheTtlSeconds), 1800);
+  const ttl = Math.max(60, Math.min(1800, minTtl));
+
   return new NextResponse(xml, {
     status: 200,
     headers: {
       'Content-Type': 'application/rss+xml; charset=utf-8',
-      'Cache-Control': 'public, s-maxage=1800, stale-while-revalidate=3600',
+      'Cache-Control': `public, s-maxage=${ttl}, stale-while-revalidate=${Math.min(ttl, 600)}`,
     },
   });
 }

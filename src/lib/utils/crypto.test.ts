@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { generateUnsubscribeToken, verifyUnsubscribeToken, timingSafeEqualStr } from './crypto';
+import {
+  generateUnsubscribeToken,
+  verifyUnsubscribeToken,
+  generateConfirmToken,
+  verifyConfirmToken,
+  timingSafeEqualStr,
+} from './crypto';
 
 describe('unsubscribe tokens', () => {
   it('verifies a freshly generated token', () => {
@@ -39,5 +45,16 @@ describe('timingSafeEqualStr', () => {
   it('returns false for non-string inputs', () => {
     // @ts-expect-error intentionally passing wrong types
     expect(timingSafeEqualStr(undefined, 'x')).toBe(false);
+  });
+});
+
+describe('DOI confirm tokens (7-day expiry)', () => {
+  it('verifies fresh timestamped confirm tokens and rejects expired (>7d) or tampered tokens', () => {
+    const t0 = 1_800_000_000;
+    const tok = generateConfirmToken('User@Example.de', 'awin:DE:adv1:1', t0);
+    expect(tok).toContain('.');
+    expect(verifyConfirmToken('user@example.de', 'awin:DE:adv1:1', tok, t0 + 3600)).toBe(true);
+    expect(verifyConfirmToken('user@example.de', 'awin:DE:adv1:1', tok, t0 + 8 * 86_400)).toBe(false);
+    expect(verifyConfirmToken('other@example.de', 'awin:DE:adv1:1', tok, t0 + 60)).toBe(false);
   });
 });

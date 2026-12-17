@@ -51,7 +51,7 @@ function splitDateWindows(startDate, endDate, maxDays = 31) {
 function mapStatus(raw) {
   const s = String(raw || '').toLowerCase();
   if (s === 'approved') return 'approved';
-  if (s === 'declined' || s === 'deleted') return 'rejected';
+  if (s === 'declined' || s === 'deleted' || s === 'rejected') return 'declined';
   if (s === 'paid') return 'paid';
   return 'pending';
 }
@@ -99,6 +99,7 @@ function summarizeLedger(transactions, clicksByAdvertiser = new Map()) {
         pendingEur: 0,
         approvedEur: 0,
         declinedEur: 0,
+        nonEurCount: 0,
         count: 0,
       });
     }
@@ -111,9 +112,14 @@ function summarizeLedger(transactions, clicksByAdvertiser = new Map()) {
   for (const tx of transactions) {
     const row = ensure(tx.advertiser_id);
     row.count++;
+    const cur = String(tx.currency || 'EUR').toUpperCase();
+    if (cur !== 'EUR') {
+      row.nonEurCount++;
+      continue;
+    }
     const amt = Number(tx.commission_earned || 0);
     if (tx.status === 'approved' || tx.status === 'paid') row.approvedEur += amt;
-    else if (tx.status === 'rejected') row.declinedEur += amt;
+    else if (tx.status === 'declined' || tx.status === 'rejected') row.declinedEur += amt;
     else row.pendingEur += amt;
   }
   return [...byAdv.values()]
@@ -176,6 +182,79 @@ async function awinFetch(url, token, attempt = 0) {
   return res.json();
 }
 
+async function upsertTransactionsResilient(supaUrl, pgHeaders, transactions, fetchFn = fetch) {
+  const candidatePids = [...new Set(transactions.map((t) => t.product_id).filter(Boolean))];
+  const existingPids = new Set();
+  let pidLookupOk = true;
+  for (let i = 0; i < candidatePids.length; i += 80) {
+    const chunk = candidatePids.slice(i, i + 80).map((id) => `"${id}"`).join(',');
+    const res = await fetchFn(
+      `${supaUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})&select=product_id`,
+      { headers: pgHeaders },
+    );
+    if (!res.ok) {
+      pidLookupOk = false;
+      break;
+    }
+    for (const r of await res.json()) {
+      if (r?.product_id) existingPids.add(r.product_id);
+    }
+  }
+
+  const sanitized = transactions.map((tx) => ({
+    ...tx,
+    product_id: tx.product_id && (!pidLookupOk || existingPids.has(tx.product_id)) ? tx.product_id : null,
+  }));
+
+  const postHeaders = {
+    ...pgHeaders,
+    'Content-Type': 'application/json',
+    Prefer: 'resolution=merge-duplicates,return=minimal',
+  };
+  const endpoint = `${supaUrl}/rest/v1/transactions?on_conflict=transaction_id`;
+
+  let committed = 0;
+  let isolatedErrors = 0;
+  for (let i = 0; i < sanitized.length; i += 200) {
+    const chunk = sanitized.slice(i, i + 200);
+    const upRes = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: postHeaders,
+      body: JSON.stringify(chunk),
+    });
+    if (upRes.ok) {
+      committed += chunk.length;
+      continue;
+    }
+    const errText = await upRes.text();
+    console.warn(`[reconcile] batch upsert failed (HTTP ${upRes.status}: ${errText.slice(0, 160)}) — isolating per row`);
+    for (const row of chunk) {
+      let rowRes = await fetchFn(endpoint, {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify([row]),
+      });
+      if (!rowRes.ok) {
+        const rowBody = await rowRes.text();
+        if (row.product_id && (rowRes.status === 409 || rowBody.includes('23503'))) {
+          rowRes = await fetchFn(endpoint, {
+            method: 'POST',
+            headers: postHeaders,
+            body: JSON.stringify([{ ...row, product_id: null }]),
+          });
+        }
+        if (!rowRes.ok) {
+          isolatedErrors++;
+          console.error(`[reconcile] isolated tx ${row.transaction_id} failed: HTTP ${rowRes.status}`);
+          continue;
+        }
+      }
+      committed++;
+    }
+  }
+  return { committed, isolatedErrors };
+}
+
 async function main() {
   loadEnvLocal();
   const argv = process.argv.slice(2);
@@ -206,7 +285,11 @@ async function main() {
         `?startDate=${encodeURIComponent(w.start)}&endDate=${encodeURIComponent(w.end)}` +
         `&timezone=UTC&dateType=${dateType}`;
       const rows = await awinFetch(url, token);
-      for (const raw of Array.isArray(rows) ? rows : []) {
+      if (!Array.isArray(rows)) {
+        console.warn(`[reconcile] unexpected non-array AWIN transactions payload (${typeof rows}) for ${dateType} ${w.start}`);
+        continue;
+      }
+      for (const raw of rows) {
         const norm = normalizeAwinTransaction(raw);
         if (norm) deduped.set(norm.transaction_id, norm);
       }
@@ -257,24 +340,26 @@ async function main() {
   const clicksByAdv = new Map();
   if (supaUrl && srk) {
     const pgHeaders = { apikey: srk, Authorization: `Bearer ${srk}` };
-    const clkRes = await fetch(`${supaUrl}/rest/v1/outbound_clicks?select=advertiser_id`, { headers: pgHeaders });
-    if (clkRes.ok) {
-      for (const r of await clkRes.json()) {
+    const startIso = start.toISOString();
+    for (let from = 0; ; from += 1000) {
+      const clkRes = await fetch(
+        `${supaUrl}/rest/v1/outbound_clicks?created_at=gte.${encodeURIComponent(startIso)}&select=advertiser_id&order=id.asc`,
+        { headers: { ...pgHeaders, Range: `${from}-${from + 999}` } },
+      );
+      if (!clkRes.ok) {
+        console.warn(`[reconcile] outbound_clicks read warning: HTTP ${clkRes.status}`);
+        break;
+      }
+      const batch = await clkRes.json();
+      for (const r of batch) {
         const k = r.advertiser_id ? String(r.advertiser_id) : 'unknown';
         clicksByAdv.set(k, (clicksByAdv.get(k) || 0) + 1);
       }
+      if (batch.length < 1000) break;
     }
 
     if (!dryRun && transactions.length > 0) {
-      for (let i = 0; i < transactions.length; i += 200) {
-        const chunk = transactions.slice(i, i + 200);
-        const upRes = await fetch(`${supaUrl}/rest/v1/transactions?on_conflict=transaction_id`, {
-          method: 'POST',
-          headers: { ...pgHeaders, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
-          body: JSON.stringify(chunk),
-        });
-        if (!upRes.ok) throw new Error(`transactions upsert failed: HTTP ${upRes.status} ${await upRes.text()}`);
-      }
+      await upsertTransactionsResilient(supaUrl, pgHeaders, transactions);
     }
 
     if (!dryRun && programmeMetrics.length > 0) {
@@ -315,4 +400,11 @@ if (IS_MAIN) {
   });
 }
 
-module.exports = { splitDateWindows, normalizeAwinTransaction, summarizeLedger, extractCommissionBounds };
+module.exports = {
+  splitDateWindows,
+  mapStatus,
+  normalizeAwinTransaction,
+  summarizeLedger,
+  extractCommissionBounds,
+  upsertTransactionsResilient,
+};

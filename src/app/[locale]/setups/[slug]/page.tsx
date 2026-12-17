@@ -6,6 +6,7 @@ import { CURATED_SETUPS, resolveSetupItems } from '@/lib/tools/setups';
 import { formatPrice } from '@/lib/utils/format';
 import { siteUrl } from '@/lib/utils/site-url';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
+import { gaItemAttr } from '@/lib/analytics/items';
 
 export const revalidate = 3600;
 
@@ -84,6 +85,10 @@ export default async function SetupDetailPage({ params }: Props) {
                       href={item.goUrl}
                       target="_blank"
                       rel="noopener noreferrer nofollow sponsored"
+                      data-analytics-event="cta_go_to_deal"
+                      data-analytics-source="setup"
+                      data-analytics-list="setups"
+                      data-analytics-item={gaItemAttr(item.deal)}
                       className="rounded-lg bg-accent-hover px-3.5 py-2 text-xs font-semibold text-white hover:bg-accent-deep"
                     >
                       {t('viewDeal')}

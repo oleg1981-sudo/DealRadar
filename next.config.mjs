@@ -68,9 +68,10 @@ const NO_STORE_CDN_HEADERS = [
   { key: 'CDN-Cache-Control', value: 'no-store' },
   { key: 'Cache-Control', value: 'private, no-store' },
 ];
-const RSC_PREFETCH_ABSENT = [
+const HTML_DEAL_CACHE_EXCLUDED = [
   { type: 'header', key: 'rsc' },
   { type: 'header', key: 'next-router-prefetch' },
+  { type: 'header', key: 'accept', value: '.*text/markdown.*' },
 ];
 
 /** @type {import('next').NextConfig} */
@@ -85,10 +86,10 @@ const nextConfig = {
       { source: '/:path*', headers: BASE_SECURITY_HEADERS },
       { source: '/((?!api/widget/).*)', headers: FRAME_DENY_HEADERS },
       { source: '/api/widget/:slug*', headers: WIDGET_FRAME_HEADERS },
-      { source: '/:locale/deal/:slug', missing: RSC_PREFETCH_ABSENT, headers: CDN_CACHE_HEADERS },
+      { source: '/:locale/deal/:slug', missing: HTML_DEAL_CACHE_EXCLUDED, headers: CDN_CACHE_HEADERS },
       { source: '/:locale/deal/:slug', has: [{ type: 'header', key: 'rsc' }], headers: NO_STORE_CDN_HEADERS },
       { source: '/:locale/deal/:slug', has: [{ type: 'header', key: 'next-router-prefetch' }], headers: NO_STORE_CDN_HEADERS },
-      { source: '/:locale/deal/:slug/md', missing: RSC_PREFETCH_ABSENT, headers: CDN_CACHE_HEADERS },
+      { source: '/:locale/deal/:slug', has: [{ type: 'header', key: 'accept', value: '.*text/markdown.*' }], headers: NO_STORE_CDN_HEADERS },
       { source: '/:locale/deal/:slug/md', has: [{ type: 'header', key: 'rsc' }], headers: NO_STORE_CDN_HEADERS },
       { source: '/:locale/deal/:slug/md', has: [{ type: 'header', key: 'next-router-prefetch' }], headers: NO_STORE_CDN_HEADERS },
     ];

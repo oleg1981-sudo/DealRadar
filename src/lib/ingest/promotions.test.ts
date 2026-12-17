@@ -6,28 +6,32 @@ const {
   normalizePromotion,
   inferDiscount,
   inferMinSpend,
+  parseGermanAmount,
   parseRevokeArgs,
   mergeWithRevocations,
 } = require('../../../scripts/sync-awin-promotions.cjs');
 const {
+  mapStatus,
   splitDateWindows,
   normalizeAwinTransaction,
   summarizeLedger,
   extractCommissionBounds,
+  upsertTransactionsResilient,
 } = require('../../../scripts/awin-reconcile.cjs');
 const {
   evaluateAllowlistLifecycle,
   isPromotionApplicableToDeal,
+  computeVoucherSavings,
   matchAndUnlockAllowlistDeals,
 } = require('../../../scripts/lib/promo-match.cjs');
 
 describe('sync-awin-promotions & revocation tombstones', () => {
-  it('normalizes active AWIN voucher promotions and extracts discount values', () => {
+  it('normalizes active AWIN voucher promotions, separates exclusive from attributable, and extracts discount values', () => {
     const promo = normalizePromotion(
       {
         promotionId: '777',
         advertiser: { id: 19810, name: 'SharkNinja DE' },
-        voucher: { code: 'LUFT129', exclusive: true },
+        voucher: { code: 'LUFT129', exclusive: true, attributable: false },
         title: '12% Rabatt auf Luftreiniger',
         endDate: '2026-12-31T23:59:59Z',
       },
@@ -39,11 +43,11 @@ describe('sync-awin-promotions & revocation tombstones', () => {
       code: 'LUFT129',
       discount_type: 'percentage',
       discount_value: 12,
-      attributable: true,
+      attributable: false,
       status: 'active',
     });
 
-    // Also accept flat Retrieve Offers response fields (voucherCode, advertiserName, exclusive).
+    // Also accept flat Retrieve Offers response fields (voucherCode, advertiserName, attributable).
     const flatPromo = normalizePromotion(
       {
         id: 987654321,
@@ -53,6 +57,7 @@ describe('sync-awin-promotions & revocation tombstones', () => {
         type: 'voucher',
         voucherCode: 'RENOGY10',
         exclusive: true,
+        attributable: true,
         url: 'https://www.awin1.com/cread.php?awinmid=127459',
         endDate: '2026-12-31T23:59:59Z',
       },
@@ -398,5 +403,124 @@ describe('revoked code sanitization and promo-match qualifier parity', () => {
     expect(isPromotionApplicableToDeal(pro16Gen2, { title: '16€ Rabatt auf Artist Pro 16 Gen 2', code: 'AWAP16G23P', discount_type: 'fixed', discount_value: 16 })).toBe(true);
     expect(isPromotionApplicableToDeal(pro14Gen2, { title: '20€ Rabatt auf Artist Ultra 14', code: 'AWAU1420P', discount_type: 'fixed', discount_value: 20 })).toBe(false);
     expect(isPromotionApplicableToDeal(artist16Gen2, { title: '20€ Rabatt auf Artist 16 3rd', code: 'AWA16X20', discount_type: 'fixed', discount_value: 20 })).toBe(false);
+
+    // German thousands, price ranges, terms minSpend, new-customer exclusions, negative exclusions, whole-token SKUs, and OOS unlock guard
+    expect(parseGermanAmount('1.200,50')).toBe(1200.5);
+    expect(parseGermanAmount('50,-')).toBe(50);
+    expect(inferDiscount('1.200 € Rabatt auf Solarpaket', '')).toEqual({ type: 'fixed', value: 1200 });
+    expect(inferDiscount('20% Rabatt auf alles, 10-15 € sparen', '')).toEqual({ type: 'percentage', value: 20 });
+    expect(inferMinSpend('15€ Rabatt ab einem Bestellwert von 150€', '')).toBe(150);
+    expect(inferMinSpend('5% Rabatt ab 1.000 €', '')).toBe(1000);
+    expect(
+      normalizePromotion({
+        promotionId: 'nk1',
+        advertiserId: 14179,
+        advertiserName: 'Hawesko DE',
+        voucherCode: 'NK3371',
+        title: '40€ für die erste Bestellung',
+        terms: 'Der Gutschein ist nur für Neukunden ab einem Warenkorb von 180€ gültig.',
+      }).min_spend,
+    ).toBe(180);
+
+    expect(
+      isPromotionApplicableToDeal(
+        { product_name: 'Château Petrus', shop_name: 'Hawesko DE', sale_price: 12828 },
+        { title: '40€ für die erste Bestellung', terms: 'Nur für Neukunden ab einem Warenkorb von 180€. Nicht einlösbar auf: - Champagner - Flaschen über 50,- EUR', code: 'NK3371', discount_type: 'fixed', discount_value: 40, min_spend: 180 },
+      ),
+    ).toBe(false);
+    expect(
+      isPromotionApplicableToDeal(
+        { product_name: 'Hollyland Lark M2S Combo', shop_name: 'Hollyland DE', brand: 'Hollyland', sale_price: 159 },
+        { title: '10% Rabatt auf Lark M2', code: 'LARKM2', discount_type: 'percentage', discount_value: 10 },
+      ),
+    ).toBe(false);
+    expect(
+      isPromotionApplicableToDeal(
+        { product_name: 'Shark HydroVac WD210EU', shop_name: 'SharkNinja DE', brand: 'Shark', sale_price: 199 },
+        { title: '10% Rabatt auf alles außer HydroVac', code: 'SHARK10', discount_type: 'percentage', discount_value: 10 },
+      ),
+    ).toBe(false);
+    expect(
+      isPromotionApplicableToDeal(
+        { product_name: 'Shark Freestyle Max SV2002EUX', mpn: 'SV2002EUX', sale_price: 199 },
+        { title: '30€ Rabatt auf Shark SV2002EU', code: 'SV30', discount_type: 'fixed', discount_value: 30 },
+      ),
+    ).toBe(false);
+    expect(
+      isPromotionApplicableToDeal(
+        { product_name: 'Shark Freestyle Max SV2002EU', mpn: 'SV2002EU', sale_price: 99.99 },
+        { title: '100€ Rabatt auf Shark SV2002EU', code: 'SV100', discount_type: 'fixed', discount_value: 100 },
+      ),
+    ).toBe(false);
+    expect(computeVoucherSavings(99.99, { code: 'SV100', discount_type: 'fixed', discount_value: 100 })).toBe(0);
+
+    // Out-of-stock / gone rows and unavailable stale metadata must never unlock
+    const oosEval = evaluateAllowlistLifecycle(
+      [
+        {
+          product_id: 'awin:DE:adv19810:oos',
+          product_name: 'Shark Luftreiniger',
+          merchant_id: '19810',
+          sale_price: 199,
+          original_price: 199,
+          discount_percent: 0,
+          hidden: true,
+          description: 'Air purifier',
+          last_verify_outcome: 'out-of-stock',
+        },
+      ],
+      [{ promotion_id: 'p1', advertiser_id: '19810', code: 'SHARK10', title: '10% auf alles', discount_type: 'percentage', discount_value: 10, status: 'active' }],
+    );
+    expect(oosEval.unlockIds).toEqual([]);
+  });
+
+  it('maps declined AWIN transactions to DB-valid "declined" and retries orphan product_id on 23503 FK violation', async () => {
+    expect(mapStatus('declined')).toBe('declined');
+    expect(mapStatus('deleted')).toBe('declined');
+
+    const declinedTx = normalizeAwinTransaction({
+      id: 9002,
+      advertiserId: 127459,
+      commissionStatus: 'declined',
+      commissionAmount: { amount: 12, currency: 'EUR' },
+      saleAmount: { amount: 150, currency: 'EUR' },
+    });
+    expect(declinedTx.status).toBe('declined');
+
+    const usdTx = normalizeAwinTransaction({
+      id: 9003,
+      advertiserId: 127459,
+      commissionStatus: 'approved',
+      commissionAmount: { amount: 50, currency: 'USD' },
+      saleAmount: { amount: 500, currency: 'USD' },
+    });
+    const summary = summarizeLedger([declinedTx, usdTx], new Map([['127459', 10]]));
+    expect(summary[0]).toMatchObject({
+      declinedEur: 12,
+      approvedEur: 0,
+      nonEurCount: 1,
+    });
+
+    const postedBodies: unknown[] = [];
+    const fetchMock = async (url: string, init?: RequestInit) => {
+      if (url.includes('/rest/v1/deals?')) {
+        return new Response(JSON.stringify([{ product_id: 'awin:DE:adv127459:deleted-race' }]), { status: 200 });
+      }
+      const parsed = JSON.parse(String(init?.body || '[]'));
+      postedBodies.push(parsed);
+      if (parsed[0]?.product_id !== null) {
+        return new Response('{"code":"23503","message":"foreign key violation"}', { status: 409 });
+      }
+      return new Response('', { status: 201 });
+    };
+
+    const res = await upsertTransactionsResilient(
+      'https://supa.example.co',
+      { apikey: 'k', Authorization: 'Bearer k' },
+      [{ ...declinedTx, product_id: 'awin:DE:adv127459:deleted-race' }],
+      fetchMock,
+    );
+    expect(res).toEqual({ committed: 1, isolatedErrors: 0 });
+    expect((postedBodies[postedBodies.length - 1] as { product_id: null }[])[0].product_id).toBeNull();
   });
 });

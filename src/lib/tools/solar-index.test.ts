@@ -37,6 +37,8 @@ describe('solar €/kWh index', () => {
     expect(parseEnergyWh('Renogy LiFePO4 12V 100Ah Smart')).toBe(1200);
     expect(parseEnergyWh('Renogy Core 12,8V 200Ah Batterie')).toBe(2560);
     expect(parseEnergyWh('Powerstation 1024Wh LiFePO4')).toBe(1024);
+    expect(parseEnergyWh('Powerstation 1.280 Wh LiFePO4, erweiterbar auf bis zu 12 kWh')).toBe(1280);
+    expect(parseEnergyWh('Balkonspeicher 2.048 Wh (bis zu 10,24 kWh erweiterbar)')).toBe(2048);
     expect(parseEnergyWh('Solar Speicher 5,12 kWh 48V')).toBe(5120);
     expect(parseEnergyWh('10m Solarkabel 6mm²')).toBeNull();
   });
@@ -61,7 +63,7 @@ describe('solar €/kWh index', () => {
             deeplink: null,
             terms: null,
             startsAt: null,
-            endsAt: '2026-12-31T23:59:59Z',
+            endsAt: '2099-12-31T23:59:59Z',
             status: 'active',
             source: 'awin_api',
           },

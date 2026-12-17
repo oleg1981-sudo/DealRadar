@@ -70,37 +70,37 @@ async function fetchPaged(baseUrl, headers, pathAndQuery, fetchFn = fetch) {
   return out;
 }
 
-async function fetchSnapshotDeals({ baseUrl = BASE, key = KEY, fetchFn = fetch, now = new Date() } = {}) {
+async function fetchSnapshotDeals({ baseUrl = BASE, key = KEY, fetchFn = fetch } = {}) {
   const headers = { apikey: key, Authorization: `Bearer ${key}` };
-  const cols = 'product_id,sale_price,original_price,currency,merchant_id';
-  const cutoff7d = new Date(now.getTime() - STALE_HIDDEN_DAYS * 24 * 3600 * 1000).toISOString();
+  const cols = 'product_id,sale_price,original_price,currency,merchant_id,hidden';
 
-  // Two flat PostgREST queries (leveraging deals_last_updated_idx) instead of
-  // complex OR filters or sweeping >50k stale hidden orphan rows.
-  const visible = await fetchPaged(
+  // Snapshot ALL surviving rows in public.deals (visible + hidden) [FR-1.5 / EC-4].
+  // Stale never-published hidden orphans (>7d, first_published_at IS NULL) are
+  // bounded separately by purge_stale_orphan_deals, keeping the table lean while
+  // ensuring 100% honest daily price-history coverage with zero dropped rows.
+  const allDeals = await fetchPaged(
     baseUrl,
     headers,
-    `deals?hidden=eq.false&select=${cols}&order=product_id.asc`,
+    `deals?select=${cols}&order=product_id.asc`,
     fetchFn,
   );
-  const freshHidden = await fetchPaged(
-    baseUrl,
-    headers,
-    `deals?hidden=eq.true&last_updated=gte.${encodeURIComponent(cutoff7d)}&select=${cols}&order=product_id.asc`,
-    fetchFn,
-  );
-  const keptHidden = freshHidden.filter((d) => isFreshHiddenSnapshotCandidate(d));
 
+  let visibleCount = 0;
+  let hiddenCount = 0;
   const byId = new Map();
-  for (const d of visible) byId.set(d.product_id, d);
-  for (const d of keptHidden) {
-    if (!byId.has(d.product_id)) byId.set(d.product_id, d);
+  for (const d of allDeals) {
+    if (!byId.has(d.product_id)) {
+      byId.set(d.product_id, d);
+      if (d.hidden) hiddenCount++;
+      else visibleCount++;
+    }
   }
+  const deals = [...byId.values()];
   return {
-    deals: [...byId.values()],
-    visibleCount: visible.length,
-    freshHiddenScanned: freshHidden.length,
-    freshHiddenKept: keptHidden.length,
+    deals,
+    totalScanned: allDeals.length,
+    visibleCount,
+    hiddenCount,
   };
 }
 
@@ -131,8 +131,8 @@ async function main() {
   const t0 = Date.now();
   const now = new Date();
   const day = now.toISOString().slice(0, 10); // UTC day — both daily runs land on the same date
-  const { deals, visibleCount, freshHiddenScanned, freshHiddenKept } = await fetchSnapshotDeals({ now });
-  console.log(`[snapshot] visible=${visibleCount} fresh_hidden_scanned=${freshHiddenScanned} fresh_hidden_kept=${freshHiddenKept} covered=${deals.length} total=${deals.length} deals → price_history day=${day} (apply=${APPLY})`);
+  const { deals, totalScanned, visibleCount, hiddenCount } = await fetchSnapshotDeals();
+  console.log(`[snapshot] visible=${visibleCount} hidden=${hiddenCount} covered=${deals.length} total=${totalScanned} deals → price_history day=${day} (apply=${APPLY})`);
 
   const rows = buildSnapshotRows(deals, now);
 

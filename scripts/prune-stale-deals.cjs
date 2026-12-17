@@ -188,7 +188,7 @@ function createSupabaseHelpers(baseUrl, serviceRoleKey) {
   async function countStaleDeals(staleDays) {
     const cutoff = new Date(Date.now() - staleDays * 86400e3).toISOString();
     const res = await fetch(
-      `${baseUrl}/rest/v1/deals?hidden=eq.true&last_updated=lt.${encodeURIComponent(cutoff)}&select=product_id`,
+      `${baseUrl}/rest/v1/deals?hidden=eq.true&first_published_at=is.null&last_updated=lt.${encodeURIComponent(cutoff)}&select=product_id`,
       {
         method: 'HEAD',
         headers: { ...headers, Prefer: 'count=exact' },

@@ -1,5 +1,5 @@
 const BOT_UA_RE =
-  /bot|crawl|spider|slurp|mediapartners|adsbot|apis-google|oai-searchbot|chatgpt-user|claude-searchbot|claude-user|claudebot|perplexitybot|perplexity-user|duckassistbot|applebot|amazonbot|meta-external|bytespider|ahrefsbot|semrushbot|headlesschrome|playwright|puppeteer|phantomjs|python-requests|python-urllib|httpx|aiohttp|curl|wget|postman|insomnia|linkchecker|petalbot|yandex|baiduspider|facebookexternalhit|twitterbot|linkedinbot|whatsapp|telegrambot|slackbot|discordbot/i;
+  /\b(?!cubot\b)[a-z0-9_-]*bot\b|crawl|spider|slurp|mediapartners|apis-google|chatgpt-user|claude-user|perplexity-user|meta-external|bytespider|headlesschrome|playwright|puppeteer|phantomjs|python-requests|python-urllib|httpx|aiohttp|\bcurl\b|\bwget\b|postman|insomnia|linkchecker|yandex|facebookexternalhit|whatsapp/i;
 
 export function isAutomatedBotUserAgent(userAgent: string): boolean {
   if (!userAgent) return true;

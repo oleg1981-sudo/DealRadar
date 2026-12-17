@@ -9,7 +9,19 @@ import { siteUrl } from '@/lib/utils/site-url';
 
 export const runtime = 'nodejs';
 
-const ALLOWED_CHANNELS = new Set(['web', 'card', 'voucher', 'mcp', 'md', 'alert', 'tool', 'widget', 'api']);
+const ALLOWED_CHANNELS = new Set([
+  'web',
+  'card',
+  'voucher',
+  'mcp',
+  'md',
+  'alert',
+  'tool',
+  'widget',
+  'setup',
+  'rss',
+  'api',
+]);
 
 const SAFE_RESPONSE_HEADERS = {
   'Cache-Control': 'private, no-store',
@@ -20,7 +32,7 @@ const SAFE_RESPONSE_HEADERS = {
 
 export async function GET(req: NextRequest, context: { params: { slug: string } }) {
   const slug = context.params?.slug ?? '';
-  if (!slug || slug.length > 200) {
+  if (!slug || slug.length > 512) {
     return NextResponse.json({ error: 'invalid_slug' }, { status: 400, headers: SAFE_RESPONSE_HEADERS });
   }
 
@@ -32,10 +44,20 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
   const resolvedSlug = deal.slug || slug;
   const canonicalUrl = dealCanonicalUrl(siteUrl(), resolvedSlug, deal.country);
   const ua = req.headers.get('user-agent') ?? '';
-  const purpose = (req.headers.get('purpose') ?? req.headers.get('x-purpose') ?? '').toLowerCase();
+  const purpose = (
+    req.headers.get('sec-purpose') ??
+    req.headers.get('purpose') ??
+    req.headers.get('x-purpose') ??
+    ''
+  ).toLowerCase();
 
   // Never send automated crawlers, preview bots, or unavailable offers to merchant affiliate links.
-  if (deal.hidden || isAutomatedBotUserAgent(ua) || purpose === 'prefetch' || purpose === 'preview') {
+  if (
+    deal.hidden ||
+    isAutomatedBotUserAgent(ua) ||
+    purpose.includes('prefetch') ||
+    purpose.includes('preview')
+  ) {
     return NextResponse.redirect(canonicalUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
   }
 
@@ -44,13 +66,16 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
 
   if (supabaseConfigured()) {
     try {
-      await supabase().from('outbound_clicks').insert({
+      const { error } = await supabase().from('outbound_clicks').insert({
         click_id: crypto.randomUUID(),
         product_id: deal.productId,
         slug: resolvedSlug,
         advertiser_id: deal.merchantId ?? null,
         channel,
       });
+      if (error) {
+        console.warn('[go] click log insert warning:', error.message);
+      }
     } catch (err) {
       console.warn('[go] click log failed:', err instanceof Error ? err.message : String(err));
     }

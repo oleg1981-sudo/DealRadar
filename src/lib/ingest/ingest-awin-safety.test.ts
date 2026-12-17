@@ -210,16 +210,36 @@ describe('ingest-awin safety & allowlist gates', () => {
     expect(gOut).toHaveLength(500);
     expect(oOut).toHaveLength(250);
 
-    // Enhanced Google feed sub-25 cap
+    // Enhanced Google feed sub-25 cap + variant dedupe + 1,000 zero-discount merchant cap
     const enhancedSub25 = capSub25Rows(cheapOther);
     expect(enhancedSub25).toHaveLength(250);
+
+    const sneakerVariants = Array.from({ length: 1400 }, (_, i) => ({
+      product_id: `awin:DE:adv114336:v-${i}`,
+      merchant_id: '114336',
+      merchant_url: `https://house-of-sneakers.de/products/jordan-${Math.floor(i / 2)}?variant=${i}`,
+      sale_price: 120 + Math.floor(i / 2) * 0.01,
+      discount_percent: 0,
+    }));
+    // 1400 size-pairs collapse to 700 distinct handles; adding 500 more unique handles caps at 1000
+    const extraUniqueSneakers = Array.from({ length: 500 }, (_, i) => ({
+      product_id: `awin:DE:adv114336:u-${i}`,
+      merchant_id: '114336',
+      merchant_url: `https://house-of-sneakers.de/products/unique-${i}`,
+      sale_price: 95 + i,
+      discount_percent: 0,
+    }));
+    const cappedSneakers = capSub25Rows([...sneakerVariants, ...extraUniqueSneakers]);
+    expect(cappedSneakers).toHaveLength(1000);
   });
 
   it('rejects expired MHD rows in normalizeRow and runFeedListFeeds, and tracks stale feeds (> 14d)', async () => {
     const now = new Date('2026-12-17T00:00:00Z');
     expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 11/2026', now)).toBe(true);
     expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 03-2026', now)).toBe(true);
+    expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 15.12.2026', now)).toBe(true);
     expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 12/2026', now)).toBe(false);
+    expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 31.12.2026', now)).toBe(false);
     expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 02/2027', now)).toBe(false);
 
     const expiredLegacy = normalizeRow(

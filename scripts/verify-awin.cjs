@@ -189,10 +189,10 @@ function parsePriceNumber(raw) {
 }
 
 function parseAvailabilityMarker(raw) {
-  const s = String(raw || '');
+  const s = String(raw || '').trim();
   if (!s) return null;
-  if (/OutOfStock|SoldOut|Discontinued/i.test(s)) return false;
-  if (/InStock|LimitedAvailability|OnlineOnly|PreOrder/i.test(s)) return true;
+  if (/OutOfStock|SoldOut|Discontinued|\bout[\s_-]*of[\s_-]*stock\b|\bsold[\s_-]*out\b|\bnicht\s+(?:auf\s+lager|verf[üu]gbar|lieferbar)\b|\bausverkauft\b/i.test(s)) return false;
+  if (/InStock|LimitedAvailability|OnlineOnly|PreOrder|\bin[\s_-]*stock\b|\bauf\s+lager\b|\bsofort\s+lieferbar\b/i.test(s)) return true;
   return null;
 }
 
@@ -238,6 +238,7 @@ function collectJsonLdOffers(node, out = []) {
 function extractHtmlOfferState(html, deal = {}) {
   const expectedCurrency = deal.currency ? String(deal.currency).trim().toUpperCase() : null;
   const targetPrice = Number(deal.sale_price);
+  const dealSku = String(deal.merchant_sku || deal.mpn || '').trim().toLowerCase();
   const candidates = [];
 
   for (const block of jsonLdBlocks(html)) {
@@ -252,20 +253,34 @@ function extractHtmlOfferState(html, deal = {}) {
       const price = parsePriceNumber(offer.price ?? offer.lowPrice ?? specs[0]?.price);
       if (price == null) continue;
       const available = parseAvailabilityMarker(offer.availability);
+      const offerSku = String(offer.sku || offer.mpn || '').trim().toLowerCase();
+      const skuMatch = Boolean(dealSku && offerSku && dealSku === offerSku);
       let compareAt = null;
       for (const sp of specs) {
         if (/ListPrice|SRP/i.test(String(sp?.priceType || ''))) {
+          const spCur = sp?.priceCurrency ? String(sp.priceCurrency).trim().toUpperCase() : null;
+          if (expectedCurrency && spCur && spCur !== expectedCurrency) continue;
           const listVal = parsePriceNumber(sp?.price);
           if (listVal && listVal > price) compareAt = listVal;
         }
       }
-      candidates.push({ price, compareAt, available });
+      candidates.push({ price, compareAt, available, skuMatch });
     }
   }
 
   let chosen = null;
   if (candidates.length > 0) {
+    const isClosePrice = (c) =>
+      Number.isFinite(targetPrice) && targetPrice > 0
+        ? Math.abs(c.price - targetPrice) <= Math.max(5, targetPrice * 0.35)
+        : false;
     candidates.sort((a, b) => {
+      const skuDiff = (b.skuMatch ? 1 : 0) - (a.skuMatch ? 1 : 0);
+      if (skuDiff !== 0) return skuDiff;
+      if (Number.isFinite(targetPrice) && targetPrice > 0) {
+        const closeDiff = (isClosePrice(b) ? 1 : 0) - (isClosePrice(a) ? 1 : 0);
+        if (closeDiff !== 0) return closeDiff;
+      }
       const stockDiff = (b.available !== false ? 1 : 0) - (a.available !== false ? 1 : 0);
       if (stockDiff !== 0) return stockDiff;
       if (Number.isFinite(targetPrice) && targetPrice > 0) {
@@ -519,9 +534,10 @@ function decideVerifyAction(deal, want, contentFields = {}) {
     // Never resurrect never-published rows or expired/revoked-voucher 0% allowlist
     // rows on a regular-price sweep; track price + last_verified/outcome only.
     const track = { ...contentFields };
-    if (want.sale > 0 && want.sale !== Number(deal.sale_price)) {
-      track.sale_price = want.sale;
-      if (!(Number(deal.original_price) > want.sale)) track.original_price = want.sale;
+    if (want.sale > 0) {
+      if (want.sale !== Number(deal.sale_price)) track.sale_price = want.sale;
+      if (Number(deal.original_price) !== want.sale) track.original_price = want.sale;
+      if (Number(deal.discount_percent || 0) !== 0) track.discount_percent = 0;
     }
     if (Object.keys(track).length) {
       return { type: 'patch', fields: track, klass: 'content', hasContent, outcome: 'no-discount', okInc: 1 };
@@ -802,7 +818,8 @@ if (IS_MAIN) (async () => {
   let stopDueToDeadline = false;
 
   await Promise.all([...byHost.entries()].map(async ([host, list]) => {
-    let consec = 0, i = 0;
+    let consec = 0, i = 0, hostProbed = 0, hostGoneTotal = 0;
+    const deferredGoneHides = [];
     for (; i < list.length; i++) {
       if (DEADLINE && Date.now() > DEADLINE) {
         stopDueToDeadline = true;
@@ -822,17 +839,21 @@ if (IS_MAIN) (async () => {
         errKinds[live.error] = (errKinds[live.error] || 0) + 1;
         continue;
       }
+      hostProbed++;
       noteHost(host, !live.error || live.error === 'gone', live.httpStatus ?? null);
       if (live.error === 'gone') {
-        // Product page removed at the shop (hard 404, not a transient error).
+        // Product page removed at the shop (hard 404/410, buffered for per-host mass-404 circuit breaker).
         consec = 0;
+        hostGoneTotal++;
         if (!isHidden) {
-          queuePatch(deal.product_id, { hidden: true }, 'liveness', false, 'gone');
-          hidden++;
-          reasons.gone = (reasons.gone || 0) + 1;
+          deferredGoneHides.push(deal.product_id);
         } else {
           ok++;
-          queueVerifiedOnly(deal.product_id); // stays hidden — watermark only, no liveness bump
+          if (deal.last_verify_outcome !== 'gone') {
+            queuePatch(deal.product_id, {}, 'content', false, 'gone');
+          } else {
+            queueVerifiedOnly(deal.product_id);
+          }
         }
       } else if (live.error) {
         errors++;
@@ -904,6 +925,18 @@ if (IS_MAIN) (async () => {
       await sleep(DELAY_MS);
       if (consec >= ABANDON_AFTER) { i++; break; } // host is blocking — stop hitting it
       if (overBudget()) { i++; console.log(`[verify] time budget reached — leaving ${host} early`); break; }
+    }
+    if (deferredGoneHides.length > 0) {
+      if (hostProbed >= 10 && (hostGoneTotal / hostProbed) > 0.20) {
+        console.warn(`[verify] circuit-breaker: ${host} returned ${hostGoneTotal}/${hostProbed} 404/410s (>20%) — suppressing ${deferredGoneHides.length} mass-hide(s)`);
+        errKinds['circuit-breaker-404'] = (errKinds['circuit-breaker-404'] || 0) + deferredGoneHides.length;
+      } else {
+        for (const pid of deferredGoneHides) {
+          queuePatch(pid, { hidden: true }, 'liveness', false, 'gone');
+          hidden++;
+          reasons.gone = (reasons.gone || 0) + 1;
+        }
+      }
     }
     const skipped = list.length - i;
     if (skipped > 0) {
@@ -979,6 +1012,7 @@ module.exports = {
   isShopifyProductUrl,
   shopifyMarketCandidates,
   parsePriceNumber,
+  parseAvailabilityMarker,
   extractHtmlOfferState,
   fetchNonShopifyTargets,
   _test: { flushPatches, queuePatch, pending: () => pendingPatches },

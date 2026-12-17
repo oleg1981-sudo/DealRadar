@@ -131,4 +131,23 @@ describe('supabase/schema.sql sitemap & migration safety invariants', () => {
     expect(body).toContain('coalesce(r.epc_eur, 0.25) >= 0.15 or r.merchant_rn <= 25');
     expect(body).toContain('order by r.score desc, r.rn asc, r.slug asc');
   });
+
+  it('orders DDL dependencies ahead of sitemap_deals, never auto-confirms DOI alerts, and protects published URLs in purge_stale_orphan_deals', () => {
+    const sitemapIdx = schemaSql.indexOf('create or replace function public.sitemap_deals(');
+    const promosIdx = schemaSql.indexOf('create table if not exists public.merchant_promotions');
+    const progKpiIdx = schemaSql.indexOf('add column if not exists epc_eur');
+    expect(promosIdx).toBeGreaterThan(-1);
+    expect(progKpiIdx).toBeGreaterThan(-1);
+    expect(promosIdx).toBeLessThan(sitemapIdx);
+    expect(progKpiIdx).toBeLessThan(sitemapIdx);
+
+    // Recurring schema apply must never auto-confirm pending DOI price alerts
+    expect(schemaSql).not.toMatch(/update\s+public\.price_alerts\s+set\s+confirmed\s*=\s*true/i);
+
+    // Orphan purge must never delete previously published deals (first_published_at IS NOT NULL)
+    const purgeStart = schemaSql.indexOf('create or replace function public.purge_stale_orphan_deals(');
+    const purgeEnd = schemaSql.indexOf('$$;', purgeStart);
+    const purgeBody = schemaSql.slice(purgeStart, purgeEnd);
+    expect(purgeBody).toContain('d.first_published_at is null');
+  });
 });

@@ -37,7 +37,9 @@ export function DealCard({ deal, priority = false, listName }: { deal: Normalize
         ? t('basisUvp')
         : deal.referencePriceBasis === 'observed_history'
           ? t('basisObservedHistory')
-          : t('basisMerchantPrevious')
+          : deal.referencePriceBasis === 'merchant_previous'
+            ? t('basisMerchantPrevious')
+            : null
       : null;
 
   return (

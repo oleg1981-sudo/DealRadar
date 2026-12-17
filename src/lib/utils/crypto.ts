@@ -16,12 +16,20 @@ function signingSecret(): string {
   return 'dealradar-dev-only-secret';
 }
 
+function alertSigningSecret(): string {
+  const dedicated = process.env.ALERT_TOKEN_SECRET;
+  if (dedicated) return dedicated;
+  return signingSecret();
+}
+
+const CONFIRM_TOKEN_TTL_SECONDS = 7 * 86_400;
+
 /**
  * Generates an HMAC SHA-256 token for email unsubscribe requests.
  */
 export function generateUnsubscribeToken(email: string, productId: string): string {
   const data = `${email.toLowerCase().trim()}:${productId}`;
-  return crypto.createHmac('sha256', signingSecret()).update(data).digest('hex');
+  return crypto.createHmac('sha256', alertSigningSecret()).update(data).digest('hex');
 }
 
 /**
@@ -45,27 +53,65 @@ export function verifyUnsubscribeToken(email: string, productId: string, token: 
 }
 
 /**
- * Generates an HMAC SHA-256 token for German Double-Opt-In alert confirmation.
+ * Generates a timestamped HMAC SHA-256 token for German Double-Opt-In alert confirmation (7-day TTL).
  */
-export function generateConfirmToken(email: string, productId: string): string {
-  const data = `confirm:${email.toLowerCase().trim()}:${productId}`;
-  return crypto.createHmac('sha256', signingSecret()).update(data).digest('hex');
+export function generateConfirmToken(
+  email: string,
+  productId: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): string {
+  const tsHex = Math.floor(nowSeconds).toString(16);
+  const data = `confirm:${tsHex}:${email.toLowerCase().trim()}:${productId}`;
+  const sig = crypto.createHmac('sha256', alertSigningSecret()).update(data).digest('hex');
+  return `${tsHex}.${sig}`;
 }
 
 /**
- * Timing-safe verification of Double-Opt-In confirmation tokens.
+ * Timing-safe verification of Double-Opt-In confirmation tokens (7-day expiry, with legacy hex fallback).
  */
-export function verifyConfirmToken(email: string, productId: string, token: string): boolean {
+export function verifyConfirmToken(
+  email: string,
+  productId: string,
+  token: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): boolean {
   if (!token || typeof token !== 'string') return false;
-  let expected: string;
+  const normalizedEmail = email.toLowerCase().trim();
+
+  if (token.includes('.')) {
+    const [tsHex, sigHex, ...rest] = token.split('.');
+    if (rest.length > 0 || !tsHex || !sigHex || !/^[0-9a-f]+$/i.test(tsHex)) return false;
+    const issuedAt = Number.parseInt(tsHex, 16);
+    if (!Number.isFinite(issuedAt)) return false;
+    if (issuedAt > nowSeconds + 300 || nowSeconds - issuedAt > CONFIRM_TOKEN_TTL_SECONDS) {
+      return false;
+    }
+    let expectedSig: string;
+    try {
+      const data = `confirm:${tsHex.toLowerCase()}:${normalizedEmail}:${productId}`;
+      expectedSig = crypto.createHmac('sha256', alertSigningSecret()).update(data).digest('hex');
+    } catch {
+      return false;
+    }
+    if (expectedSig.length !== sigHex.length) return false;
+    try {
+      return crypto.timingSafeEqual(Buffer.from(expectedSig, 'hex'), Buffer.from(sigHex, 'hex'));
+    } catch {
+      return false;
+    }
+  }
+
+  // Legacy pre-timestamp hex token fallback for in-flight DOI emails.
+  let legacyExpected: string;
   try {
-    expected = generateConfirmToken(email, productId);
+    const data = `confirm:${normalizedEmail}:${productId}`;
+    legacyExpected = crypto.createHmac('sha256', alertSigningSecret()).update(data).digest('hex');
   } catch {
     return false;
   }
-  if (expected.length !== token.length) return false;
+  if (legacyExpected.length !== token.length) return false;
   try {
-    return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(token, 'hex'));
+    return crypto.timingSafeEqual(Buffer.from(legacyExpected, 'hex'), Buffer.from(token, 'hex'));
   } catch {
     return false;
   }

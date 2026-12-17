@@ -30,21 +30,58 @@ const KNOWN_ROOT_SEGMENTS = new Set<string>([
   'favicon.ico',
 ]);
 
+function parseAcceptQuality(accept: string, targetMime: string): { q: number; index: number } | null {
+  const parts = accept.split(',');
+  let best: { q: number; index: number } | null = null;
+  for (let i = 0; i < parts.length; i++) {
+    const segments = parts[i].trim().split(';').map((s) => s.trim());
+    const mime = (segments[0] || '').toLowerCase();
+    if (mime !== targetMime) continue;
+    let q = 1;
+    for (let j = 1; j < segments.length; j++) {
+      const m = /^q\s*=\s*([0-9.]+)$/i.exec(segments[j]);
+      if (m) {
+        const parsed = Number(m[1]);
+        q = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0;
+      }
+    }
+    if (!best || q > best.q) {
+      best = { q, index: i };
+    }
+  }
+  return best;
+}
+
 function wantsMarkdown(req: NextRequest): boolean {
-  const accept = (req.headers.get('accept') || '').toLowerCase();
-  if (!accept.includes('text/markdown')) return false;
-  const mdIdx = accept.indexOf('text/markdown');
-  const htmlIdx = accept.indexOf('text/html');
-  return htmlIdx < 0 || mdIdx < htmlIdx;
+  const accept = req.headers.get('accept') || '';
+  if (!accept) return false;
+  const md = parseAcceptQuality(accept, 'text/markdown');
+  if (!md || md.q <= 0) return false;
+  const html = parseAcceptQuality(accept, 'text/html');
+  if (!html || html.q <= 0) return true;
+  if (md.q !== html.q) return md.q > html.q;
+  return md.index < html.index;
 }
 
 function appendVaryAccept(res: NextResponse): void {
   const current = res.headers.get('vary');
   if (!current) {
     res.headers.set('Vary', 'Accept');
-  } else if (!current.toLowerCase().includes('accept')) {
+    return;
+  }
+  const tokens = current
+    .split(',')
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  if (!tokens.includes('accept') && !tokens.includes('*')) {
     res.headers.set('Vary', `${current}, Accept`);
   }
+}
+
+function setNoStoreCdn(res: NextResponse): void {
+  res.headers.set('CDN-Cache-Control', 'no-store');
+  res.headers.set('Netlify-CDN-Cache-Control', 'no-store');
+  res.headers.set('Cache-Control', 'private, no-store');
 }
 
 export default function middleware(req: NextRequest) {
@@ -73,22 +110,27 @@ export default function middleware(req: NextRequest) {
   const pathname = req.nextUrl.pathname;
 
   // Content negotiation for AI/agent clients sending Accept: text/markdown.
+  // Prevent negotiated Markdown responses on HTML URLs from poisoning shared CDN HTML cache slots
+  // (e.g. Cloudflare default cache keys without Custom Cache Key on Accept); direct `/.../md` URLs stay CDN-cacheable.
   if (wantsMarkdown(req)) {
     if (HOME_PATH.test(pathname)) {
       const res = NextResponse.rewrite(new URL('/api/md-home', req.url));
       appendVaryAccept(res);
+      setNoStoreCdn(res);
       return res;
     }
     const dealMatch = pathname.match(DEAL_HTML_PATH);
     if (dealMatch) {
       const res = NextResponse.rewrite(new URL(`/${dealMatch[1]}/deal/${dealMatch[2]}/md`, req.url));
       appendVaryAccept(res);
+      setNoStoreCdn(res);
       return res;
     }
     const firstSegment = pathname.split('/')[1] || '';
     if (firstSegment && !KNOWN_ROOT_SEGMENTS.has(firstSegment)) {
       const res = NextResponse.rewrite(new URL(`/api/md-404?path=${encodeURIComponent(pathname)}`, req.url));
       appendVaryAccept(res);
+      setNoStoreCdn(res);
       return res;
     }
   }

@@ -7,18 +7,23 @@ import { unsubscribePageHtml } from '@/lib/email/unsubscribe-page';
 
 export const runtime = 'nodejs';
 
+type UnsubscribeOutcome = 'ok' | 'invalid_token' | 'db_error';
+
 /** Verify the HMAC token and (idempotently) delete the subscription. */
-async function unsubscribe(email: string, productId: string, token: string): Promise<boolean> {
-  if (!verifyUnsubscribeToken(email, productId, token)) return false;
+async function unsubscribe(email: string, productId: string, token: string): Promise<UnsubscribeOutcome> {
+  if (!verifyUnsubscribeToken(email, productId, token)) return 'invalid_token';
   if (supabaseConfigured()) {
     const { error } = await supabase()
       .from('price_alerts')
       .delete()
       .eq('email', email.toLowerCase().trim())
       .eq('product_id', productId);
-    if (error) console.error('[unsubscribe] DB deletion failed:', error.message);
+    if (error) {
+      console.error('[unsubscribe] DB deletion failed:', error.message);
+      return 'db_error';
+    }
   }
-  return true; // idempotent: success even if the row was already gone
+  return 'ok'; // idempotent: success even if the row was already gone
 }
 
 function pickLocale(raw: string | null): string {
@@ -103,18 +108,21 @@ export async function POST(req: NextRequest) {
     // ignore
   }
 
-  const ok = await unsubscribe(email, productId, token);
+  const outcome = await unsubscribe(email, productId, token);
+  const status = outcome === 'ok' ? 200 : outcome === 'invalid_token' ? 400 : 500;
 
   if (isOneClick) {
-    return new NextResponse(ok ? 'unsubscribed' : 'invalid token', {
-      status: ok ? 200 : 400,
+    const text =
+      outcome === 'ok' ? 'unsubscribed' : outcome === 'invalid_token' ? 'invalid token' : 'temporary error';
+    return new NextResponse(text, {
+      status,
       headers: { 'content-type': 'text/plain; charset=utf-8' },
     });
   }
 
-  const pageHtml = await renderHtmlPage(locale, ok ? 'success' : 'error');
+  const pageHtml = await renderHtmlPage(locale, outcome === 'ok' ? 'success' : 'error');
   return new NextResponse(pageHtml, {
-    status: ok ? 200 : 400,
+    status,
     headers: { 'content-type': 'text/html; charset=utf-8' },
   });
 }

@@ -299,8 +299,10 @@ export default async function DealDetailPage({ params }: Props) {
         observedDays={offer.observedDays}
         isVerifiedHistoricalLow={offer.isVerifiedHistoricalLow}
         checkedAt={offer.checkedAt}
-        voucherCode={offer.bestVoucher?.code ?? null}
-        goUrl={offer.goUrl('web')}
+        verifiedAt={offer.verifiedAt}
+        availability={deal.hidden ? 'unavailable' : 'in_stock'}
+        voucherCode={!deal.hidden ? (offer.bestVoucher?.code ?? null) : null}
+        goUrl={!deal.hidden ? offer.goUrl('web') : null}
       />
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLdHtml }} />
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: breadcrumbJsonLdHtml }} />
@@ -392,6 +394,8 @@ export default async function DealDetailPage({ params }: Props) {
                 shopName={deal.shopName}
                 endsAt={offer.bestVoucher.endsAt}
                 terms={offer.bestVoucher.terms}
+                analyticsItem={gaItemAttr(deal)}
+                analyticsList="pdp"
                 labels={{
                   heading: t('voucherHeading'),
                   effectivePrice: t('voucherEffectivePrice'),
@@ -411,7 +415,7 @@ export default async function DealDetailPage({ params }: Props) {
                 not discounted — say so, point at the alert as the "wait for
                 the next drop" tool, and show the last RECORDED deal price as
                 honest context when our own history saw one. */}
-            {!deal.hidden && deal.discountPercent <= 0 && (
+            {!deal.hidden && deal.discountPercent <= 0 && !offer.bestVoucher && (
               <div className="mb-4 rounded-lg bg-zinc-50 px-3 py-2 text-sm text-zinc-600">
                 <p>{t('noDiscountHint')}</p>
                 {lastDeal && (
@@ -430,7 +434,11 @@ export default async function DealDetailPage({ params }: Props) {
               {lowText && (
                 <p className={isLowest ? 'font-semibold text-deal' : 'text-zinc-600'}>{lowText}</p>
               )}
-              <p className="text-zinc-500">{t('verifiedAt', { time: verifiedTime })}</p>
+              {offer.isLiveVerified ? (
+                <p className="text-zinc-500">{t('verifiedAt', { time: verifiedTime })}</p>
+              ) : (
+                <p className="text-zinc-500">{t('priceNote')}</p>
+              )}
             </div>
 
             <div className="mb-6">

@@ -74,20 +74,22 @@ function unproxy(u) {
   } catch { return u; }
 }
 
+const { shopifyMarketCandidates } = require('./verify-awin.cjs');
+
 /** Live product images from the shop's Shopify product JSON. Unlike the price
  *  verifier we don't care which MARKET answers (images are identical across
- *  currencies), so try the market path first and fall back to the base path
- *  (stores like BlazeVideo don't use /de/ market URLs at all). */
+ *  currencies), so try the regional market paths (/de-de/, /de/) first and fall
+ *  back to the base path (stores like BlazeVideo don't use market URLs at all). */
 async function fetchShopImages(deal) {
+  const spec = shopifyMarketCandidates(deal.merchant_url, deal.country || 'DE');
+  if (!spec) return { error: 'no-product-url' };
   let u;
   try { u = new URL(deal.merchant_url); } catch { return { error: 'no-product-url' }; }
-  const m = u.pathname.match(/\/products\/([^/?#]+)/);
-  if (!m) return { error: 'no-product-url' };
-  const cc = (deal.country || 'DE').toLowerCase();
-  const candidates = [
-    `${u.origin}/${cc}/products/${m[1]}.js?country=${cc.toUpperCase()}`,
-    `${u.origin}/products/${m[1]}.js`,
+  const candidateUrls = [
+    ...spec.candidates.map((c) => `${c.base}.js?country=${spec.CC}`),
+    `${u.origin}/products/${spec.handle}.js`,
   ];
+  const candidates = [...new Set(candidateUrls)];
   let lastError = 'unreachable';
   for (const url of candidates) {
     let res;

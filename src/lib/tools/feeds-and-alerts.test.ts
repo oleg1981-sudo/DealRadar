@@ -55,7 +55,7 @@ describe('RSS feeds, setup widgets, and alert broadcaster', () => {
     expect(xml).toContain('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">');
     expect(xml).toContain('rel="self" type="application/rss+xml"');
     expect(xml).toContain('Renogy 12V 200Ah LiFePO4');
-    expect(xml).toContain('https://dealradar.me/go/renogy-200ah?c=alert');
+    expect(xml).toContain('https://dealradar.me/go/renogy-200ah?c=rss');
 
     const bad = await getFeed(new Request('https://dealradar.me/feeds/us/top-deals.xml'), {
       params: { country: 'us', feed: 'top-deals.xml' },

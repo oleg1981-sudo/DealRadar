@@ -65,6 +65,20 @@
       }
     },
     "/api/mcp": {
+      "get": {
+        "operationId": "mcpGetNotSupported",
+        "summary": "SSE stream not supported (returns HTTP 405 per MCP Streamable HTTP spec)",
+        "responses": {
+          "405": {
+            "description": "Method Not Allowed (Allow: POST, OPTIONS)",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "operationId": "mcpJsonRpc",
         "summary": "Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (read-only tools)",
@@ -157,10 +171,11 @@
           "is_verified_historical_low": { "type": "boolean" },
           "historical_low_price": { "type": ["number", "null"] },
           "checked_at": { "type": "string", "format": "date-time" },
+          "verified_at": { "type": ["string", "null"], "format": "date-time" },
           "voucher": { "oneOf": [{ "$ref": "#/components/schemas/Voucher" }, { "type": "null" }] },
           "canonical_url": { "type": "string", "format": "uri" },
           "markdown_url": { "type": "string", "format": "uri" },
-          "go_url": { "type": "string", "format": "uri" },
+          "go_url": { "type": ["string", "null"], "format": "uri" },
           "disclosure": { "type": "string" }
         }
       },

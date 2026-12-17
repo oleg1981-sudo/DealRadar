@@ -8,7 +8,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/cache/redis', () => ({
-  rateLimitDeals: async () => ({ success: true }),
+  rateLimitPublicApi: async () => ({ success: true }),
 }));
 
 vi.mock('@/lib/db/deals.repo', () => ({
@@ -144,12 +144,78 @@ describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
     expect(badMarketJson.result.isError).toBe(true);
   });
 
-  it('rejects malformed Origin headers with 403 and unknown methods with -32601', async () => {
+  it('rejects malformed or cross-origin Origin headers with 403, JSON-RPC batches with -32600, and unknown methods with -32601', async () => {
     const badOrigin = await POST(rpcReq({ jsonrpc: '2.0', id: 5, method: 'ping' }, { origin: 'not-a-valid-origin' }));
     expect(badOrigin.status).toBe(403);
+
+    const evilOrigin = await POST(rpcReq({ jsonrpc: '2.0', id: 5, method: 'ping' }, { origin: 'https://evil.example' }));
+    expect(evilOrigin.status).toBe(403);
+
+    const batchRes = await POST(rpcReq([{ jsonrpc: '2.0', id: 1, method: 'ping' }]));
+    expect(batchRes.status).toBe(400);
+    expect((await batchRes.json()).error.code).toBe(-32600);
 
     const errRes = await POST(rpcReq({ jsonrpc: '2.0', id: 6, method: 'resources/delete' }));
     const json = await errRes.json();
     expect(json.error.code).toBe(-32601);
+  });
+
+  it('does not leak global promotions when check_voucher queries an unknown slug and hides go_url on hidden deals', async () => {
+    h.deal = null;
+    const unknownSlugRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { slug: 'nonexistent-slug' } },
+      }),
+    );
+    const unknownJson = await unknownSlugRes.json();
+    expect(unknownJson.result.structuredContent).toMatchObject({
+      found: false,
+      error: 'deal_not_found',
+      active_count: 0,
+      active_promotions: [],
+    });
+
+    h.deal = {
+      ...h.deal!,
+      productId: 'awin:DE:adv127459:hidden',
+      productName: 'Hidden Battery',
+      shopName: 'Renogy DE',
+      shopUrl: 'https://www.awin1.com/cread.php?awinmid=127459',
+      shopLogoUrl: null,
+      originalPrice: 599,
+      salePrice: 449,
+      discountPercent: 25,
+      currency: 'EUR',
+      category: 'electronics',
+      brand: 'Renogy',
+      imageUrl: null,
+      gallery: null,
+      description: '200Ah battery.',
+      merchantUrl: 'https://de.renogy.com/p',
+      country: 'DE',
+      city: null,
+      isSponsored: true,
+      source: 'awin',
+      lastUpdated: '2026-12-16T00:00:00.000Z',
+      slug: 'hidden-battery',
+      hidden: true,
+    };
+    const hiddenRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: { name: 'find_exact_offer', arguments: { slug: 'hidden-battery' } },
+      }),
+    );
+    const hiddenJson = await hiddenRes.json();
+    expect(hiddenJson.result.structuredContent).toMatchObject({
+      found: true,
+      availability: 'out_of_stock',
+      go_url: null,
+    });
   });
 });

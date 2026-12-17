@@ -80,44 +80,66 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
     return;
   }
   const normalizedEmail = a.email.toLowerCase().trim();
+  const [canonicalDeals, existingRes] = await Promise.all([
+    dealsByIds([a.productId]).catch(() => [] as NormalizedDeal[]),
+    supabase()
+      .from(TABLE)
+      .select('confirmed, confirmed_at')
+      .eq('email', normalizedEmail)
+      .eq('product_id', a.productId),
+  ]);
+
+  const canonicalDeal = canonicalDeals[0] ?? null;
+  const resolvedProductName = (canonicalDeal?.productName || a.productName || a.productId).slice(0, 300);
+  const resolvedCurrency = canonicalDeal?.currency || a.currency || 'EUR';
+  const existingRow = (existingRes?.data ?? [])[0] as { confirmed?: boolean; confirmed_at?: string | null } | undefined;
+  const alreadyConfirmed = existingRow?.confirmed === true;
+
   const { error } = await supabase().from(TABLE).upsert(
     {
       email: normalizedEmail,
       product_id: a.productId,
-      product_name: a.productName,
+      product_name: resolvedProductName,
       target_price: a.targetPrice,
-      currency: a.currency,
+      currency: resolvedCurrency,
       locale: a.locale ?? null,
       notified: false,
       notified_at: null,
-      confirmed: false,
-      confirmed_at: null,
+      confirmed: alreadyConfirmed,
+      confirmed_at: alreadyConfirmed ? (existingRow?.confirmed_at ?? new Date().toISOString()) : null,
     },
     { onConflict: 'email,product_id' },
   );
   if (error) throw new Error(`[alerts.repo] upsert failed: ${error.message}`);
 
+  if (alreadyConfirmed) {
+    return;
+  }
+
   const locale = a.locale || 'de';
   const token = generateConfirmToken(normalizedEmail, a.productId);
   const confirmUrl = `${siteUrl()}/api/alerts/confirm?email=${encodeURIComponent(normalizedEmail)}&productId=${encodeURIComponent(a.productId)}&token=${token}&locale=${encodeURIComponent(locale)}`;
   const t = await getEmailTranslator(locale);
-  const safeName = escapeHtml(a.productName);
-  const targetFormatted = escapeHtml(formatPrice(a.targetPrice, a.currency, locale));
+  const safeName = escapeHtml(resolvedProductName);
+  const targetFormatted = escapeHtml(formatPrice(a.targetPrice, resolvedCurrency, locale));
   const heading = escapeHtml(t('confirmHeading'));
   const body = t('confirmBody', { productName: `<strong>${safeName}</strong>`, price: targetFormatted });
   const cta = escapeHtml(t('confirmCta'));
   const ignore = escapeHtml(t('confirmIgnore'));
 
-  await sendEmail({
+  const sent = await sendEmail({
     to: normalizedEmail,
-    subject: t('confirmSubject', { productName: a.productName }),
+    subject: t('confirmSubject', { productName: resolvedProductName }),
     html: `<div style="font-family:system-ui,sans-serif;max-width:480px;color:#18181b">
   <h2 style="margin:0 0 12px">${heading}</h2>
   <p style="margin:0 0 12px">${body}</p>
   <p style="margin:0 0 20px"><a href="${escapeHtml(confirmUrl)}" style="display:inline-block;background:#EA580C;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:500">${cta}</a></p>
   <p style="color:#71717a;font-size:12px;margin:0">${ignore}</p>
 </div>`,
-  }).catch(() => false);
+  });
+  if (!sent && process.env.RESEND_API_KEY) {
+    throw new Error('[alerts.repo] confirmation email delivery failed');
+  }
 }
 
 export async function confirmPriceAlert(email: string, productId: string): Promise<boolean> {

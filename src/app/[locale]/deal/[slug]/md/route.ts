@@ -52,6 +52,7 @@ export async function GET(_req: Request, { params }: { params: { locale: string;
     `Observed-Days: ${offer.observedDays}`,
     `Verified-90d-Low: ${offer.isVerifiedHistoricalLow ? 'true' : 'false'}`,
     `Checked-At: ${offer.checkedAt}`,
+    ...(offer.verifiedAt ? [`Verified-At: ${offer.verifiedAt}`] : []),
     ...(offer.bestVoucher
       ? [
           `Voucher: ${offer.bestVoucher.code} (${offer.bestVoucher.title}${offer.bestVoucher.endsAt ? `, valid until ${offer.bestVoucher.endsAt.slice(0, 10)}` : ''})`,
@@ -78,11 +79,20 @@ export async function GET(_req: Request, { params }: { params: { locale: string;
     '',
   ];
 
+  const ttl = Math.max(1, Math.min(3600, offer.cacheTtlSeconds));
+  const swr = Math.min(ttl, 300);
+  const cachePolicy = deal.hidden
+    ? 'private, no-store'
+    : `public, s-maxage=${ttl}, stale-while-revalidate=${swr}`;
+
   return new Response(lines.join('\n'), {
     status: 200,
     headers: {
       'Content-Type': 'text/markdown; charset=utf-8',
-      'Cache-Control': `public, s-maxage=${Math.max(60, Math.min(3600, offer.cacheTtlSeconds))}, stale-while-revalidate=3600`,
+      Vary: 'Accept',
+      'Cache-Control': cachePolicy,
+      'CDN-Cache-Control': deal.hidden ? 'no-store' : cachePolicy,
+      'Netlify-CDN-Cache-Control': deal.hidden ? 'no-store' : cachePolicy,
       // Keep X-Robots-Tag aligned with page.tsx robots metadata.
       ...(deal.hidden || !hasIndexableContent(deal) ? { 'X-Robots-Tag': 'noindex' } : {}),
     },

@@ -144,7 +144,13 @@ if (IS_MAIN) (async () => {
     if (APPLY) {
       // LIVENESS write: an explicit visibility transition (M2 amendment) —
       // bumps last_updated; the trigger sets first_published_at.
-      const body = { hidden: false, original_price: p.original, discount_percent: p.discount, last_updated: new Date().toISOString() };
+      const body = {
+        hidden: false,
+        original_price: p.original,
+        discount_percent: p.discount,
+        reference_price_basis: 'observed_history',
+        last_updated: new Date().toISOString(),
+      };
       let r = await patchOnce(id, body);
       if (!r.ok) r = await patchOnce(id, body); // one retry [FR-3.4]
       if (r.ok) committed++;

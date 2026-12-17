@@ -337,4 +337,71 @@ describe('resolveVerifiedOffer', () => {
     });
     expect(ultraResolved.bestVoucher?.code).toBe('AWAU1618P');
   });
+
+  it('withholds conditional new-customer codes, enforces terms exclusions/caps, and never fabricates price provenance', () => {
+    const petrus = baseDeal({
+      productId: 'awin:h-petrus',
+      productName: '2018 Château Petrus Pomerol 0,75L',
+      shopName: 'Hawesko DE',
+      brand: 'Château Petrus',
+      merchantId: '14179',
+      salePrice: 12828,
+      originalPrice: 12828,
+      discountPercent: 0,
+      referencePriceBasis: null,
+      lastVerified: null,
+    });
+    const nk3371 = makePromo({
+      promotionId: 'nk3371',
+      advertiserId: '14179',
+      code: 'NK3371',
+      title: '40€ für die erste Bestellung',
+      terms: 'Der Gutschein ist nur für Neukunden ab einem Warenkorb von 180€ gültig. Nicht einlösbar auf: - Champagner - Spirituosen - Flaschen über 50,- EUR',
+      discountType: 'fixed',
+      discountValue: 40,
+      minSpend: 180,
+      endsAt: '2099-12-31T23:59:59Z',
+    });
+    const rockbrosNewCustomer = makePromo({
+      promotionId: 'rb5',
+      advertiserId: '14179',
+      code: 'ROCKBROSEU5',
+      title: '5% off sitewide',
+      terms: 'New customers only.',
+      discountType: 'percentage',
+      discountValue: 5,
+      minSpend: null,
+      endsAt: '2099-12-31T23:59:59Z',
+    });
+
+    const petrusSummary = resolveVerifiedOffer({
+      deal: petrus,
+      promotions: [nk3371, rockbrosNewCustomer],
+      baseUrl: 'https://dealradar.me',
+    });
+    expect(petrusSummary.bestVoucher).toBeNull();
+    expect(petrusSummary.effectivePrice).toBe(12828);
+    expect(petrusSummary.isLiveVerified).toBe(false);
+    expect(petrusSummary.verifiedAt).toBeNull();
+
+    // Unspecified referencePriceBasis must never fabricate 'observed_history' or 'merchant_previous'
+    const unverifiedBasisDeal = baseDeal({
+      referencePriceBasis: null,
+      salePrice: 149.99,
+      originalPrice: 199.99,
+      discountPercent: 25,
+    });
+    const history25WithLowerPoint = Array.from({ length: 25 }, (_, i) => ({
+      day: `2026-11-${String(i + 1).padStart(2, '0')}`,
+      salePrice: i === 5 ? 129.99 : 149.99,
+    }));
+    const basisSummary = resolveVerifiedOffer({
+      deal: unverifiedBasisDeal,
+      history: history25WithLowerPoint,
+      promotions: [],
+      baseUrl: 'https://dealradar.me',
+    });
+    expect(basisSummary.referenceBasis).toBeNull();
+    expect(basisSummary.isVerifiedHistoricalLow).toBe(false);
+  });
 });

@@ -285,6 +285,18 @@ async function acceptInvitations({ token = TOKEN, approvedIds = parseAcceptIds(p
       console.warn(`[awin-sync] REJECT #${id} (${inv.name}): matches brand-safety blocklist`);
       continue;
     }
+    const detailsRes = await fetchProgrammeDetails(inv.id, token, fetchImpl);
+    const evaluated = evaluateInvitation(inv, detailsRes.ok ? detailsRes.data : null);
+    if (evaluated.blocked) {
+      results.push({ id, name: inv.name, status: 'rejected', reason: 'blocked_terms' });
+      console.warn(`[awin-sync] REJECT #${id} (${inv.name}): programme details matched blocked vertical`);
+      continue;
+    }
+    if (!evaluated.economicOk) {
+      results.push({ id, name: inv.name, status: 'rejected', reason: 'economic_gate_failed' });
+      console.warn(`[awin-sync] REJECT #${id} (${inv.name}): failed economic floor`);
+      continue;
+    }
     const url = `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers/${encodeURIComponent(String(id))}/accept-invitation`;
     if (dryRun) {
       results.push({ id, name: inv.name, status: 'dry-run', url });

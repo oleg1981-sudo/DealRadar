@@ -181,6 +181,24 @@ describe('buildCoverageReport', () => {
     expect(rockbros?.status).toBe('green'); // stale LEGACY feed ignored — Google feed is the consumed one
   });
 
+  it('does not let a non-market foreign-language Google feed suppress a valid German legacy feed (Geberich #116949)', () => {
+    const r = buildCoverageReport({
+      feedRows: [
+        feed({ 'Advertiser ID': '116949', 'Advertiser Name': 'Geberich', Language: 'Italian', 'Primary Region': 'IT', 'Datafeed Format': 'Google', 'Feed ID': 'F8001' }),
+        feed({ 'Advertiser ID': '116949', 'Advertiser Name': 'Geberich', Language: 'German', 'Primary Region': 'DE', 'Datafeed Format': 'Awin', 'Feed ID': '117001', URL: '' }),
+      ],
+      dealRows: [{ product_id: 'awin:geb-1', merchant_id: '116949', shop_name: 'Geberich', hidden: false }],
+      ingestSummary: {
+        ranAt: 'x',
+        feeds: [{ feed: '117001', advertiser: 'Geberich', scanned: 25, kept: 5 }],
+        legacyScannedById: { '116949': 25 },
+      },
+      now: NOW,
+    });
+    expect(r.advertisers[0]).toMatchObject({ id: '116949', status: 'green', populated: 1 });
+    expect(r.reds).toBe(0);
+  });
+
   it('red: dead-but-historically-populated Google feed (missing from last ingest / empty scan / pass failed)', () => {
     const rows = [{ product_id: 'awin:DE:adv122456:1', merchant_id: null, shop_name: 'ROCKBROS', hidden: true }];
     // Feed absent from summary → red even though populated > 0

@@ -131,6 +131,15 @@ describe('middleware — uncached paths set cookies without HTTP Link header con
     const dealMd = middleware(req('/de/deal/renogy-200ah', { accept: 'text/markdown' }));
     expect(dealMd.headers.get('x-middleware-rewrite')).toContain('/de/deal/renogy-200ah/md');
     expect(dealMd.headers.get('vary')).toContain('Accept');
+    expect(dealMd.headers.get('CDN-Cache-Control')).toBe('no-store');
+    expect(dealMd.headers.get('Cache-Control')).toBe('private, no-store');
+
+    // q=0 must NOT rewrite to Markdown
+    const rejectMd = middleware(req('/de/deal/renogy-200ah', { accept: 'text/markdown;q=0, text/html;q=0.9' }));
+    expect(rejectMd.headers.get('x-middleware-rewrite') ?? '').not.toContain('/md');
+    expect(rejectMd.headers.get('CDN-Cache-Control')).toBeNull();
+    const varyTokens = (rejectMd.headers.get('vary') ?? '').split(',').map((t) => t.trim().toLowerCase());
+    expect(varyTokens).toContain('accept');
 
     const missingMd = middleware(req('/__probe-404-path', { accept: 'text/markdown' }));
     expect(missingMd.headers.get('x-middleware-rewrite')).toContain('/api/md-404?path=');

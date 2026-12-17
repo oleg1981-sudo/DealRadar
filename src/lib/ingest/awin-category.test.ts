@@ -256,21 +256,64 @@ describe('AWIN category classification', () => {
     ).toEqual({ slug: 'toys', defaulted: false });
     expect(
       classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Sonderposten Unbekannt', productName: 'Komplettset' }),
-    ).toEqual({ slug: 'home-garden', defaulted: false });
+    ).toEqual({ slug: 'home-garden', defaulted: true });
 
     expect(
       classifyCategory({ advertiserName: 'Vulpes Goods DE', categoryName: 'Tierbedarf > Kratzbaum', productName: 'Katzenbaum' }),
     ).toEqual({ slug: 'pets', defaulted: false });
     expect(
       classifyCategory({ advertiserName: 'Vulpes Goods DE', categoryName: 'Sonderzubehör', productName: 'Baby Flaschenwärmer' }),
-    ).toEqual({ slug: 'home-garden', defaulted: false });
+    ).toEqual({ slug: 'home-garden', defaulted: true });
 
     expect(
       classifyCategory({ advertiserName: 'Amazgifts DE', categoryName: 'Schmuck > Halsketten', productName: 'Gravierte Kette' }),
     ).toEqual({ slug: 'fashion', defaulted: false });
     expect(
       classifyCategory({ advertiserName: 'Amazgifts DE', categoryName: 'Unbekannt', productName: 'Geschenkbox' }),
+    ).toEqual({ slug: 'home-garden', defaulted: true });
+
+    // Compound German taxonomy disambiguations (Tischtennis, Notebook vs Notizbuch, Kindersitz, Gesichtsreiniger)
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Sport > Tischtennis', productName: 'Tischtennisplatte Indoor' }),
+    ).toEqual({ slug: 'sports', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Nexalia DE', categoryName: 'Computer > Notebooks', productName: '15 Zoll Gaming Notebook' }),
+    ).toEqual({ slug: 'electronics', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Amazgifts DE', categoryName: 'Schreibwaren > Notizbücher', productName: 'Leder Notizbuch A5' }),
     ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Vulpes Goods DE', categoryName: 'Baby > Kindersitze', productName: 'Kindersitz Gruppe 1' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Nexalia DE', categoryName: 'Pflege', productName: 'Sanfter Gesichtsreiniger Schaum' }),
+    ).toEqual({ slug: 'beauty', defaulted: false });
+
+    // Live production category audit regressions (Aosom Storage/Laundry, SharkNinja Pizzaofen, Welax Bürostuhl, UGREEN, Renogy, Kochblume, ROCKBROS)
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Storage', productName: 'kleankin Badezimmermöbel Toilettenpapierhalter mit Stauraum' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Clothing', productName: 'HOMCOM Mini Ablufttrockner 5kg Wäschetrockner' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'SharkNinja DE', categoryName: 'Small Appliances', productName: 'Ninja Artisan Outdoor-Elektro-Pizzaofen' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Welax DE', categoryName: 'Office Supplies', productName: 'Omidi Nico Leder Bürostuhl' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'UGREEN DE', categoryName: 'Sporting Goods', productName: 'UGREEN Aktives DisplayPort-auf-HDMI-Kabel 8K' }),
+    ).toEqual({ slug: 'electronics', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Renogy DE', categoryName: 'Home & Garden', productName: '15,36 kWh Solaranlage Core mini LiFePO4' }),
+    ).toEqual({ slug: 'electronics', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Kochblume DE', categoryName: 'Electronics', productName: 'Küchenhelden Set - Rot' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'ROCKBROS', categoryName: 'Electronics', productName: 'ROCKBROS VDS 20-Zoll Faltrad' }),
+    ).toEqual({ slug: 'sports', defaulted: false });
 
     expect(
       classifyCategory({ advertiserName: 'Nexalia DE', categoryName: 'Möbel > Schrank', productName: 'Kleiderschrank Eiche' }),

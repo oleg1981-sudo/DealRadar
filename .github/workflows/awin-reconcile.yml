@@ -44,12 +44,20 @@ jobs:
           AWIN_PUBLISHER_ID: '2951525'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          INPUT_DAYS: ${{ github.event.inputs.days }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          INPUT_ALL_REGIONS: ${{ github.event.inputs.all_regions }}
         run: |
-          ARGS="--days=${{ github.event.inputs.days || '180' }}"
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
-            ARGS="$ARGS --dry-run"
+          DAYS="${INPUT_DAYS:-180}"
+          if [[ ! "$DAYS" =~ ^[0-9]{1,3}$ ]] || [ "$DAYS" -lt 1 ] || [ "$DAYS" -gt 365 ]; then
+            echo "::error::Invalid days input (expected integer 1-365)"
+            exit 1
           fi
-          if [ "${{ github.event.inputs.all_regions }}" = "true" ]; then
-            ARGS="$ARGS --all-regions"
+          ARGS=("--days=$DAYS")
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=("--dry-run")
           fi
-          node scripts/awin-reconcile.cjs $ARGS
+          if [ "$INPUT_ALL_REGIONS" = "true" ]; then
+            ARGS+=("--all-regions")
+          fi
+          node scripts/awin-reconcile.cjs "${ARGS[@]}"

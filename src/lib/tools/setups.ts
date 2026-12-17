@@ -75,7 +75,11 @@ export const CURATED_SETUPS: CuratedSetup[] = [
   },
 ];
 
-export async function resolveSetupItems(setup: CuratedSetup, baseUrl: string): Promise<ResolvedSetupItem[]> {
+export async function resolveSetupItems(
+  setup: CuratedSetup,
+  baseUrl: string,
+  channel: 'setup' | 'widget' = 'setup',
+): Promise<ResolvedSetupItem[]> {
   const results = await Promise.all(
     setup.slots.map(async (slot) => {
       const pool = await queryDeals({
@@ -99,7 +103,7 @@ export async function resolveSetupItems(setup: CuratedSetup, baseUrl: string): P
         deal,
         effectivePrice: offer.effectivePrice,
         voucherCode: offer.bestVoucher?.code ?? null,
-        goUrl: offer.goUrl('widget'),
+        goUrl: offer.goUrl(channel),
       };
     }),
   );

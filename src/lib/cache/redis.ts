@@ -66,10 +66,12 @@ export async function cacheSet(key: string, value: unknown, ttlSeconds = CACHE_T
  *   search    30 req / 1m   — typeahead; client already debounces keystrokes,
  *                             this is headroom against scripted abuse, not the
  *                             primary throttle.
- *   deals    120 req / 1m   — the main read/browse path (listing, filters,
+ *   deals     120 req / 1m  — the main read/browse path (listing, filters,
  *                             pagination), so it gets the highest ceiling.
+ *   publicApi  60 req / 1m  — public agent/developer endpoints (/api/v1/offers,
+ *                             /api/mcp), matching advertised RateLimit-Limit: 60.
  */
-type LimiterName = 'alerts' | 'refresh' | 'postbacks' | 'search' | 'deals';
+type LimiterName = 'alerts' | 'refresh' | 'postbacks' | 'search' | 'deals' | 'publicApi';
 type SlidingWindowDuration = Parameters<typeof Ratelimit.slidingWindow>[1];
 
 const RATE_LIMIT_BUDGETS: Record<LimiterName, [tokens: number, window: SlidingWindowDuration]> = {
@@ -78,6 +80,7 @@ const RATE_LIMIT_BUDGETS: Record<LimiterName, [tokens: number, window: SlidingWi
   postbacks: [60, '1 m'],
   search: [30, '1 m'],
   deals: [120, '1 m'],
+  publicApi: [60, '1 m'],
 };
 
 const limiters = new Map<LimiterName, Ratelimit | null>();
@@ -135,6 +138,10 @@ export async function rateLimitSearch(identifier: string): Promise<{ success: bo
 
 export async function rateLimitDeals(identifier: string): Promise<{ success: boolean }> {
   return checkRateLimit('deals', identifier);
+}
+
+export async function rateLimitPublicApi(identifier: string): Promise<{ success: boolean }> {
+  return checkRateLimit('publicApi', identifier);
 }
 
 /**

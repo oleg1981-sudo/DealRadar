@@ -4,11 +4,12 @@ import type { NormalizedDeal } from '@/lib/providers/types';
 
 const h = vi.hoisted(() => ({
   deal: null as NormalizedDeal | null,
+  deals: null as NormalizedDeal[] | null,
   rateOk: true,
 }));
 
 vi.mock('@/lib/cache/redis', () => ({
-  rateLimitDeals: async () => ({ success: h.rateOk }),
+  rateLimitPublicApi: async () => ({ success: h.rateOk }),
 }));
 
 vi.mock('@/lib/db/supabase', () => ({
@@ -18,7 +19,7 @@ vi.mock('@/lib/db/supabase', () => ({
 
 vi.mock('@/lib/db/deals.repo', () => ({
   getDealBySlug: vi.fn(async () => h.deal),
-  queryDeals: vi.fn(async () => (h.deal ? [h.deal] : [])),
+  queryDeals: vi.fn(async () => h.deals ?? (h.deal ? [h.deal] : [])),
 }));
 
 vi.mock('@/lib/db/gtin', () => ({
@@ -26,7 +27,20 @@ vi.mock('@/lib/db/gtin', () => ({
 }));
 
 vi.mock('@/lib/db/price-history.repo', () => ({
-  queryPriceHistory: vi.fn(async () => []),
+  queryPriceHistory: vi.fn(async () => [
+    { day: '2026-12-01', salePrice: 169, originalPrice: 200 },
+    { day: '2026-12-02', salePrice: 150, originalPrice: 200 },
+  ]),
+  queryPriceHistoryBatch: vi.fn(async (ids: string[]) => {
+    const m = new Map();
+    for (const id of ids) {
+      m.set(id, [
+        { day: '2026-12-01', salePrice: 169, originalPrice: 200 },
+        { day: '2026-12-02', salePrice: 150, originalPrice: 200 },
+      ]);
+    }
+    return m;
+  }),
 }));
 
 vi.mock('@/lib/db/promotions.repo', () => ({
@@ -46,7 +60,7 @@ vi.mock('@/lib/db/promotions.repo', () => ({
       deeplink: null,
       terms: null,
       startsAt: null,
-      endsAt: '2026-12-31T23:59:59Z',
+      endsAt: '2099-12-31T23:59:59Z',
       status: 'active',
       source: 'awin_api',
     },
@@ -95,6 +109,7 @@ function makeDeal(): NormalizedDeal {
 
 beforeEach(() => {
   h.deal = makeDeal();
+  h.deals = null;
   h.rateOk = true;
 });
 
@@ -133,5 +148,26 @@ describe('GET /api/v1/offers', () => {
       code: 'unsupported_market',
       status: 400,
     });
+  });
+
+  it('returns consistent observed_days across limit=5 and limit=6 without truncating price history', async () => {
+    h.deals = Array.from({ length: 8 }, (_, i) => ({
+      ...makeDeal(),
+      productId: `awin:DE:adv19810:${i + 1}`,
+      slug: `shark-deal-${i + 1}`,
+      salePrice: 150 + i * 10,
+      originalPrice: 220 + i * 10,
+    }));
+
+    const res5 = await GET(new NextRequest('https://dealradar.me/api/v1/offers?market=DE&limit=5'));
+    const res6 = await GET(new NextRequest('https://dealradar.me/api/v1/offers?market=DE&limit=6'));
+    const json5 = await res5.json();
+    const json6 = await res6.json();
+
+    expect(json5.count).toBe(5);
+    expect(json6.count).toBe(6);
+    expect(json5.offers[0].observed_days).toBe(2);
+    expect(json6.offers[0].observed_days).toBe(2);
+    expect(json6.offers[5].observed_days).toBe(2);
   });
 });

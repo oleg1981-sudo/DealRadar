@@ -100,7 +100,7 @@ export const CHAIR_SPECS: ChairSpec[] = [
     id: 'colamy-kirin',
     name: 'COLAMY Kirin Compact Ergonomic',
     brand: 'COLAMY',
-    searchQuery: 'COLAMY',
+    searchQuery: 'COLAMY Kirin',
     seatHeightMinCm: 43,
     seatHeightMaxCm: 51,
     armrestMinCm: 60,

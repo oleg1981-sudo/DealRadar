@@ -14,12 +14,21 @@ export interface SolarIndexRow {
 
 const STORAGE_KEYWORD_RE = /\b(lifepo4|speicher|batterie|akku|powerstation|solar|wechselrichter)\b/i;
 
-export function parseEnergyWh(text: string): number | null {
-  const s = String(text || '');
-  if (!s) return null;
+const EXPANSION_CLAUSE_RE =
+  /(?:(?:erweiterbar|ausbaubar|expandable|scalable)\b[^.\n,;()]{0,60}?\d+(?:[.,]\d+)?\s*k?wh\b|\bbis\s+zu\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:erweiterbar|ausbaubar|gesamtkapazit[äa]t|max\.?\s*kapazit[äa]t)?\b|\bup\s+to\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:expandable|max(?:imum)?\s*capacity)\b)/gi;
 
-  // Match explicit kWh (e.g., "2.56 kWh", "5,12kWh")
-  const kwhMatch = s.match(/(\d+(?:[.,]\d+)?)\s*kwh\b/i);
+export function parseEnergyWh(text: string): number | null {
+  const raw = String(text || '');
+  if (!raw) return null;
+
+  // Strip maximum-expansion marketing clauses ("erweiterbar auf bis zu 12 kWh")
+  // and normalize German thousand-dot Wh integers ("1.280 Wh" -> "1280 Wh").
+  const s = raw
+    .replace(EXPANSION_CLAUSE_RE, ' ')
+    .replace(/\b(\d{1,2})\.(\d{3})(\s*wh\b)/gi, '$1$2$3');
+
+  // Match explicit kWh (e.g., "2.56 kWh", "5,12kWh", "1.024 kWh")
+  const kwhMatch = s.match(/(\d{1,2}(?:[.,]\d{1,3})?)\s*kwh\b/i);
   if (kwhMatch) {
     const val = Number(kwhMatch[1].replace(',', '.')) * 1000;
     if (Number.isFinite(val) && val >= 100 && val <= 50_000) return Math.round(val);
@@ -33,8 +42,9 @@ export function parseEnergyWh(text: string): number | null {
   }
 
   // Match Volt x Ah (e.g., "12V 100Ah", "12,8V 200Ah", "24V-100Ah", "48V / 100Ah")
-  const vaMatch = s.match(/(\d{1,2}(?:[.,]\d)?)\s*v\s*[-/×x*]?\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i)
-    ?? s.match(/(\d{2,4}(?:[.,]\d)?)\s*ah\s*[-/×x*]?\s*(\d{1,2}(?:[.,]\d)?)\s*v\b/i);
+  const vaMatch =
+    s.match(/(\d{1,2}(?:[.,]\d)?)\s*v\s*[-/×x*]?\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i) ??
+    s.match(/(\d{2,4}(?:[.,]\d)?)\s*ah\s*[-/×x*]?\s*(\d{1,2}(?:[.,]\d)?)\s*v\b/i);
   if (vaMatch) {
     const first = Number(vaMatch[1].replace(',', '.'));
     const second = Number(vaMatch[2].replace(',', '.'));
@@ -57,7 +67,8 @@ export function buildSolarIndexRows(
     if (!STORAGE_KEYWORD_RE.test(text)) continue;
 
     const attrCapacity = deal.feedAttrs ? Object.values(deal.feedAttrs).join(' ') : '';
-    const capacityWh = parseEnergyWh(`${deal.productName} ${attrCapacity} ${deal.description || ''}`);
+    const capacityWh =
+      parseEnergyWh(`${deal.productName} ${attrCapacity}`) ?? parseEnergyWh(deal.description || '');
     if (!capacityWh) continue;
 
     const promos = deal.merchantId ? promotionsByMerchant.get(deal.merchantId) ?? [] : [];

@@ -16,6 +16,8 @@ export interface VoucherBoxProps {
   shopName: string;
   endsAt: string | null;
   terms: string | null;
+  analyticsItem?: string;
+  analyticsList?: string;
   labels: {
     heading: string;
     effectivePrice: string;
@@ -35,6 +37,8 @@ export function VoucherBox({
   goHref,
   endsAt,
   terms,
+  analyticsItem,
+  analyticsList,
   labels,
 }: VoucherBoxProps) {
   const [copied, setCopied] = useState(false);
@@ -82,6 +86,10 @@ export function VoucherBox({
           }}
           target="_blank"
           rel="noopener noreferrer nofollow sponsored"
+          data-analytics-event="cta_go_to_deal"
+          data-analytics-source="voucher"
+          data-analytics-list={analyticsList ?? 'pdp'}
+          data-analytics-item={analyticsItem}
           className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-amber-800"
         >
           {copied ? <Check className="h-3.5 w-3.5" aria-hidden /> : <Copy className="h-3.5 w-3.5" aria-hidden />}
