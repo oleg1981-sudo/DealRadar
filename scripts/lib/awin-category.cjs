@@ -48,17 +48,18 @@ const CATEGORY_RULES = [
   [/\b(blood\s+pressure|glucose|thermometer|oximeter)\b/i, 'health'],
   [/\b(food\s+storage|storage\s+(box|boxes|bin|bins|container|basket|rack|shelf|cabinet))\b/i, 'home-garden'],
   [/\bcoffee\s*makers?\b/i, 'home-garden'],
-  [/outerwear|footwear|trouser|underwear|hosiery|jewell|\bbags?\b|dress|\bshoe|clothing|apparel|scarf|\btops?\b|suspender|garter|lingerie|swimwear|strumpfband/i, 'fashion'],
-  [/bath|lighting|furnitur|kitchen|garden|\btools?\b|\btables?\b|bedroom|decor|house|\boffice\s+(suppl|furniture|desk|chair)/i, 'home-garden'],
+  [/outerwear|footwear|trouser|underwear|hosiery|jewell|\bbags?\b|dress|\bshoe|clothing|apparel|scarf|\btops?\b|suspender|garter|lingerie|swimwear|strumpfband|\bschmuck\b|\bbekleidung\b|\bkleidung\b|\bschuhe?\b|\bsneakers?\b|\bstiefel\b|\bjacken?\b|\bhosen?\b|\bpullover\b|\btaschen?\b|\brucks(?:ack|äcke)\b|\b(?:armband)?uhren?\b/i, 'fashion'],
+  [/bath|lighting|furnitur|kitchen|garden|\btools?\b|\btables?\b|bedroom|decor|house|\boffice\s+(suppl|furniture|desk|chair)|m[öo]bel|garten|k[üu]che|wohnen|haushalt|\bdeko(?:ration)?\b|beleuchtung|lampen?|schrank|\bsofa\b|sessel|stuhl|tisch|regal|pavillon|gew[äa]chshaus|werkzeug/i, 'home-garden'],
   [/cable|printer|periph|\bram\b|software|power suppl|camera|headset|input|monitor|storage|network|electronic|computer|phone|laptop|tablet|audio|\btv\b/i, 'electronics'],
-  [/fitness|sport|outdoor|cycl|\bbike|football|soccer|basketball|tennis|golf|running|hiking|camping|fishing|trikot/i, 'sports'],
-  [/\bpets?\b|tierfutter|hundefutter|katzenfutter|veterin|aquari|terrar/i, 'pets'],
-  [/beaut|cosmetic|skincare|fragrance|perfume/i, 'beauty'],
+  [/fitness|sport|outdoor|cycl|\bbike|football|soccer|basketball|tennis|golf|running|hiking|camping|fishing|trikot|e-?scooter|e-?bike|fahrrad|laufband|hantel|ergometer|fitnessger[äa]t|sportger[äa]t/i, 'sports'],
+  [/\bpets?\b|tierfutter|hundefutter|katzenfutter|veterin|aquari|terrar|haustier|tierbedarf|hundebett|hundeh[üu]tte|kratzbaum|vogelvoliere|katzenklappe/i, 'pets'],
+  [/beaut|cosmetic|skincare|fragrance|perfume|parf[üu]m|kosmetik|hautpflege|haarpflege|k[öo]rperpflege/i, 'beauty'],
   [/\bhealth\b|pharma|apotheke|supplement|medical|medizin|gesundheit/i, 'health'],
   [/wine|food|drink|grocer|beverage|coffee/i, 'food-grocery'],
-  [/\btoys?\b|model|\bgame|lego|puzzle/i, 'toys'],
+  [/\btoys?\b|model|\bgame|lego|puzzle|spielzeug|kinderfahrzeug|rutsche|schaukel|baukasten|kuscheltier/i, 'toys'],
   [/book|ebook/i, 'books'],
-  [/\bcar\b|auto|tyre|tire|motor/i, 'automotive'],
+  [/\bcar\b|auto|tyre|tire|motor|\breifen\b|felge|\bkfz\b|wallbox|e-?auto/i, 'automotive'],
+  [/\besim\b|\breise(?:n|zubeh[öo]r|koffer)?\b|\bkoffer\b|\bgep[äa]ck\b/i, 'travel'],
 ];
 
 const NAME_CATEGORY_OVERRIDES = [
@@ -101,10 +102,29 @@ const ADVERTISER_CATEGORY = [
   [/\bimou\b/i, 'electronics'],
   [/xp[-\s]?pen/i, 'electronics'],
   [/hawesko/i, 'food-grocery'],
-  [/reifen\.com/i, 'automotive'],
+  [/\breifen(?:\.com|direkt|\s+de)\b/i, 'automotive'],
+  [/\bevdance\b/i, 'automotive'],
   [/happy\s*lamps/i, 'home-garden'],
   [/balmyou/i, 'beauty'],
   [/luregod/i, 'sports'],
+  [/alphazoo/i, 'pets'],
+  [/navimow/i, 'home-garden'],
+  [/sportspar/i, 'sports'],
+  [/\bsirui\b/i, 'electronics'],
+  [/\bcolamy\b/i, 'home-garden'],
+  [/schuback/i, 'beauty'],
+  [/ihoverboard/i, 'sports'],
+  [/evercross/i, 'sports'],
+  [/\btenways\b/i, 'sports'],
+  [/house[-\s]?of[-\s]?sneakers/i, 'fashion'],
+  [/\bedelind\b/i, 'fashion'],
+  [/\bsunsy\b/i, 'travel'],
+  [/gravur\s*geschenkideen/i, 'home-garden'],
+  [/huizbirn/i, 'home-garden'],
+  [/\boutin\b/i, 'home-garden'],
+  [/\bitehil\b/i, 'electronics'],
+  [/\bgeberich\b/i, 'health'],
+  [/\bbraingood\b/i, 'health'],
 ];
 
 function advertiserCategory(advertiserName) {
@@ -126,9 +146,9 @@ function classifyCategory({ categoryName = '', merchantCategory = '', advertiser
   if (byName) return { slug: byName, defaulted: false };
   const mapped = mapCategory(categoryName, merchantCategory);
   if (!mapped.defaulted) return mapped;
-  // SharkNinja DE is mixed home-garden + beauty; any SKU not matched as beauty
-  // or by explicit taxonomy defaults cleanly to home-garden (never electronics).
-  if (/shark\s*ninja/i.test(advertiserName || '')) {
+  // Mixed-catalog home/lifestyle advertisers fall back to home-garden instead of
+  // defaulting unmapped German feed categories into electronics.
+  if (/shark\s*ninja|aosom|vulpes\s*goods|amazgifts/i.test(advertiserName || '')) {
     return { slug: 'home-garden', defaulted: false };
   }
   return mapped;

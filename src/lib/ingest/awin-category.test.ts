@@ -211,4 +211,85 @@ describe('AWIN category classification', () => {
       }),
     ).toEqual({ slug: 'sports', defaulted: false });
   });
+
+  it('classifies all 20 single-vertical newly joined DACH programmes without defaulting', () => {
+    const cases: Array<[string, string, string]> = [
+      ['alphazoo DE', 'Hundezubehör Ergänzungsfutter', 'pets'],
+      ['Navimow DE', 'Navimow i105E Mähroboter', 'home-garden'],
+      ['Sportspar DE', 'Nike Laufshirt Herren', 'sports'],
+      ['SIRUI Optical GmbH (DE)', 'SIRUI 50mm F1.8 Anamorphic Objektiv', 'electronics'],
+      ['COLAMY.EU', 'COLAMY Ergonomischer Bürostuhl', 'home-garden'],
+      ['Schuback-Parfümerien DE', 'Eau de Parfum 100ml', 'beauty'],
+      ['iHoverboard DE', 'iHoverboard H1 E-Scooter', 'sports'],
+      ['Evercross DACH', 'Evercross EV10K Pro E-Scooter', 'sports'],
+      ['Tenways - EU', 'Tenways CGO600 Pro E-Bike', 'sports'],
+      ['ReifenDirekt.de', 'Michelin Alpin 7 205/55 R16', 'automotive'],
+      ['reifen DE', 'Pirelli Cinturato All Season', 'automotive'],
+      ['EVDANCE', 'EVDANCE Typ 2 Wallbox Ladegerät', 'automotive'],
+      ['House-of-Sneakers DE', 'Air Jordan 1 Retro High', 'fashion'],
+      ['EDELIND (DE)', 'Goldring 585 mit Diamant', 'fashion'],
+      ['Sunsy', 'eSIM Japan 10GB Datenpaket', 'travel'],
+      ['Gravur Geschenkideen (DE)', 'Personalisiertes Holzbrett', 'home-garden'],
+      ['Huizbirn - Holzdeko von René Riebenbauer (DE)', 'Holzlaterne Zirbe', 'home-garden'],
+      ['Outin Germany', 'Outin Nano Tragbare Espressomaschine', 'home-garden'],
+      ['Itehil', 'Itehil Tragbare Powerstation 1000W', 'electronics'],
+      ['Geberich', 'Natürliches Ashwagandha Extrakt', 'health'],
+      ['braingood', 'Darm-Hirn Probiotikum Kapseln', 'health'],
+    ];
+    for (const [advertiserName, productName, expected] of cases) {
+      expect(classifyCategory({ advertiserName, categoryName: '', productName })).toEqual({
+        slug: expected,
+        defaulted: false,
+      });
+    }
+  });
+
+  it('classifies mixed-vertical German taxonomies (Aosom, Vulpes Goods, Amazgifts, Nexalia) and guards travel regex', () => {
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Haustier > Hundebett', productName: 'Orthopädisches Hundesofa' }),
+    ).toEqual({ slug: 'pets', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Fitnessgerät > Laufband', productName: 'Klappbares Laufband' }),
+    ).toEqual({ slug: 'sports', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Spielzeug > Kinderfahrzeug', productName: 'Elektro Kinderauto' }),
+    ).toEqual({ slug: 'toys', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Sonderposten Unbekannt', productName: 'Komplettset' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+
+    expect(
+      classifyCategory({ advertiserName: 'Vulpes Goods DE', categoryName: 'Tierbedarf > Kratzbaum', productName: 'Katzenbaum' }),
+    ).toEqual({ slug: 'pets', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Vulpes Goods DE', categoryName: 'Sonderzubehör', productName: 'Baby Flaschenwärmer' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+
+    expect(
+      classifyCategory({ advertiserName: 'Amazgifts DE', categoryName: 'Schmuck > Halsketten', productName: 'Gravierte Kette' }),
+    ).toEqual({ slug: 'fashion', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Amazgifts DE', categoryName: 'Unbekannt', productName: 'Geschenkbox' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+
+    expect(
+      classifyCategory({ advertiserName: 'Nexalia DE', categoryName: 'Möbel > Schrank', productName: 'Kleiderschrank Eiche' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Nexalia DE', categoryName: 'Parfüm & Kosmetik', productName: 'Duftset' }),
+    ).toEqual({ slug: 'beauty', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Nexalia DE', categoryName: 'Unmapped Taxonomy XYZ', productName: 'Unbekannter Artikel' }),
+    ).toEqual({ slug: 'electronics', defaulted: true });
+
+    // Travel false-positive guard ("preisen" must not match "reisen")
+    expect(classifyCategory({ advertiserName: 'Unknown Shop', categoryName: 'Zu kleinen Preisen', productName: 'Sonderangebot' })).toEqual({
+      slug: 'electronics',
+      defaulted: true,
+    });
+    expect(classifyCategory({ advertiserName: 'Unknown Shop', categoryName: 'Reisekoffer & Gepäck', productName: 'Hartschalenkoffer' })).toEqual({
+      slug: 'travel',
+      defaulted: false,
+    });
+  });
 });
