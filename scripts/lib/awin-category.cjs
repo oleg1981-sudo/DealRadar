@@ -24,6 +24,10 @@ const CATEGORY_EXACT = {
   'Office Supplies': 'home-garden', 'Deep Fryers': 'home-garden', 'Heating & Cooling': 'home-garden',
   'Small Kitchen Appliances': 'home-garden', 'Kitchen Appliances': 'home-garden', 'Vacuum Cleaners': 'home-garden',
   'Air Purifiers': 'home-garden', 'Fans': 'home-garden', 'Blenders': 'home-garden', 'Coolers': 'home-garden',
+  'Coffee Makers': 'home-garden', 'Toasters': 'home-garden', 'Kettles': 'home-garden', 'Electric Kettles': 'home-garden',
+  'Grills': 'home-garden', 'Food Processors': 'home-garden', 'Knife Sets': 'home-garden', 'Cutlery': 'home-garden',
+  'Ice Cream Makers': 'home-garden', 'Steam Cleaners': 'home-garden', 'Carpet Cleaners': 'home-garden',
+  'Toaster Ovens': 'home-garden',
   'Hair Care': 'beauty', 'Hair Dryers': 'beauty', 'Hair Stylers': 'beauty',
   // sports / beauty / pets / health / food / toys / books / auto
   'Fitness': 'sports', 'Fitness Equipment': 'sports', 'Outdoor': 'sports', 'Football': 'sports',
@@ -43,6 +47,7 @@ const CATEGORY_RULES = [
   [/\baudio\s*books?\b|\bhörbüch/i, 'books'],
   [/\b(blood\s+pressure|glucose|thermometer|oximeter)\b/i, 'health'],
   [/\b(food\s+storage|storage\s+(box|boxes|bin|bins|container|basket|rack|shelf|cabinet))\b/i, 'home-garden'],
+  [/\bcoffee\s*makers?\b/i, 'home-garden'],
   [/outerwear|footwear|trouser|underwear|hosiery|jewell|\bbags?\b|dress|\bshoe|clothing|apparel|scarf|\btops?\b|suspender|garter|lingerie|swimwear|strumpfband/i, 'fashion'],
   [/bath|lighting|furnitur|kitchen|garden|\btools?\b|\btables?\b|bedroom|decor|house|\boffice\s+(suppl|furniture|desk|chair)/i, 'home-garden'],
   [/cable|printer|periph|\bram\b|software|power suppl|camera|headset|input|monitor|storage|network|electronic|computer|phone|laptop|tablet|audio|\btv\b/i, 'electronics'],
@@ -70,9 +75,9 @@ const NAME_CATEGORY_OVERRIDES = [
   // Baby comfort blankets / plush loveys (Zizzz.de Schmusetuch).
   [/schmusetuch/i, 'toys'],
   // Hair-care / styling appliances (Shark Beauty).
-  [/flexstyle|speedstyle|cryoglow|smoothstyle|haartrockner|haarstyler|lockenstab/i, 'beauty'],
+  [/flexstyle|speedstyle|cryoglow|smoothstyle|haartrockner|haarstyler|lockenstab|warmluftb[üu]rste/i, 'beauty'],
   // Small home, kitchen, cooling & floor-care appliances (SharkNinja DE).
-  [/hei[ßs]{1,2}luftfritteuse|air\s?fryer|staubsauger|wischsauger|hydrovac|dampfreiniger|k[üu]hlbox|frostvault|ventilator|flex\s?breeze|luftreiniger|eismaschine|creami|standmixer|multikocher|foodi|woodfire|slushi/i, 'home-garden'],
+  [/hei[ßs]{1,2}luftfritteuse|air\s?fryer|staubsauger|akku-?staubsauger|saugroboter|wischsauger|hydrovac|dampfreiniger|dampfmopp|teppichreiniger|k[üu]hlbox|frostvault|ventilator|flex\s?breeze|luftreiniger|eismaschine|standmixer|multikocher|foodi|slushi|messerblock|kaffeemaschine|espressomaschine|kaffeevollautomat|\bcoffee\s*maker\b|\btoaster\b|wasserkocher|kontaktgrill|\bshark\s+(?:detect|stratos|matrix|power\s?detect)\b|\bninja\s+(?:woodfire|creami|crispi|blast|thirsti|detect|luxe|double\s*stack|possible\s?cooker)\b|woodfire|creami/i, 'home-garden'],
 ];
 
 function nameOverrideCategory(productName) {
@@ -95,6 +100,11 @@ const ADVERTISER_CATEGORY = [
   [/glamory/i, 'fashion'],
   [/\bimou\b/i, 'electronics'],
   [/xp[-\s]?pen/i, 'electronics'],
+  [/hawesko/i, 'food-grocery'],
+  [/reifen\.com/i, 'automotive'],
+  [/happy\s*lamps/i, 'home-garden'],
+  [/balmyou/i, 'beauty'],
+  [/luregod/i, 'sports'],
 ];
 
 function advertiserCategory(advertiserName) {
@@ -114,7 +124,14 @@ function classifyCategory({ categoryName = '', merchantCategory = '', advertiser
   if (byAdv) return { slug: byAdv, defaulted: false };
   const byName = nameOverrideCategory(productName);
   if (byName) return { slug: byName, defaulted: false };
-  return mapCategory(categoryName, merchantCategory);
+  const mapped = mapCategory(categoryName, merchantCategory);
+  if (!mapped.defaulted) return mapped;
+  // SharkNinja DE is mixed home-garden + beauty; any SKU not matched as beauty
+  // or by explicit taxonomy defaults cleanly to home-garden (never electronics).
+  if (/shark\s*ninja/i.test(advertiserName || '')) {
+    return { slug: 'home-garden', defaulted: false };
+  }
+  return mapped;
 }
 
 module.exports = {

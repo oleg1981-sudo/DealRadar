@@ -46,7 +46,8 @@
 const fs = require('fs');
 const path = require('path');
 const { reduceMerchantHtml } = require('./lib/description.cjs');
-const { extractPageContent } = require('./lib/extractors/page-content.cjs');
+const { extractPageContent, jsonLdBlocks } = require('./lib/extractors/page-content.cjs');
+const { HIGH_EV_LEGACY_ALLOWLIST, matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
@@ -161,6 +162,210 @@ const toState = (obj, v, hasStock) => ({
   images: normalizeImages(obj.images),
 });
 
+const isShopifyProductUrl = (u) => /\/products\/[^/?#]+/.test(u || '');
+
+function unwrapTrackerUrl(u) {
+  try {
+    const url = new URL(u);
+    for (const key of ['redirect', 'url', 'dest', 'destination', 'deeplink', 'ued', 'r']) {
+      let v = url.searchParams.get(key);
+      if (!v) continue;
+      for (let i = 0; i < 2 && !/^https?:\/\//i.test(v); i++) v = decodeURIComponent(v);
+      if (/^https?:\/\//i.test(v)) return v;
+    }
+  } catch { /* malformed URL — probe as-is */ }
+  return u;
+}
+
+function parsePriceNumber(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw > 0 ? raw : null;
+  let s = String(raw || '').replace(/[^\d.,]/g, '').trim();
+  if (!s) return null;
+  if (/^\d{1,3}(\.\d{3})+,\d{1,2}$/.test(s)) s = s.replace(/\./g, '').replace(',', '.');
+  else if (/^\d{1,3}(,\d{3})+\.\d{1,2}$/.test(s)) s = s.replace(/,/g, '');
+  else if (/^\d+,\d{1,2}$/.test(s)) s = s.replace(',', '.');
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function parseAvailabilityMarker(raw) {
+  const s = String(raw || '');
+  if (!s) return null;
+  if (/OutOfStock|SoldOut|Discontinued/i.test(s)) return false;
+  if (/InStock|LimitedAvailability|OnlineOnly|PreOrder/i.test(s)) return true;
+  return null;
+}
+
+function readMetaAttribute(html, key, attrName = 'content') {
+  const tags = String(html || '').match(/<(?:meta|link)\b[^>]*>/gi) || [];
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const keyRe = new RegExp(`(?:property|name|itemprop)=["']${escaped}["']`, 'i');
+  const valRe = new RegExp(`${attrName}=["']([^"']+)["']`, 'i');
+  for (const tag of tags) {
+    if (!keyRe.test(tag)) continue;
+    const m = valRe.exec(tag);
+    if (m) return m[1].trim();
+  }
+  return null;
+}
+
+function collectJsonLdOffers(node, out = []) {
+  if (!node || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const item of node) collectJsonLdOffers(item, out);
+    return out;
+  }
+  const types = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
+  if (types.includes('Offer') || types.includes('AggregateOffer')) {
+    if (Array.isArray(node.offers)) {
+      collectJsonLdOffers(node.offers, out);
+    } else {
+      out.push(node);
+    }
+    return out;
+  }
+  if (types.includes('Product') || types.includes('ProductGroup')) {
+    if (node.offers) collectJsonLdOffers(node.offers, out);
+    if (Array.isArray(node.hasVariant)) {
+      for (const v of node.hasVariant) {
+        if (v && v.offers) collectJsonLdOffers(v.offers, out);
+      }
+    }
+  }
+  return out;
+}
+
+function extractHtmlOfferState(html, deal = {}) {
+  const expectedCurrency = deal.currency ? String(deal.currency).trim().toUpperCase() : null;
+  const targetPrice = Number(deal.sale_price);
+  const candidates = [];
+
+  for (const block of jsonLdBlocks(html)) {
+    for (const offer of collectJsonLdOffers(block)) {
+      const specs = Array.isArray(offer.priceSpecification)
+        ? offer.priceSpecification
+        : offer.priceSpecification ? [offer.priceSpecification] : [];
+      const rawCurrency = offer.priceCurrency ?? specs[0]?.priceCurrency ?? null;
+      if (expectedCurrency && rawCurrency && String(rawCurrency).trim().toUpperCase() !== expectedCurrency) {
+        continue;
+      }
+      const price = parsePriceNumber(offer.price ?? offer.lowPrice ?? specs[0]?.price);
+      if (price == null) continue;
+      const available = parseAvailabilityMarker(offer.availability);
+      let compareAt = null;
+      for (const sp of specs) {
+        if (/ListPrice|SRP/i.test(String(sp?.priceType || ''))) {
+          const listVal = parsePriceNumber(sp?.price);
+          if (listVal && listVal > price) compareAt = listVal;
+        }
+      }
+      candidates.push({ price, compareAt, available });
+    }
+  }
+
+  let chosen = null;
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => {
+      const stockDiff = (b.available !== false ? 1 : 0) - (a.available !== false ? 1 : 0);
+      if (stockDiff !== 0) return stockDiff;
+      if (Number.isFinite(targetPrice) && targetPrice > 0) {
+        return Math.abs(a.price - targetPrice) - Math.abs(b.price - targetPrice);
+      }
+      return a.price - b.price;
+    });
+    chosen = candidates[0];
+  } else {
+    const metaCurrency =
+      readMetaAttribute(html, 'product:price:currency') ||
+      readMetaAttribute(html, 'og:price:currency') ||
+      readMetaAttribute(html, 'priceCurrency');
+    if (!expectedCurrency || !metaCurrency || metaCurrency.toUpperCase() === expectedCurrency) {
+      const rawMetaPrice =
+        readMetaAttribute(html, 'product:price:amount') ||
+        readMetaAttribute(html, 'og:price:amount') ||
+        readMetaAttribute(html, 'price');
+      const price = parsePriceNumber(rawMetaPrice);
+      if (price != null) {
+        const rawAvail =
+          readMetaAttribute(html, 'product:availability') ||
+          readMetaAttribute(html, 'og:availability') ||
+          readMetaAttribute(html, 'availability', 'href') ||
+          readMetaAttribute(html, 'availability', 'content');
+        chosen = { price, compareAt: null, available: parseAvailabilityMarker(rawAvail) };
+      }
+    }
+  }
+
+  if (!chosen) return { error: 'no-price' };
+  const pc = extractPageContent(html);
+  return {
+    ok: true,
+    available: chosen.available,
+    price: chosen.price,
+    compareAt: chosen.compareAt,
+    descriptionHtml: pc.descriptionHtml,
+    rating: pc.rating,
+    images: [],
+  };
+}
+
+async function liveHtmlState(deal) {
+  const targetUrl = unwrapTrackerUrl(deal.merchant_url);
+  let u;
+  try {
+    u = new URL(targetUrl);
+  } catch {
+    return { error: 'no-product-url' };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { error: 'no-product-url' };
+
+  const pg = await fetchPageHtml(u.toString());
+  if (pg.status === 404 || pg.status === 410) return { error: 'gone', httpStatus: pg.status };
+  if (pg.status === 403 || pg.status === 429) return { error: 'blocked', blocked: true, httpStatus: pg.status };
+  if (!pg.html) return { error: 'unreachable', httpStatus: pg.status || null };
+
+  const state = extractHtmlOfferState(pg.html, deal);
+  if (state.error) return { error: state.error, httpStatus: pg.status };
+  return state;
+}
+
+const NON_SHOPIFY_SWEEP_CAP = 250;
+
+async function fetchNonShopifyTargets({ baseUrl = BASE, supa = SUPA, fetchFn = fetch, limit = NON_SHOPIFY_SWEEP_CAP } = {}) {
+  const staleFeedAdvIds = new Set();
+  try {
+    const res = await fetchFn(`${baseUrl}/rest/v1/ops_metrics?key=eq.awin_stale_feeds&select=meta`, { headers: supa });
+    if (res.ok) {
+      const rows = await res.json();
+      const meta = rows?.[0]?.meta;
+      for (const id of meta?.advertiserIds || []) staleFeedAdvIds.add(String(id));
+      for (const f of meta?.feeds || []) {
+        if (f?.advertiserId) staleFeedAdvIds.add(String(f.advertiserId));
+      }
+    }
+  } catch { /* best-effort */ }
+
+  const targetIds = [...new Set([...HIGH_EV_LEGACY_ALLOWLIST, ...staleFeedAdvIds])].filter((id) => /^\d+$/.test(id));
+  if (targetIds.length === 0) return { rows: [], staleFeedAdvIds };
+
+  const cap = Math.min(NON_SHOPIFY_SWEEP_CAP, limit > 0 ? limit : NON_SHOPIFY_SWEEP_CAP);
+  const cols = 'product_id,merchant_id,merchant_url,sale_price,original_price,discount_percent,currency,hidden,first_published_at,description_html,rating_source,last_verified,last_verify_outcome';
+  const query = `source=eq.awin&merchant_id=in.(${targetIds.join(',')})&merchant_url=not.is.null&merchant_url=not.like.*%2Fproducts%2F*&select=${cols}&order=last_verified.asc.nullsfirst,product_id.asc`;
+  const r = await fetchFn(`${baseUrl}/rest/v1/deals?${query}`, {
+    headers: { ...supa, Range: `0-${Math.max(0, cap - 1)}` },
+  });
+  if (!r.ok) {
+    console.warn(`[verify] non-Shopify target read failed: HTTP ${r.status}`);
+    return { rows: [], staleFeedAdvIds };
+  }
+  const batch = await r.json();
+  const rows = (Array.isArray(batch) ? batch : [])
+    .filter((d) => !isShopifyProductUrl(d.merchant_url))
+    .slice(0, cap)
+    .map((d) => ({ ...d, _nonShopify: true, probe_url: unwrapTrackerUrl(d.merchant_url) }));
+  return { rows, staleFeedAdvIds };
+}
+
 /**
  * Live state for a deal — IN THE DEAL'S CURRENCY. Multi-market Shopify stores
  * (e.g. kuishi.com) serve GBP on the base path and EUR under the `/de/` market
@@ -246,6 +451,77 @@ function decide(deal, live) {
   return { hide: false, sale: newSale, orig: newOrig, disc: newDisc, outcome: 'ok-live' };
 }
 
+function isZeroDiscountAllowlistRow(deal) {
+  if (!deal) return false;
+  if (Number(deal.discount_percent || 0) !== 0) return false;
+  const mid = deal.merchant_id != null && String(deal.merchant_id).trim() !== ''
+    ? String(deal.merchant_id).trim()
+    : ((/^awin:[A-Z]{2}:adv(\d+):/i.exec(String(deal.product_id || '')))?.[1] ?? null);
+  return Boolean(mid && HIGH_EV_LEGACY_ALLOWLIST.has(mid));
+}
+
+function decideVerifyAction(deal, want, contentFields = {}) {
+  const isHidden = deal.hidden === true;
+  const hasContent = Object.keys(contentFields).length > 0;
+  if (want.hide) {
+    const outcome = want.reason;
+    if (!isHidden) {
+      return { type: 'patch', fields: { hidden: true, ...contentFields }, klass: 'liveness', hasContent, outcome, hiddenInc: 1, reason: want.reason };
+    }
+    if (hasContent) {
+      return { type: 'patch', fields: { ...contentFields }, klass: 'content', hasContent, outcome, okInc: 1 };
+    }
+    if (deal._nonShopify || deal.last_verify_outcome !== outcome) {
+      return { type: 'patch', fields: {}, klass: 'content', hasContent: false, outcome, okInc: 1 };
+    }
+    return { type: 'verified-only', okInc: 1 };
+  }
+
+  if (want.outcome === 'no-discount' && isHidden && (!deal.first_published_at || isZeroDiscountAllowlistRow(deal))) {
+    // Never resurrect never-published rows or expired/revoked-voucher 0% allowlist
+    // rows on a regular-price sweep; track price + last_verified/outcome only.
+    const track = { ...contentFields };
+    if (want.sale > 0 && want.sale !== Number(deal.sale_price)) {
+      track.sale_price = want.sale;
+      if (!(Number(deal.original_price) > want.sale)) track.original_price = want.sale;
+    }
+    if (Object.keys(track).length) {
+      return { type: 'patch', fields: track, klass: 'content', hasContent, outcome: 'no-discount', okInc: 1 };
+    }
+    if (deal._nonShopify || deal.last_verify_outcome !== 'no-discount') {
+      return { type: 'patch', fields: {}, klass: 'content', hasContent: false, outcome: 'no-discount', okInc: 1 };
+    }
+    return { type: 'verified-only', okInc: 1 };
+  }
+
+  const fields = { ...contentFields };
+  const priceChanged = want.sale !== deal.sale_price || want.orig !== deal.original_price || want.disc !== deal.discount_percent;
+  if (priceChanged) {
+    fields.sale_price = want.sale;
+    fields.original_price = want.orig;
+    fields.discount_percent = want.disc;
+  }
+  if (isHidden) {
+    fields.hidden = false;
+  }
+  const outcome = want.outcome || 'ok-live';
+  if (Object.keys(fields).length) {
+    return {
+      type: 'patch',
+      fields,
+      klass: 'liveness',
+      hasContent,
+      outcome,
+      priceUpdatedInc: priceChanged ? 1 : 0,
+      unhiddenInc: isHidden ? 1 : 0,
+    };
+  }
+  if (deal._nonShopify || deal.last_verify_outcome !== outcome) {
+    return { type: 'patch', fields: {}, klass: 'liveness', hasContent: false, outcome };
+  }
+  return { type: 'touch', okInc: 1 };
+}
+
 /** productserve proxy → the original image its `url` param embeds (same logic
  *  as unproxyImage in src/lib/utils/product-details.ts). */
 function unproxy(u) {
@@ -279,9 +555,9 @@ let contentCols = true;
 
 async function fetchDeals() {
   const out = [];
-  const baseCols = 'product_id,merchant_url,sale_price,original_price,discount_percent,currency,hidden,first_published_at';
+  const baseCols = 'product_id,merchant_id,merchant_url,sale_price,original_price,discount_percent,currency,hidden,first_published_at';
   const colSets = [
-    `${baseCols},description_html,gallery,image_url,country,rating_source`,
+    `${baseCols},description_html,gallery,image_url,country,rating_source,last_verify_outcome`,
     `${baseCols},description_html`,
     baseCols,
   ];
@@ -469,15 +745,18 @@ async function persistFetchOutcomes() {
 // ── main ───────────────────────────────────────────────────────────────────────
 function groupByHost(items) {
   const m = new Map();
-  for (const d of items) { const h = hostOf(d.merchant_url); if (!m.has(h)) m.set(h, []); m.get(h).push(d); }
+  for (const d of items) { const h = hostOf(d.probe_url || d.merchant_url); if (!m.has(h)) m.set(h, []); m.get(h).push(d); }
   return m;
 }
 
 if (IS_MAIN) (async () => {
   const t0 = Date.now();
   const deals = await fetchDeals();
-  const byHost = groupByHost(deals);
-  console.log(`[verify] checking ${deals.length} deals across ${byHost.size} shops (apply=${APPLY}, ${DELAY_MS}ms/host, run=${RUN_ID})…`);
+  const nonShopify = await fetchNonShopifyTargets({ limit: LIMIT || NON_SHOPIFY_SWEEP_CAP });
+  const staleFeedAdvIds = nonShopify.staleFeedAdvIds;
+  const allDeals = [...nonShopify.rows, ...deals];
+  const byHost = groupByHost(allDeals);
+  console.log(`[verify] checking ${allDeals.length} deals (${nonShopify.rows.length} non-Shopify stale/allowlist, ${deals.length} Shopify) across ${byHost.size} shops (apply=${APPLY}, ${DELAY_MS}ms/host, run=${RUN_ID})…`);
 
   const reasons = {}, errKinds = {};
   let ok = 0, errors = 0, skippedRows = 0, done = 0, hidden = 0, unhidden = 0, priceUpdated = 0, htmlCaptured = 0, galleriesCaptured = 0, pageCaptured = 0;
@@ -495,9 +774,9 @@ if (IS_MAIN) (async () => {
       }
 
       const deal = list[i];
-      const live = await liveState(deal);
+      const live = deal._nonShopify ? await liveHtmlState(deal) : await liveState(deal);
       done++;
-      if (process.stdout.isTTY && done % 25 === 0) process.stdout.write(`\r[verify] ${done}/${deals.length}…`);
+      if (process.stdout.isTTY && done % 25 === 0) process.stdout.write(`\r[verify] ${done}/${allDeals.length}…`);
       const isHidden = deal.hidden === true;
       if (live.error === 'no-product-url') {
         // No network request was made — skip the pacing sleep entirely.
@@ -534,7 +813,7 @@ if (IS_MAIN) (async () => {
         // one extra paced page fetch; sections/metafields + JSON-LD rating.
         // Skip when a prior page fetch already rated the row but found no
         // extractable description — avoids re-fetching permanently thin pages.
-        if (captureHtml && !rawDescription && !deal.description_html && !deal.rating_source) {
+        if (captureHtml && !rawDescription && !deal.description_html && !deal.rating_source && !deal._nonShopify) {
           const pg = await fetchPageHtml(deal.merchant_url);
           if (pg.status === 403 || pg.status === 429) { noteHost(host, false, pg.status); consec++; }
           if (pg.html) {
@@ -546,6 +825,10 @@ if (IS_MAIN) (async () => {
               contentFields.rating_source = 'merchant-jsonld';
             }
           }
+        } else if (contentCols && live.rating && live.rating.value != null && !deal.rating_source) {
+          contentFields.rating_value = live.rating.value;
+          if (live.rating.count != null) contentFields.rating_count = live.rating.count;
+          contentFields.rating_source = 'merchant-jsonld';
         }
         if (captureHtml && rawDescription) {
           const reduced = reduceMerchantHtml(rawDescription);
@@ -562,66 +845,22 @@ if (IS_MAIN) (async () => {
         if (contentFields.gallery) galleriesCaptured++;
 
         const want = decide(deal, live);
-        if (want.hide) {
-          const outcome = want.reason; // 'out-of-stock' (no-discount publishes since the 2026-08-02 policy)
-          if (!isHidden) {
-            // Visibility change = liveness; carry the captured content along.
-            queuePatch(deal.product_id, { hidden: true, ...contentFields }, 'liveness', hasContent, outcome);
-            hidden++;
-            reasons[want.reason] = (reasons[want.reason] || 0) + 1;
-          } else {
-            // Stays hidden (sold out). Content-class writes only — a patch on a
-            // hidden row must never bump last_updated / resurrect under M2.
-            if (hasContent) {
-              queuePatch(deal.product_id, { ...contentFields }, 'content', hasContent, outcome);
-              ok++;
-            } else {
-              ok++;
-              queueVerifiedOnly(deal.product_id);
-            }
-          }
-        } else if (want.outcome === 'no-discount' && isHidden && !deal.first_published_at) {
-          // Owner scope decision (2026-08-02, option 2): the regular-price
-          // policy covers only rows the site has PUBLISHED before. A row that
-          // never earned a first publication stays hidden-until-proven — we
-          // only track its live price (content-class: never bumps
-          // last_updated, never resurrects under M2).
-          const track = { ...contentFields };
-          if (want.sale > 0 && want.sale !== Number(deal.sale_price)) {
-            track.sale_price = want.sale;
-            if (!(Number(deal.original_price) > want.sale)) track.original_price = want.sale;
-          }
-          if (Object.keys(track).length) {
-            queuePatch(deal.product_id, track, 'content', hasContent, 'no-discount');
-            ok++;
-          } else {
-            ok++;
-            queueVerifiedOnly(deal.product_id);
-          }
-        } else {
-          const fields = { ...contentFields };
-          const priceChanged = want.sale !== deal.sale_price || want.orig !== deal.original_price || want.disc !== deal.discount_percent;
-          if (priceChanged) {
-            fields.sale_price = want.sale;
-            fields.original_price = want.orig;
-            fields.discount_percent = want.disc;
-            priceUpdated++;
-            if (samples.length < 8) samples.push(`${deal.product_id}: ${deal.sale_price} -> ${want.sale} (-${want.disc}%)`);
-          }
-          if (isHidden) {
-            fields.hidden = false;
-            unhidden++;
-          }
-          if (Object.keys(fields).length) {
-            // Verified alive: price/visibility changes are liveness; a purely
-            // content-bearing patch on a VISIBLE verified-alive row is also
-            // liveness (the fetch itself proved availability). Outcome keeps
-            // the no-discount cohort identifiable for promotion/eligibility.
-            queuePatch(deal.product_id, fields, 'liveness', hasContent, want.outcome || 'ok-live');
-          } else {
-            ok++;
-            queueTouch(deal.product_id);
-          }
+        const action = decideVerifyAction(deal, want, contentFields);
+        if (action.hiddenInc) hidden += action.hiddenInc;
+        if (action.reason) reasons[action.reason] = (reasons[action.reason] || 0) + 1;
+        if (action.okInc) ok += action.okInc;
+        if (action.priceUpdatedInc) {
+          priceUpdated += action.priceUpdatedInc;
+          if (samples.length < 8) samples.push(`${deal.product_id}: ${deal.sale_price} -> ${want.sale} (-${want.disc}%)`);
+        }
+        if (action.unhiddenInc) unhidden += action.unhiddenInc;
+
+        if (action.type === 'patch') {
+          queuePatch(deal.product_id, action.fields, action.klass, action.hasContent, action.outcome);
+        } else if (action.type === 'verified-only') {
+          queueVerifiedOnly(deal.product_id);
+        } else if (action.type === 'touch') {
+          queueTouch(deal.product_id);
         }
       }
       await sleep(DELAY_MS);
@@ -662,6 +901,19 @@ if (IS_MAIN) (async () => {
   console.log(`[verify] flushing final patches and touches...`);
   await writePromise.then(() => Promise.all([flushPatches(), flushTouches()]));
   await persistFetchOutcomes();
+  try {
+    const pm = await matchAndUnlockAllowlistDeals({
+      supabaseUrl: BASE,
+      serviceRoleKey: KEY,
+      allowlistIds: HIGH_EV_LEGACY_ALLOWLIST,
+      staleFeedAdvIds,
+      now: new Date(),
+      dryRun: false,
+    });
+    console.log(`[verify] promo-match: checked=${pm.checked} matched=${pm.matched} unlocked=${pm.unlocked} skippedStale=${pm.skippedStale} rehidden=${pm.rehidden}`);
+  } catch (e) {
+    console.warn(`[verify] promo-match failed (non-fatal): ${e.message}`);
+  }
   // Pinned grammar [EC-11] — committed vs attempted, not just attempted.
   console.log(`[verify] patches committed=${patchesCommitted} attempted=${patchesAttempted}`);
   console.log(`[verify] applied changes and confirmed unchanged.`);
@@ -676,7 +928,22 @@ if (IS_MAIN) (async () => {
 })().catch((e) => { console.error('\n[verify] FAILED:', e.message); process.exit(1); });
 
 // Pure helpers exported for tests (the main loop is gated on require.main).
-module.exports = { patchBody, mergeGallery, normalizeImages, decide, pickVariant, unproxy, _test: { flushPatches, queuePatch, pending: () => pendingPatches } };
+module.exports = {
+  patchBody,
+  mergeGallery,
+  normalizeImages,
+  decide,
+  isZeroDiscountAllowlistRow,
+  decideVerifyAction,
+  pickVariant,
+  unproxy,
+  unwrapTrackerUrl,
+  isShopifyProductUrl,
+  parsePriceNumber,
+  extractHtmlOfferState,
+  fetchNonShopifyTargets,
+  _test: { flushPatches, queuePatch, pending: () => pendingPatches },
+};
 
 // ── tiny .env.local loader ─────────────────────────────────────────────────────
 function loadEnvLocal() {

@@ -13,6 +13,8 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { repairMojibake } = require('./lib/text-encoding.cjs');
+const { matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
 
 const IS_MAIN = require.main === module;
 
@@ -90,30 +92,33 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
 
   const rawCode = raw.voucher?.code ?? raw.voucherCode ?? null;
   const code = rawCode ? String(rawCode).trim() : null;
-  const title = String(raw.title || '').trim();
+  const title = repairMojibake(String(raw.title || '')).trim();
   if (!title) return null;
 
-  const fullText = `${title} ${raw.description || ''}`;
+  const repairedDesc = raw.description ? repairMojibake(String(raw.description)) : null;
+  const fullText = `${title} ${repairedDesc || ''}`;
   const inferred = inferDiscount(fullText);
   const inferredMinSpend = inferMinSpend(fullText);
   const endsAt = raw.endDate || raw.endsAt || null;
   const isExpired = endsAt ? Date.parse(endsAt) < Date.parse(nowIso) : false;
-  const advName = raw.advertiser?.name ?? raw.advertiserName ?? null;
+  const advNameRaw = raw.advertiser?.name ?? raw.advertiserName ?? null;
+  const advertiserName = advNameRaw ? repairMojibake(String(advNameRaw)).trim() : null;
+  const terms = cleanTerms(raw.terms ? repairMojibake(String(raw.terms)) : null);
 
   return {
     promotion_id: promotionId,
     advertiser_id: advertiserId,
-    advertiser_name: advName ? String(advName).trim() : null,
+    advertiser_name: advertiserName,
     code,
     title,
-    description: raw.description ? String(raw.description).slice(0, 2000) : null,
+    description: repairedDesc ? repairedDesc.slice(0, 2000) : null,
     discount_type: raw.discountType || inferred.type,
     discount_value: raw.discountValue ?? inferred.value,
     min_spend: raw.minSpend != null ? Number(raw.minSpend) : inferredMinSpend,
     currency: 'EUR',
     attributable: Boolean(raw.voucher?.exclusive || raw.voucher?.attributable || raw.exclusive),
     deeplink: raw.urlTracking || raw.url || null,
-    terms: cleanTerms(raw.terms),
+    terms,
     starts_at: raw.startDate || raw.startsAt || null,
     ends_at: endsAt,
     status: isExpired ? 'expired' : 'active',
@@ -278,6 +283,14 @@ async function main() {
     });
     if (!res.ok) throw new Error(`promotions upsert failed: HTTP ${res.status} ${await res.text()}`);
   }
+
+  const pm = await matchAndUnlockAllowlistDeals({
+    supabaseUrl: supaUrl,
+    serviceRoleKey: srk,
+    now: new Date(nowIso),
+    dryRun: false,
+  });
+  console.log(`[promotions] promo-match: checked=${pm.checked} matched=${pm.matched} unlocked=${pm.unlocked} skippedStale=${pm.skippedStale} rehidden=${pm.rehidden}`);
 }
 
 if (IS_MAIN) {

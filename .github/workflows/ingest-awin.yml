@@ -60,9 +60,12 @@ jobs:
           node-version: '22'
 
       # The script is dependency-free (Node built-ins + Supabase REST), so no install step.
+      # When --upsert is active, ingest-awin.cjs also records awin_stale_feeds and
+      # runs promo-match allowlist unlocks/re-hides before snapshot & IndexNow steps.
       - name: Run AWIN ingestion
         env:
           AWIN_FEED_URL: ${{ secrets.AWIN_FEED_URL }}
+          AWIN_PUBLISHER_ID: '2951525'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |

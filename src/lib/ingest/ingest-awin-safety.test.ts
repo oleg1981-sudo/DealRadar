@@ -6,7 +6,13 @@ const {
   runFeedListFeeds,
   fetchExistingPrices,
   normalizeRow,
+  isExpiredMhd,
+  applyMerchantCapsAndSlices,
+  capSub25Rows,
+  shouldHideNewDeal,
+  extractStaleFeeds,
   HIGH_EV_LEGACY_ALLOWLIST,
+  HIGH_EV_ALLOWLIST_CAPS,
 } = require('../../../scripts/ingest-awin.cjs');
 const { FillRates } = require('../../../scripts/lib/feed-attrs.cjs');
 
@@ -155,5 +161,175 @@ describe('ingest-awin safety & allowlist gates', () => {
     expect(hero).not.toBeNull();
     expect(hero.original_price).toBe(349);
     expect(hero.discount_percent).toBe(0);
+  });
+
+  it('enforces bounded 200-row slices for Hawesko (#14179) & Reifen.com (#7605), GSMnet <= 500, and sub-€25 <= 250/merchant', () => {
+    expect(HIGH_EV_LEGACY_ALLOWLIST.has('14179')).toBe(true);
+    expect(HIGH_EV_LEGACY_ALLOWLIST.has('7605')).toBe(true);
+    expect(HIGH_EV_ALLOWLIST_CAPS['14179']).toEqual({ cap: 200, minPrice: 80 });
+    expect(HIGH_EV_ALLOWLIST_CAPS['7605']).toEqual({ cap: 200, minPrice: 80 });
+
+    const haweskoRows = Array.from({ length: 260 }, (_, i) => ({
+      product_id: `awin:h-${i}`,
+      merchant_id: '14179',
+      sale_price: 80 + i,
+      discount_percent: 0,
+    }));
+    const reifenRows = Array.from({ length: 250 }, (_, i) => ({
+      product_id: `awin:r-${i}`,
+      merchant_id: '7605',
+      sale_price: i < 20 ? 50 : 85 + i, // 20 items < 80 EUR should be excluded
+      discount_percent: 0,
+    }));
+    const gsmRows = Array.from({ length: 650 }, (_, i) => ({
+      product_id: `awin:g-${i}`,
+      merchant_id: '127701',
+      sale_price: i < 550 ? 45 : 10,
+      discount_percent: 25,
+    }));
+    const cheapOther = Array.from({ length: 320 }, (_, i) => ({
+      product_id: `awin:o-${i}`,
+      merchant_id: '99999',
+      sale_price: 15,
+      discount_percent: 10 + (i % 40),
+    }));
+
+    const capped = applyMerchantCapsAndSlices([...haweskoRows, ...reifenRows, ...gsmRows, ...cheapOther]);
+    const hOut = capped.filter((r: { merchant_id: string }) => r.merchant_id === '14179');
+    const rOut = capped.filter((r: { merchant_id: string }) => r.merchant_id === '7605');
+    const gOut = capped.filter((r: { merchant_id: string }) => r.merchant_id === '127701');
+    const oOut = capped.filter((r: { merchant_id: string }) => r.merchant_id === '99999');
+
+    expect(hOut).toHaveLength(200);
+    expect(Math.min(...hOut.map((r: { sale_price: number }) => r.sale_price))).toBeGreaterThanOrEqual(80);
+    expect(hOut[0].sale_price).toBe(339); // sorted desc by sale_price
+
+    expect(rOut).toHaveLength(200);
+    expect(Math.min(...rOut.map((r: { sale_price: number }) => r.sale_price))).toBeGreaterThanOrEqual(80);
+
+    expect(gOut).toHaveLength(500);
+    expect(oOut).toHaveLength(250);
+
+    // Enhanced Google feed sub-25 cap
+    const enhancedSub25 = capSub25Rows(cheapOther);
+    expect(enhancedSub25).toHaveLength(250);
+  });
+
+  it('rejects expired MHD rows in normalizeRow and runFeedListFeeds, and tracks stale feeds (> 14d)', async () => {
+    const now = new Date('2026-12-17T00:00:00Z');
+    expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 11/2026', now)).toBe(true);
+    expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 03-2026', now)).toBe(true);
+    expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 12/2026', now)).toBe(false);
+    expect(isExpiredMhd('1 kg Lecker Pet Snack MHD 02/2027', now)).toBe(false);
+
+    const expiredLegacy = normalizeRow(
+      makeLookup({
+        in_stock: '1',
+        currency: 'EUR',
+        aw_product_id: 'mhd-old',
+        aw_deep_link: 'https://www.awin1.com/cread.php?id=mhd',
+        product_name: 'Futter Snack MHD 11/2026',
+        merchant_name: 'Lyra Pet',
+        merchant_id: '102589',
+        search_price: '9.99',
+        rrp_price: '19.99',
+        description: 'Snack.',
+      }),
+      null,
+      { now },
+    );
+    expect(expiredLegacy).toBeNull();
+
+    const staleFeeds = extractStaleFeeds(
+      [
+        {
+          'Feed ID': 'F3',
+          'Advertiser ID': '44051',
+          'Advertiser Name': 'XPPen DE',
+          'Datafeed Format': 'Awin',
+          'Last Imported': '2026-11-25 10:00:00',
+        },
+        {
+          'Feed ID': 'F2',
+          'Advertiser ID': '19810',
+          'Advertiser Name': 'SharkNinja DE',
+          'Datafeed Format': 'Awin',
+          'Last Imported': '2026-12-16 10:00:00',
+        },
+      ],
+      now,
+      14,
+    );
+    expect(staleFeeds).toHaveLength(1);
+    expect(staleFeeds[0].advertiserId).toBe('44051');
+    expect(staleFeeds[0].ageDays).toBeGreaterThan(14);
+
+    // runFeedListFeeds also filters expired MHD rows and returns staleFeedAdvIds
+    const feedListCsv = [
+      'Feed ID,Advertiser ID,Advertiser Name,Membership Status,Language,Primary Region,Datafeed Format,Last Imported,URL',
+      'F1,44051,XPPen DE,active,German,DE,Awin,2026-11-25 10:00:00,https://feeds.example.com/xppen.csv.gz',
+    ].join('\n');
+    const legacyHeader = [
+      'aw_deep_link', 'product_name', 'aw_product_id', 'merchant_product_id', 'merchant_image_url',
+      'description', 'product_short_description', 'merchant_category', 'search_price', 'merchant_name',
+      'merchant_id', 'category_name', 'aw_image_url', 'currency', 'delivery_cost', 'merchant_deep_link',
+      'brand_name', 'rrp_price', 'product_price_old', 'delivery_time', 'in_stock',
+    ];
+    const mhdRow = [
+      'https://www.awin1.com/cread.php?id=mhd1', 'Snack MHD 10/2026', 'mhd-1', 'MHD1',
+      'https://img.example.com/m.jpg', 'Expired snack.', '', 'Pets', '12.99', 'Lyra Pet',
+      '44051', 'Pets', 'https://img.example.com/m.jpg', 'EUR', '0', 'https://shop.de/m1',
+      'Lyra', '19.99', '', '2 days', '1',
+    ];
+    const validRow = [
+      'https://www.awin1.com/cread.php?id=xp1', 'XPPen Artist 13.3 Pro', 'xp-1', 'XP1',
+      'https://img.example.com/xp.jpg', 'Drawing tablet display.', '', 'Tablets', '249.00', 'XPPen DE',
+      '44051', 'Monitors', 'https://img.example.com/xp.jpg', 'EUR', '0', 'https://storexppen.de/p',
+      'XPPen', '', '', '2 days', '1',
+    ];
+
+    const res = await runFeedListFeeds(
+      { byCategory: new Map(), byMerchant: new Map(), fillRates: new FillRates() },
+      {
+        feedUrl: 'https://productdata.awin.com/datafeed/download/apikey/deadbeef0123456789abcdef/cid/98',
+        now,
+        fetchTextFn: async () => feedListCsv,
+        ingestFn: async (_url: string, onHeader: (h: string[]) => void, onRow: (r: string[]) => void) => {
+          onHeader(legacyHeader);
+          onRow(mhdRow);
+          onRow(validRow);
+        },
+      },
+    );
+    expect(res.staleFeedAdvIds.has('44051')).toBe(true);
+    expect(res.rows.map((r: { product_id: string }) => r.product_id)).toEqual(['awin:xp-1']);
+
+    // Regression: shouldHideNewDeal hides brand-new discounted rows from stale (>14d) feeds,
+    // while fresh-feed discounted rows remain un-hidden.
+    const staleSet = new Set(['44051']);
+    expect(
+      shouldHideNewDeal(
+        { product_id: 'awin:DE:adv44051:xp-disc', merchant_id: '44051', discount_percent: 25 },
+        staleSet,
+      ),
+    ).toBe(true);
+    expect(
+      shouldHideNewDeal(
+        { product_id: 'awin:DE:adv44051:xp-disc-no-mid', merchant_id: null, discount_percent: 30 },
+        staleSet,
+      ),
+    ).toBe(true);
+    expect(
+      shouldHideNewDeal(
+        { product_id: 'awin:DE:adv19810:shark-disc', merchant_id: '19810', discount_percent: 25 },
+        staleSet,
+      ),
+    ).toBe(false);
+    expect(
+      shouldHideNewDeal(
+        { product_id: 'awin:DE:adv19810:shark-zero', merchant_id: '19810', discount_percent: 0 },
+        staleSet,
+      ),
+    ).toBe(true);
   });
 });

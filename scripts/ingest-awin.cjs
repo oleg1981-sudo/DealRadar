@@ -31,10 +31,15 @@ const { makeAttrCollector, FillRates } = require('./lib/feed-attrs.cjs');
 const { normalizeBrand } = require('./lib/brand-normalize.cjs');
 const { repairMojibake } = require('./lib/text-encoding.cjs');
 const { classifyCategory, advertiserCategory, nameOverrideCategory } = require('./lib/awin-category.cjs');
+const { HIGH_EV_ALLOWLIST_CAPS, HIGH_EV_LEGACY_ALLOWLIST, matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
+const { feedAgeDays } = require('./lib/coverage.cjs');
 
 const IS_MAIN = require.main === module;
-const HIGH_EV_LEGACY_ALLOWLIST = new Set(['19810', '44051', '125816', '128051']);
 const HIGH_EV_ZERO_CAP = 500;
+const GSMNET_ADVERTISER_ID = '127701';
+const GSMNET_ROW_CAP = 500;
+const SUB25_MERCHANT_CAP = 250;
+const STALE_FEED_DAYS = 14;
 
 // ── args & env ───────────────────────────────────────────────────────────────
 const args = process.argv.slice(2);
@@ -168,11 +173,154 @@ function reportUncategorised({ failRatio = 0.5, minRows = 3 } = {}) {
   return failed;
 }
 
+// ── expired MHD + per-merchant caps/slices (shared by feed-list & cid paths) ──
+const MHD_RE = /\bmhd[:\- /.\s]*(\d{1,2})[- /.\s]*(20\d{2})\b/ig;
+
+function isExpiredMhd(productName, now = new Date()) {
+  const text = String(productName || '');
+  if (!text) return false;
+  MHD_RE.lastIndex = 0;
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const curYear = nowDate.getUTCFullYear();
+  const curMonth = nowDate.getUTCMonth() + 1;
+  let m;
+  while ((m = MHD_RE.exec(text)) !== null) {
+    const month = parseInt(m[1], 10);
+    const year = parseInt(m[2], 10);
+    if (month >= 1 && month <= 12) {
+      if (year < curYear || (year === curYear && month < curMonth)) return true;
+    }
+  }
+  return false;
+}
+
+function rowMerchantId(r) {
+  if (r && r.merchant_id != null && String(r.merchant_id).trim() !== '') return String(r.merchant_id).trim();
+  const m = /^awin:[A-Z]{2}:adv(\d+):/.exec(String(r?.product_id || ''));
+  return m ? m[1] : '(unknown)';
+}
+
+function capSub25Rows(rows, cap = SUB25_MERCHANT_CAP) {
+  const byAdv = new Map();
+  for (const r of rows || []) {
+    const mid = rowMerchantId(r);
+    if (!byAdv.has(mid)) byAdv.set(mid, []);
+    byAdv.get(mid).push(r);
+  }
+  const out = [];
+  for (const list of byAdv.values()) {
+    const ge25 = [];
+    const lt25 = [];
+    for (const r of list) {
+      if (Number(r.sale_price) < 25) lt25.push(r);
+      else ge25.push(r);
+    }
+    lt25.sort((a, b) =>
+      (Number(b.discount_percent) - Number(a.discount_percent)) ||
+      (Number(b.sale_price) - Number(a.sale_price)) ||
+      String(a.product_id).localeCompare(String(b.product_id)));
+    out.push(...ge25, ...lt25.slice(0, cap));
+  }
+  return out;
+}
+
+function applyMerchantCapsAndSlices(rows, { legacyFeedCap = 0 } = {}) {
+  const byAdv = new Map();
+  for (const r of rows || []) {
+    const mid = rowMerchantId(r);
+    if (!byAdv.has(mid)) byAdv.set(mid, []);
+    byAdv.get(mid).push(r);
+  }
+
+  const out = [];
+  for (const [mid, list] of byAdv.entries()) {
+    const ge25Disc = [];
+    const lt25Disc = [];
+    const zeroDisc = [];
+
+    for (const r of list) {
+      if (Number(r.discount_percent) > 0) {
+        if (Number(r.sale_price) < 25) lt25Disc.push(r);
+        else ge25Disc.push(r);
+      } else {
+        zeroDisc.push(r);
+      }
+    }
+
+    lt25Disc.sort((a, b) =>
+      (Number(b.discount_percent) - Number(a.discount_percent)) ||
+      (Number(b.sale_price) - Number(a.sale_price)) ||
+      String(a.product_id).localeCompare(String(b.product_id)));
+    let discounted = [...ge25Disc, ...lt25Disc.slice(0, SUB25_MERCHANT_CAP)];
+
+    if (mid === GSMNET_ADVERTISER_ID) {
+      discounted.sort((a, b) =>
+        ((Number(b.sale_price) >= 25 ? 1 : 0) - (Number(a.sale_price) >= 25 ? 1 : 0)) ||
+        (Number(b.discount_percent) - Number(a.discount_percent)) ||
+        (Number(b.sale_price) - Number(a.sale_price)) ||
+        String(a.product_id).localeCompare(String(b.product_id)));
+      discounted = discounted.slice(0, GSMNET_ROW_CAP);
+    }
+
+    let allowlistedZero = [];
+    const capCfg = HIGH_EV_ALLOWLIST_CAPS[mid];
+    if (capCfg) {
+      allowlistedZero = zeroDisc
+        .filter((r) => Number(r.sale_price) >= capCfg.minPrice)
+        .sort((a, b) =>
+          (Number(b.sale_price) - Number(a.sale_price)) ||
+          String(a.product_id).localeCompare(String(b.product_id)))
+        .slice(0, capCfg.cap);
+    }
+
+    out.push(...discounted, ...allowlistedZero);
+  }
+
+  if (legacyFeedCap && out.length > legacyFeedCap) {
+    return [...out]
+      .sort((a, b) =>
+        (Number(b.discount_percent) - Number(a.discount_percent)) ||
+        (Number(b.sale_price) - Number(a.sale_price)))
+      .slice(0, legacyFeedCap);
+  }
+  return out;
+}
+
+function shouldHideNewDeal(deal, staleFeedAdvIds = new Set()) {
+  if (!deal) return false;
+  if (Number(deal.discount_percent) <= 0) return true;
+  const staleSet = staleFeedAdvIds instanceof Set
+    ? staleFeedAdvIds
+    : new Set((staleFeedAdvIds || []).map(String));
+  const mid = rowMerchantId(deal);
+  return Boolean(mid && staleSet.has(mid));
+}
+
+function extractStaleFeeds(selectedFeeds, now = new Date(), staleDays = STALE_FEED_DAYS) {
+  const staleFeeds = [];
+  for (const f of selectedFeeds || []) {
+    const ageDays = feedAgeDays(f['Last Imported'], now);
+    if (ageDays !== null && ageDays > staleDays) {
+      staleFeeds.push({
+        feedId: String(f['Feed ID'] || ''),
+        advertiserId: String(f['Advertiser ID'] || ''),
+        advertiserName: String(f['Advertiser Name'] || ''),
+        format: String(f['Datafeed Format'] || ''),
+        lastImported: String(f['Last Imported'] || ''),
+        ageDays,
+      });
+    }
+  }
+  return staleFeeds;
+}
+
 // ── normalise one CSV row → a `deals` table row (snake_case), or null to skip ──
 const num = (v) => { v = (v || '').trim(); if (!v) return null; const f = parseFloat(v); return Number.isFinite(f) ? f : null; };
-function normalizeRow(g, collectAttrs, { allowZeroDiscount = false } = {}) {
+function normalizeRow(g, collectAttrs, { allowZeroDiscount = false, minZeroDiscountPrice = 80, now = new Date() } = {}) {
   if (g('in_stock').trim() !== '1') return null;            // only buyable items
-  if (isPrescriptionOnly(g('product_name'), g('description'))) return null; // Rx not advertisable
+  const productName = g('product_name').trim();
+  if (isExpiredMhd(productName, now)) return null;           // drop expired MHD offers
+  if (isPrescriptionOnly(productName, g('description'))) return null; // Rx not advertisable
   const currency = (g('currency') || 'EUR').trim().toUpperCase();
   if (!ALLOWED_CURRENCIES.has(currency)) return null;       // keep the market's currency only
 
@@ -186,7 +334,7 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false } = {}) {
     ? 'uvp'
     : ((oldPrice !== null && oldPrice > sale) ? 'merchant_previous' : null);
   if (sale === null || sale <= 0) return null;
-  const allowZero = allowZeroDiscount && rawOriginal === null && sale >= 80;
+  const allowZero = allowZeroDiscount && rawOriginal === null && sale >= minZeroDiscountPrice;
   const original = allowZero ? sale : rawOriginal;
   if (original === null) return null;
   const discountPercent = allowZero ? 0 : Math.round(((original - sale) / original) * 100);
@@ -373,7 +521,7 @@ const LEGACY_FID_COLUMNS = [
  * feed list is unreachable or the api key can't be derived — the combined cid
  * ingest must never fail because of this.
  */
-async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fetchText, ingestFn = ingest } = {}) {
+async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fetchText, ingestFn = ingest, now = new Date() } = {}) {
   const key = (feedUrl.match(/\/apikey\/([0-9a-f]+)/i) || [])[1];
   if (!key) { console.log('[awin] feed-list pass: cannot derive feed api key from AWIN_FEED_URL — skipped'); return null; }
   const listUrl = `https://ui.awin.com/productdata-darwin-download/publisher/${PUBLISHER_ID}/${key}/1/feedList`;
@@ -391,6 +539,8 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
   // legacy feed was 2 months stale when v2 shipped).
   const selected = activeLang.filter((f) =>
     f['Datafeed Format'] === 'Google' ? !!f['URL'] : !googleAdv.has(f['Advertiser ID']));
+  const staleFeeds = extractStaleFeeds(selected, now, STALE_FEED_DAYS);
+  const staleFeedAdvIds = new Set(staleFeeds.map((s) => s.advertiserId));
   // Only successfully ingested per-fid advertisers exclude the combined cid pass.
   const advertiserIds = new Set();
 
@@ -419,6 +569,7 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
     const advId2 = f['Advertiser ID'];
     let scanned2 = 0, kept2 = 0;
     const feedRows2 = []; // legacy rows buffer per feed (capped below)
+    const feedEnhanced2 = [];
     try {
       await ingestFn(url,
         (header) => {
@@ -434,16 +585,19 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
           const g = (k) => repairMojibake(idx2[k] !== undefined ? (cols[idx2[k]] ?? '') : '');
           if (isGoogle) {
             const row = normalizeEnhancedRow(g, { ...ctx, collectAttrs: collect2 });
-            if (!row) return;
+            if (!row || isExpiredMhd(row.product_name, now)) return;
             kept2++;
             if (fillRates) fillRates.row(advId2);
-            enhancedRows.push(row);
-            counters.byCategory.set(row.category, (counters.byCategory.get(row.category) || 0) + 1);
-            counters.byMerchant.set(row.shop_name, (counters.byMerchant.get(row.shop_name) || 0) + 1);
+            feedEnhanced2.push(row);
           } else {
             const mid = g('merchant_id').trim() || f['Advertiser ID'];
             legacyScannedById.set(mid, (legacyScannedById.get(mid) || 0) + 1);
-            const row = normalizeRow(g, collect2, { allowZeroDiscount: HIGH_EV_LEGACY_ALLOWLIST.has(String(mid)) });
+            const capCfg = HIGH_EV_ALLOWLIST_CAPS[String(mid)];
+            const row = normalizeRow(g, collect2, {
+              allowZeroDiscount: Boolean(capCfg),
+              minZeroDiscountPrice: capCfg ? capCfg.minPrice : 80,
+              now,
+            });
             if (!row) return;
             kept2++;
             if (fillRates) fillRates.row(advId2);
@@ -451,33 +605,30 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
             feedRows2.push(row);
           }
         });
-      let taken = feedRows2;
-      if (!isGoogle) {
-        const discounted = [];
-        const allowlistedZero = [];
-        for (const r of feedRows2) {
-          if (r.discount_percent > 0) discounted.push(r);
-          else if (allowlistedZero.length < HIGH_EV_ZERO_CAP) allowlistedZero.push(r);
+      let taken = [];
+      if (isGoogle) {
+        taken = capSub25Rows(feedEnhanced2, SUB25_MERCHANT_CAP);
+        for (const row of taken) {
+          enhancedRows.push(row);
+          counters.byCategory.set(row.category, (counters.byCategory.get(row.category) || 0) + 1);
+          counters.byMerchant.set(row.shop_name, (counters.byMerchant.get(row.shop_name) || 0) + 1);
         }
-        taken = [...discounted, ...allowlistedZero];
-        if (LEGACY_FEED_CAP && taken.length > LEGACY_FEED_CAP) {
-          // Highest discounts win the cap — the deal-site lens on a mega-feed.
-          taken = [...taken].sort((a, b) => b.discount_percent - a.discount_percent).slice(0, LEGACY_FEED_CAP);
+      } else {
+        taken = applyMerchantCapsAndSlices(feedRows2, { legacyFeedCap: LEGACY_FEED_CAP });
+        for (const row of taken) {
+          rows.push(row);
+          counters.byCategory.set(row.category, (counters.byCategory.get(row.category) || 0) + 1);
+          counters.byMerchant.set(row.shop_name, (counters.byMerchant.get(row.shop_name) || 0) + 1);
         }
       }
       advertiserIds.add(f['Advertiser ID']);
-      for (const row of taken) {
-        rows.push(row);
-        counters.byCategory.set(row.category, (counters.byCategory.get(row.category) || 0) + 1);
-        counters.byMerchant.set(row.shop_name, (counters.byMerchant.get(row.shop_name) || 0) + 1);
-      }
       perFeed.push({ feed: f['Feed ID'], advertiser: f['Advertiser Name'], format: f['Datafeed Format'], scanned: scanned2, kept: kept2, taken: taken.length });
     } catch (e) {
       // Per-feed isolation: one advertiser's broken feed must not sink the rest.
       perFeed.push({ feed: f['Feed ID'], advertiser: f['Advertiser Name'], format: f['Datafeed Format'], scanned: scanned2, kept: kept2, error: e.message });
     }
   }
-  return { rows, enhancedRows, advertiserIds, unmapped, perFeed, legacyScannedById };
+  return { rows, enhancedRows, advertiserIds, unmapped, perFeed, legacyScannedById, staleFeeds, staleFeedAdvIds };
 }
 
 /**
@@ -583,10 +734,10 @@ async function main() {
   let scanned = 0, kept = 0, upserted = 0;
   const byCategory = new Map(), byMerchant = new Map();
   const legacyScannedById = new Map(); // merchant_id → rows seen in the cid feed (pre-gate)
-  const cidAllowlistZeroCounts = new Map();
   const samples = [];
   let batch = [];
   const t0 = Date.now();
+  const runNow = new Date();
 
   async function flush() {
     if (!DO_UPSERT || batch.length === 0) { batch = []; return; }
@@ -615,22 +766,15 @@ async function main() {
       // non-deals) from "absent from the feed entirely" (a genuine gap).
       const scanMid = g('merchant_id').trim();
       if (scanMid) legacyScannedById.set(scanMid, (legacyScannedById.get(scanMid) || 0) + 1);
-      const allowZeroCid = HIGH_EV_LEGACY_ALLOWLIST.has(scanMid) && (cidAllowlistZeroCounts.get(scanMid) || 0) < HIGH_EV_ZERO_CAP;
-      const deal = normalizeRow(g, mainCollect, { allowZeroDiscount: allowZeroCid });
+      const capCfg = HIGH_EV_ALLOWLIST_CAPS[scanMid];
+      const deal = normalizeRow(g, mainCollect, {
+        allowZeroDiscount: Boolean(capCfg),
+        minZeroDiscountPrice: capCfg ? capCfg.minPrice : 80,
+        now: runNow,
+      });
       if (!deal) return;
-      if (deal.discount_percent <= 0 && scanMid) {
-        cidAllowlistZeroCounts.set(scanMid, (cidAllowlistZeroCounts.get(scanMid) || 0) + 1);
-      }
       kept++;
       fillRates.row('cid');
-      byCategory.set(deal.category, (byCategory.get(deal.category) || 0) + 1);
-      byMerchant.set(deal.shop_name, (byMerchant.get(deal.shop_name) || 0) + 1);
-      if (samples.length < 8) samples.push({
-        name: deal.product_name.slice(0, 42), price: deal.sale_price, was: deal.original_price,
-        pct: deal.discount_percent, cur: deal.currency, cat: deal.category, shop: deal.shop_name,
-      });
-      // NOTE: synchronous push; we collect into batches and flush between records
-      // is not possible here (onRow is sync), so buffer and flush after parsing.
       batch.push(deal);
       if (LIMIT && kept >= LIMIT) capped = true;
     },
@@ -642,19 +786,29 @@ async function main() {
   // Skipped on --limit smoke runs; a failure here never sinks the legacy pass.
   let feedListPass = null;
   if (ENHANCED && !LIMIT) {
-    try { feedListPass = await runFeedListFeeds({ byCategory, byMerchant, fillRates }); }
+    try { feedListPass = await runFeedListFeeds({ byCategory, byMerchant, fillRates }, { now: runNow }); }
     catch (e) { console.error('::error::[awin] feed-list pass FAILED (cid ingest unaffected):', e.message); }
   }
   let excludedLegacy = 0;
+  if (feedListPass && feedListPass.advertiserIds.size) {
+    // Advertisers consumed per-fid (both formats) are dropped from the cid
+    // pass so the two acquisition paths never double-publish one advertiser.
+    const before = legacyRows.length;
+    legacyRows = legacyRows.filter((r) => !feedListPass.advertiserIds.has(String(r.merchant_id || '')));
+    excludedLegacy = before - legacyRows.length;
+  }
+  // Apply consistent per-merchant caps & high-EV slices on the cid pass too.
+  legacyRows = applyMerchantCapsAndSlices(legacyRows);
+  for (const deal of legacyRows) {
+    byCategory.set(deal.category, (byCategory.get(deal.category) || 0) + 1);
+    byMerchant.set(deal.shop_name, (byMerchant.get(deal.shop_name) || 0) + 1);
+    if (samples.length < 8) samples.push({
+      name: deal.product_name.slice(0, 42), price: deal.sale_price, was: deal.original_price,
+      pct: deal.discount_percent, cur: deal.currency, cat: deal.category, shop: deal.shop_name,
+    });
+  }
+  kept = legacyRows.length;
   if (feedListPass) {
-    if (feedListPass.advertiserIds.size) {
-      // Advertisers consumed per-fid (both formats) are dropped from the cid
-      // pass so the two acquisition paths never double-publish one advertiser.
-      const before = legacyRows.length;
-      legacyRows = legacyRows.filter((r) => !feedListPass.advertiserIds.has(String(r.merchant_id || '')));
-      excludedLegacy = before - legacyRows.length;
-      kept -= excludedLegacy;
-    }
     kept += feedListPass.rows.length + feedListPass.enhancedRows.length;
     for (const f of feedListPass.perFeed) {
       console.log(`[awin] feed ${f.advertiser} (${f.feed}, ${f.format}): scanned ${f.scanned}, kept ${f.kept}${f.error ? ` — ERROR: ${f.error}` : ''}`);
@@ -704,8 +858,9 @@ async function main() {
     // Separate flushes: PostgREST needs uniform keys per request.
     const updates = [];
     const hiddenNew = [];
+    const staleAdvIds = feedListPass?.staleFeedAdvIds ?? new Set();
     for (const d of all) {
-      if (!existing.has(d.product_id) && d.discount_percent <= 0) {
+      if (!existing.has(d.product_id) && shouldHideNewDeal(d, staleAdvIds)) {
         hiddenNew.push({ ...d, hidden: true });
       } else {
         updates.push(d);
@@ -753,6 +908,29 @@ async function main() {
     } catch (e) {
       console.warn('[awin] ingest-summary metric write failed:', e.message);
     }
+    if (!LIMIT && ENHANCED && feedListPass) {
+      try {
+        const staleRes = await fetch(`${SUPABASE_URL}/rest/v1/ops_metrics?on_conflict=key`, {
+          method: 'POST',
+          headers: supaHeaders({ 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' }),
+          body: JSON.stringify([{
+            key: 'awin_stale_feeds',
+            value: feedListPass.staleFeeds.length,
+            recorded_at: new Date().toISOString(),
+            meta: {
+              ranAt: new Date().toISOString(),
+              staleThresholdDays: STALE_FEED_DAYS,
+              advertiserIds: [...feedListPass.staleFeedAdvIds],
+              feeds: feedListPass.staleFeeds,
+            },
+          }]),
+        });
+        if (!staleRes.ok) console.warn(`[awin] stale-feeds metric write failed: HTTP ${staleRes.status}`);
+        else console.log(`[awin] recorded ${feedListPass.staleFeeds.length} stale feed(s) (> ${STALE_FEED_DAYS}d)`);
+      } catch (e) {
+        console.warn('[awin] stale-feeds metric write failed:', e.message);
+      }
+    }
     // [FR-2.1/EC-5] per-advertiser column fill-rates over kept rows.
     for (const line of fillRates.logLines()) console.log(line);
     try {
@@ -799,6 +977,20 @@ async function main() {
     );
     if (!th3Res.ok) console.warn(`[awin] TH-3 enforcement failed: HTTP ${th3Res.status}`);
     else console.log(`[awin] TH-3 enforcement: ${(th3Res.headers.get('content-range') || '').split('/')[1] || '0'} visible no-description deals hidden`);
+
+    try {
+      const pm = await matchAndUnlockAllowlistDeals({
+        supabaseUrl: SUPABASE_URL,
+        serviceRoleKey: KEY,
+        allowlistIds: HIGH_EV_LEGACY_ALLOWLIST,
+        staleFeedAdvIds: feedListPass ? feedListPass.staleFeedAdvIds : undefined,
+        now: new Date(),
+        dryRun: false,
+      });
+      console.log(`[awin] promo-match: checked=${pm.checked} matched=${pm.matched} unlocked=${pm.unlocked} skippedStale=${pm.skippedStale} rehidden=${pm.rehidden}`);
+    } catch (e) {
+      console.warn(`[awin] promo-match failed (non-fatal): ${e.message}`);
+    }
   }
 
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
@@ -846,7 +1038,13 @@ module.exports = {
   runFeedListFeeds,
   fetchExistingPrices,
   normalizeRow,
+  isExpiredMhd,
+  applyMerchantCapsAndSlices,
+  capSub25Rows,
+  shouldHideNewDeal,
+  extractStaleFeeds,
   HIGH_EV_LEGACY_ALLOWLIST,
+  HIGH_EV_ALLOWLIST_CAPS,
   HIGH_EV_ZERO_CAP,
 };
 

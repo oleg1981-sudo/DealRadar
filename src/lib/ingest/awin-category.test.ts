@@ -128,4 +128,87 @@ describe('AWIN category classification', () => {
       }),
     ).toEqual({ slug: 'beauty', defaulted: false });
   });
+
+  it('classifies all SharkNinja kitchen/cooling/floor-care/beauty categories plus Hawesko, Reifen.com, Happy Lamps, balmyou, Luregod with defaulted: false', () => {
+    // SharkNinja DE across kitchen, cooling, floor-care, Shark Beauty, and fallback home-garden
+    expect(
+      classifyCategory({
+        advertiserName: 'SharkNinja DE',
+        categoryName: 'Coffee Makers',
+        productName: 'Ninja Luxe Café Espressomaschine',
+      }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'SharkNinja DE',
+        categoryName: 'Ice Cream Makers',
+        productName: 'Ninja Creami Deluxe Eismaschine',
+      }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'SharkNinja DE',
+        categoryName: 'Grills',
+        productName: 'Ninja Woodfire Pro Connect XL',
+      }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'SharkNinja DE',
+        categoryName: '',
+        productName: 'Shark PowerDetect Akku-Staubsauger',
+      }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'SharkNinja DE',
+        categoryName: 'Unmapped Shark Category',
+        productName: 'Shark Ersatzbehälter',
+      }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'SharkNinja DE',
+        categoryName: 'Hair Dryers',
+        productName: 'Shark SpeedStyle Pro',
+      }),
+    ).toEqual({ slug: 'beauty', defaulted: false });
+
+    // Whole-merchant vertical mappings
+    expect(
+      classifyCategory({
+        advertiserName: 'Hawesko DE',
+        categoryName: '',
+        productName: 'Champagne Taittinger Brut Réserve',
+      }),
+    ).toEqual({ slug: 'food-grocery', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'Reifen.com DE',
+        categoryName: '',
+        productName: 'Continental WinterContact TS 870 205/55 R16',
+      }),
+    ).toEqual({ slug: 'automotive', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'Happy Lamps DE',
+        categoryName: '',
+        productName: 'Happy Lamps Stehlampe Flamingo',
+      }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'balmyou.naturkosmetik DE',
+        categoryName: '',
+        productName: 'Nilotica Shea Butter Bio',
+      }),
+    ).toEqual({ slug: 'beauty', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'Luregod (DE)',
+        categoryName: '',
+        productName: 'Luregod Zander Gummifisch Set',
+      }),
+    ).toEqual({ slug: 'sports', defaulted: false });
+  });
 });

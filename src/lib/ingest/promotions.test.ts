@@ -15,6 +15,10 @@ const {
   summarizeLedger,
   extractCommissionBounds,
 } = require('../../../scripts/awin-reconcile.cjs');
+const {
+  evaluateAllowlistLifecycle,
+  matchAndUnlockAllowlistDeals,
+} = require('../../../scripts/lib/promo-match.cjs');
 
 describe('sync-awin-promotions & revocation tombstones', () => {
   it('normalizes active AWIN voucher promotions and extracts discount values', () => {
@@ -119,6 +123,163 @@ describe('sync-awin-promotions & revocation tombstones', () => {
     expect(promo.discount_type).toBe('fixed');
     expect(promo.discount_value).toBe(100);
     expect(promo.terms).toBeNull();
+  });
+
+  it('repairs Windows-1252 / mojibake characters across advertiser_name, title, description, and terms', () => {
+    const promo = normalizePromotion(
+      {
+        promotionId: '555',
+        advertiser: { id: 14179, name: 'Nature\x92s Way DE' },
+        voucher: { code: 'WINE10' },
+        title: '10\x80 Rabatt \x96 Gr\u00fcner Veltliner',
+        description: 'F\u00fcr Weinliebhaber \x93exklusiv\x94',
+        terms: 'G\u00fcltig bis Ende Monat\x85',
+        endDate: '2026-12-31T23:59:59Z',
+      },
+      '2026-12-17T00:00:00Z',
+    );
+    expect(promo.advertiser_name).toBe('Nature’s Way DE');
+    expect(promo.title).toBe('10€ Rabatt – Grüner Veltliner');
+    expect(promo.description).toBe('Für Weinliebhaber “exklusiv”');
+    expect(promo.terms).toBe('Gültig bis Ende Monat…');
+  });
+});
+
+describe('promo-match allowlist unlock & expiry lifecycle', () => {
+  it('unlocks fresh allowlisted rows matching active promos, blocks stale feeds until verified, and re-hides expired/revoked promos', async () => {
+    const now = new Date('2026-12-17T12:00:00Z');
+    const deals = [
+      // Fresh SharkNinja DE (#19810) hidden row matching active promo -> UNLOCK
+      {
+        product_id: 'awin:DE:adv19810:hydrovac',
+        product_name: 'Shark HydroVac WD210EU',
+        shop_name: 'SharkNinja DE',
+        merchant_id: '19810',
+        sale_price: 149.99,
+        original_price: 149.99,
+        discount_percent: 0,
+        hidden: true,
+        description: 'Wet & dry cleaner.',
+        last_verified: null,
+        last_verify_outcome: null,
+      },
+      // Stale XPPen DE (#44051) without fresh verification -> SKIP (stays hidden)
+      {
+        product_id: 'awin:DE:adv44051:artist-stale',
+        product_name: 'XPPen Artist Display 13.3 Pro',
+        shop_name: 'XPPen DE',
+        merchant_id: '44051',
+        sale_price: 249,
+        original_price: 249,
+        discount_percent: 0,
+        hidden: true,
+        description: 'Pen display.',
+        last_verified: '2026-12-01T00:00:00Z',
+        last_verify_outcome: 'ok-live',
+      },
+      // Stale XPPen DE (#44051) freshly verified (<48h) with ok-live -> UNLOCK
+      {
+        product_id: 'awin:DE:adv44051:artist-fresh',
+        product_name: 'XPPen Artist Display 16 Pro',
+        shop_name: 'XPPen DE',
+        merchant_id: '44051',
+        sale_price: 349,
+        original_price: 349,
+        discount_percent: 0,
+        hidden: true,
+        description: '16-inch pen display.',
+        last_verified: '2026-12-17T08:00:00Z',
+        last_verify_outcome: 'no-discount',
+      },
+      // Previously unlocked Imou DE (#125816) whose promo expired/revoked -> RE-HIDE
+      {
+        product_id: 'awin:DE:adv125816:ranger-2c',
+        product_name: 'Imou Ranger 2C Kamera',
+        shop_name: 'Imou DE',
+        merchant_id: '125816',
+        sale_price: 99,
+        original_price: 99,
+        discount_percent: 0,
+        hidden: false,
+        description: 'Smart indoor camera.',
+      },
+    ];
+
+    const promotions = [
+      {
+        promotion_id: 'p-shark',
+        advertiser_id: '19810',
+        code: 'SHARK10',
+        title: '10% auf das gesamte Sortiment',
+        discount_type: 'percentage',
+        discount_value: 10,
+        status: 'active',
+        ends_at: '2026-12-31T23:59:59Z',
+      },
+      {
+        promotion_id: 'p-xppen',
+        advertiser_id: '44051',
+        code: 'XP15',
+        title: '15 EUR Rabatt auf Artist Display',
+        discount_type: 'fixed',
+        discount_value: 15,
+        status: 'active',
+        ends_at: '2026-12-31T23:59:59Z',
+      },
+      {
+        promotion_id: 'p-imou-revoked',
+        advertiser_id: '125816',
+        code: 'IMOU10',
+        title: '10% auf alle Kameras',
+        discount_type: 'percentage',
+        discount_value: 10,
+        status: 'revoked',
+        ends_at: '2026-12-31T23:59:59Z',
+      },
+    ];
+
+    const lifecycle = evaluateAllowlistLifecycle(deals, promotions, {
+      staleFeedAdvIds: new Set(['44051']),
+      now,
+    });
+    expect(lifecycle.unlockIds).toEqual([
+      'awin:DE:adv19810:hydrovac',
+      'awin:DE:adv44051:artist-fresh',
+    ]);
+    expect(lifecycle.skippedStale).toBe(1);
+    expect(lifecycle.rehideIds).toEqual(['awin:DE:adv125816:ranger-2c']);
+
+    // Also test end-to-end matchAndUnlockAllowlistDeals PostgREST PATCHes with mock fetch
+    const patches: { url: string; body: unknown }[] = [];
+    const fetchFn = async (url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        patches.push({ url, body: JSON.parse(String(init.body)) });
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes('ops_metrics')) {
+        return new Response(JSON.stringify([{ meta: { advertiserIds: ['44051'] } }]), { status: 200 });
+      }
+      if (url.includes('merchant_promotions')) {
+        return new Response(JSON.stringify(promotions), { status: 200 });
+      }
+      return new Response(JSON.stringify(deals), { status: 200 });
+    };
+
+    const summary = await matchAndUnlockAllowlistDeals({
+      supabaseUrl: 'https://supa.example.co',
+      serviceRoleKey: 'test-key',
+      now,
+      fetchFn,
+    });
+    expect(summary).toMatchObject({
+      checked: 4,
+      unlocked: 2,
+      skippedStale: 1,
+      rehidden: 1,
+    });
+    expect(patches).toHaveLength(2);
+    expect(patches[0].body).toMatchObject({ hidden: false });
+    expect(patches[1].body).toMatchObject({ hidden: true });
   });
 });
 
