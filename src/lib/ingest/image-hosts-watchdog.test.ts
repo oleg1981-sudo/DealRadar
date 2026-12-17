@@ -14,7 +14,17 @@ describe('watchdog image-host allowlist', () => {
   });
 
   it('covers the hosts the digest wrongly flagged', () => {
-    for (const h of ['images2.productserve.com', 'www.sanicare.de', 'cdn.shopify.com', 'lyra-pet.de', 'mediakos.de']) {
+    for (const h of [
+      'images2.productserve.com',
+      'www.sanicare.de',
+      'cdn.shopify.com',
+      'lyra-pet.de',
+      'mediakos.de',
+      'assets.sharkninja.com',
+      'media.e-subsidesports.com',
+      'herbsbysonja.com',
+      'vetexpert.pet',
+    ]) {
       expect(hostAllowed(h)).toBe(true);
     }
   });

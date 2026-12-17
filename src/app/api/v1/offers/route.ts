@@ -3,12 +3,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDealBySlug, queryDeals } from '@/lib/db/deals.repo';
 import { lookupDealsByGtin } from '@/lib/db/gtin';
 import { queryPriceHistory } from '@/lib/db/price-history.repo';
+import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
 import { getPromotionsForMerchant, type MerchantPromotion } from '@/lib/db/promotions.repo';
 import { rateLimitDeals } from '@/lib/cache/redis';
 import { isActiveCountry } from '@/lib/geo/countries';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { CATEGORY_SLUGS, type CategorySlug, type CountryCode, type NormalizedDeal } from '@/lib/providers/types';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
+import { computeExpectedYieldScore, extractAdvertiserId } from '@/lib/utils/deal-yield';
 import { clientIp } from '@/lib/utils/request-ip';
 import { siteUrl } from '@/lib/utils/site-url';
 
@@ -103,14 +105,23 @@ export async function GET(req: NextRequest) {
   } else if (gtin) {
     deals = await lookupDealsByGtin(gtin, market);
   } else {
-    deals = await queryDeals({
-      country: market,
-      q: q || undefined,
-      shop: merchant || undefined,
-      category: (category as CategorySlug) || undefined,
-      limit,
-      sort: 'price-desc',
-    });
+    const candidateLimit = Math.min(100, limit * 4);
+    const [candidates, kpis] = await Promise.all([
+      queryDeals({
+        country: market,
+        q: q || undefined,
+        shop: merchant || undefined,
+        category: (category as CategorySlug) || undefined,
+        limit: candidateLimit,
+        sort: 'price-desc',
+      }),
+      getJoinedProgrammeKpis().catch(() => new Map()),
+    ]);
+    deals = [...candidates].sort(
+      (a, b) =>
+        computeExpectedYieldScore(b, kpis.get(extractAdvertiserId(b) ?? '') ?? null) -
+        computeExpectedYieldScore(a, kpis.get(extractAdvertiserId(a) ?? '') ?? null),
+    );
   }
 
   const slice = deals.slice(0, limit);

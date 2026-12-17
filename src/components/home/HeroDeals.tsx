@@ -2,8 +2,9 @@ import { getTranslations, getLocale } from 'next-intl/server';
 import { Link } from '@/i18n/routing';
 import { DealGrid } from '@/components/deals/DealGrid';
 import { queryDeals } from '@/lib/db/deals.repo';
+import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
 import { countryName } from '@/lib/geo/countries';
-import { computeExpectedYieldScore, diversifyByMerchant, isJunkOffer } from '@/lib/utils/deal-yield';
+import { isJunkOffer, rankDealsByYield } from '@/lib/utils/deal-yield';
 import type { CountryCode, NormalizedDeal } from '@/lib/providers/types';
 
 const HERO_COUNT = 12;
@@ -13,18 +14,21 @@ const HERO_POOL = 500;
 export async function HeroDeals({ country, city }: { country: CountryCode; city: string | null }) {
   const t = await getTranslations('home');
   const locale = await getLocale();
-  const [highTicketPool, discountPool] = await Promise.all([
+  const [highTicketPool, discountPool, kpis] = await Promise.all([
     queryDeals({ country, city: city ?? undefined, limit: 250, minPrice: 40, sort: 'price-desc', excludeHomepageHidden: true }),
     queryDeals({ country, city: city ?? undefined, limit: Math.min(250, HERO_POOL), sort: 'discount', excludeHomepageHidden: true }),
+    getJoinedProgrammeKpis(),
   ]);
   const deduped = new Map<string, NormalizedDeal>();
   for (const d of [...highTicketPool, ...discountPool]) {
     if (!isJunkOffer(d) && !deduped.has(d.productId)) deduped.set(d.productId, d);
   }
-  const ranked = [...deduped.values()].sort(
-    (a, b) => computeExpectedYieldScore(b) - computeExpectedYieldScore(a) || b.discountPercent - a.discountPercent,
-  );
-  const deals = diversifyByMerchant(ranked, { maxPerMerchant: 2, topSlots: HERO_COUNT }).slice(0, HERO_COUNT);
+  const deals = rankDealsByYield([...deduped.values()], {
+    kpiMap: kpis,
+    maxPerMerchant: 2,
+    topSlots: HERO_COUNT,
+    tieBreakByDiscount: true,
+  }).slice(0, HERO_COUNT);
 
   return (
     <section aria-labelledby="hero-heading">

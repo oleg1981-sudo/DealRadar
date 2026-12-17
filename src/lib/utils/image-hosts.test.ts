@@ -8,6 +8,14 @@ describe('isAllowedImageHost', () => {
   it('allows exact hosts from the shared list', () => {
     expect(isAllowedImageHost('https://cdn.shopify.com/x.jpg')).toBe(true);
     expect(isAllowedImageHost('https://mediakos.de/img/y.png')).toBe(true);
+    for (const host of [
+      'assets.sharkninja.com',
+      'media.e-subsidesports.com',
+      'herbsbysonja.com',
+      'vetexpert.pet',
+    ]) {
+      expect(isAllowedImageHost(`https://${host}/product.jpg`)).toBe(true);
+    }
   });
   it('allows wildcard subdomain patterns', () => {
     expect(isAllowedImageHost('https://images2.productserve.com/?url=x')).toBe(true);
@@ -34,6 +42,19 @@ describe('next/image remotePatterns (mirrors next.config.mjs construction)', () 
     // as its own exact entry so next.config.mjs's generated remotePatterns agree.
     for (const apex of ['awin1.com', 'kelkoogroup.net', 'productserve.com', 'strackr.com', 'tradedoubler.com']) {
       const url = new URL(`https://${apex}/x.jpg`);
+      const matched = remotePatterns.some((p) => matchRemotePattern(p, url));
+      expect(matched).toBe(true);
+    }
+  });
+
+  it('matches the newly added merchant image hosts via matchRemotePattern', () => {
+    for (const host of [
+      'assets.sharkninja.com',
+      'media.e-subsidesports.com',
+      'herbsbysonja.com',
+      'vetexpert.pet',
+    ]) {
+      const url = new URL(`https://${host}/product.jpg`);
       const matched = remotePatterns.some((p) => matchRemotePattern(p, url));
       expect(matched).toBe(true);
     }

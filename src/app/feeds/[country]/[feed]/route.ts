@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
 import { queryDeals } from '@/lib/db/deals.repo';
+import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
 import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
 import { isActiveCountry } from '@/lib/geo/countries';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
-import { computeExpectedYieldScore, diversifyByMerchant, isJunkOffer } from '@/lib/utils/deal-yield';
+import { isJunkOffer, rankDealsByYield } from '@/lib/utils/deal-yield';
 import type { CountryCode } from '@/lib/providers/types';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
 import { siteUrl } from '@/lib/utils/site-url';
@@ -28,18 +29,22 @@ export async function GET(
 
   const base = siteUrl();
   const selfUrl = `${base}/feeds/${country.toLowerCase()}/${feed}`;
-  const rawDeals = await queryDeals({
-    country: country as CountryCode,
-    minPrice: feed === 'high-ticket.xml' ? 100 : 20,
-    sort: feed === 'high-ticket.xml' ? 'price-desc' : 'price-desc',
-    limit: 80,
-  }).catch(() => []);
+  const [rawDeals, kpis] = await Promise.all([
+    queryDeals({
+      country: country as CountryCode,
+      minPrice: feed === 'high-ticket.xml' ? 100 : 20,
+      sort: 'price-desc',
+      limit: 80,
+    }).catch(() => []),
+    getJoinedProgrammeKpis().catch(() => new Map()),
+  ]);
 
   const cleanDeals = rawDeals.filter((d) => !isJunkOffer(d) && d.discountPercent <= 85);
-  const rankedDeals = diversifyByMerchant(
-    cleanDeals.sort((a, b) => computeExpectedYieldScore(b) - computeExpectedYieldScore(a)),
-    { maxPerMerchant: 2, topSlots: 25 },
-  );
+  const rankedDeals = rankDealsByYield(cleanDeals, {
+    kpiMap: kpis,
+    maxPerMerchant: 2,
+    topSlots: 25,
+  });
 
   const merchantIds = [...new Set(rankedDeals.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
   const promoEntries = await Promise.all(

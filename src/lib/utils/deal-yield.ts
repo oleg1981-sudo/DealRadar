@@ -1,3 +1,4 @@
+import type { ProgrammeKpis } from '@/lib/db/programmes.repo';
 import type { NormalizedDeal } from '@/lib/providers/types';
 
 export function isJunkOffer(deal: Pick<NormalizedDeal, 'salePrice' | 'discountPercent' | 'lastVerified' | 'referencePriceBasis'>): boolean {
@@ -6,18 +7,50 @@ export function isJunkOffer(deal: Pick<NormalizedDeal, 'salePrice' | 'discountPe
   return false;
 }
 
+export function extractAdvertiserId(
+  deal: { merchantId?: string | null; productId?: string | null },
+): string | null {
+  const merchantId = deal.merchantId?.trim();
+  if (merchantId) return merchantId;
+  const match = deal.productId?.match(/^awin:[A-Z]{2}:adv(\d+):/i);
+  return match ? match[1] : null;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
 export function computeExpectedYieldScore(
   deal: Pick<NormalizedDeal, 'salePrice' | 'discountPercent' | 'lastVerified' | 'referencePriceBasis'>,
-  commissionPct = 8,
+  kpiOrPct: number | ProgrammeKpis | null = 8,
 ): number {
   if (isJunkOffer(deal)) return 0;
   const exVat = deal.salePrice / 1.19;
-  const rate = Math.max(0.5, commissionPct) / 100;
   let weight = 0.65;
   if (deal.discountPercent > 0 && deal.discountPercent <= 80) weight = 1.0;
   else if (deal.discountPercent > 80) weight = 0.4;
   if (deal.salePrice < 15) weight *= 0.15;
-  return Number((exVat * rate * weight).toFixed(4));
+
+  if (typeof kpiOrPct === 'number' || kpiOrPct === null) {
+    const commissionPct = typeof kpiOrPct === 'number' && Number.isFinite(kpiOrPct) ? kpiOrPct : 8;
+    const rate = Math.max(0.5, commissionPct) / 100;
+    return Number((exVat * rate * weight).toFixed(4));
+  }
+
+  const effectiveRatePct = kpiOrPct.commissionMaxPct ?? kpiOrPct.commissionMinPct ?? 8;
+  const approvalFactor = clamp((kpiOrPct.approvalRate ?? 80) / 100, 0.1, 1.0);
+  const epcBonus = kpiOrPct.epcEur != null && kpiOrPct.epcEur > 0 ? Math.min(10, kpiOrPct.epcEur * 5) : 0;
+  const lowEpcPenalty = kpiOrPct.epcEur != null && kpiOrPct.epcEur < 0.05 ? 0.35 : 1.0;
+  return Number(
+    (
+      exVat *
+        (Math.max(0.5, effectiveRatePct) / 100) *
+        approvalFactor *
+        weight *
+        lowEpcPenalty +
+      epcBonus
+    ).toFixed(4),
+  );
 }
 
 export function diversifyByMerchant<T extends Pick<NormalizedDeal, 'merchantId' | 'shopName'>>(
@@ -39,4 +72,45 @@ export function diversifyByMerchant<T extends Pick<NormalizedDeal, 'merchantId' 
     }
   }
   return [...head, ...overflow];
+}
+
+export interface RankDealsByYieldOptions {
+  kpiMap?: Map<string, ProgrammeKpis>;
+  maxPerMerchant?: number;
+  topSlots?: number;
+  diversify?: boolean;
+  tieBreakByDiscount?: boolean;
+}
+
+export function rankDealsByYield<
+  T extends Pick<
+    NormalizedDeal,
+    'salePrice' | 'discountPercent' | 'lastVerified' | 'referencePriceBasis' | 'merchantId' | 'shopName' | 'productId'
+  >,
+>(deals: T[], options: RankDealsByYieldOptions = {}): T[] {
+  const {
+    kpiMap,
+    maxPerMerchant = 2,
+    topSlots = 12,
+    diversify = true,
+    tieBreakByDiscount = false,
+  } = options;
+
+  const scored = deals.map((deal) => {
+    const advId = extractAdvertiserId(deal);
+    const kpi = advId ? kpiMap?.get(advId) ?? null : null;
+    return {
+      deal,
+      score: computeExpectedYieldScore(deal, kpi),
+    };
+  });
+
+  scored.sort((a, b) => {
+    const diff = b.score - a.score;
+    if (diff !== 0) return diff;
+    return tieBreakByDiscount ? b.deal.discountPercent - a.deal.discountPercent : 0;
+  });
+
+  const sorted = scored.map((entry) => entry.deal);
+  return diversify ? diversifyByMerchant(sorted, { maxPerMerchant, topSlots }) : sorted;
 }

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { queryDeals } from '@/lib/db/deals.repo';
-import { computeExpectedYieldScore, diversifyByMerchant, isJunkOffer } from '@/lib/utils/deal-yield';
+import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
+import { isJunkOffer, rankDealsByYield } from '@/lib/utils/deal-yield';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
 import { siteUrl } from '@/lib/utils/site-url';
 
@@ -8,19 +9,21 @@ export const runtime = 'nodejs';
 
 export async function GET() {
   const base = siteUrl();
-  const [highTicket, topDiscount] = await Promise.all([
+  const [highTicket, topDiscount, kpis] = await Promise.all([
     queryDeals({ country: 'DE', minPrice: 40, sort: 'price-desc', limit: 60, excludeHomepageHidden: true }).catch(() => []),
     queryDeals({ country: 'DE', sort: 'discount', limit: 60, excludeHomepageHidden: true }).catch(() => []),
+    getJoinedProgrammeKpis().catch(() => new Map()),
   ]);
 
   const deduped = new Map<string, (typeof highTicket)[number]>();
   for (const d of [...highTicket, ...topDiscount]) {
     if (!isJunkOffer(d) && !deduped.has(d.productId)) deduped.set(d.productId, d);
   }
-  const topDeals = diversifyByMerchant(
-    [...deduped.values()].sort((a, b) => computeExpectedYieldScore(b) - computeExpectedYieldScore(a)),
-    { maxPerMerchant: 2, topSlots: 10 },
-  ).slice(0, 10);
+  const topDeals = rankDealsByYield([...deduped.values()], {
+    kpiMap: kpis,
+    maxPerMerchant: 2,
+    topSlots: 10,
+  }).slice(0, 10);
 
   const dealLines = topDeals.map((d) => {
     const canonical = dealCanonicalUrl(base, d.slug ?? d.productId, d.country);
