@@ -231,6 +231,17 @@ describe('ingest-awin safety & allowlist gates', () => {
     }));
     const cappedSneakers = capSub25Rows([...sneakerVariants, ...extraUniqueSneakers]);
     expect(cappedSneakers).toHaveLength(1000);
+
+    // Already-live / published Enhanced rows in `existing` must never be dropped by the 1,000 zero-discount cap
+    const lowPriceLiveId = 'awin:DE:adv114336:u-0';
+    const existingMap = new Map([
+      [lowPriceLiveId, { hidden: false, discount_percent: 25, first_published_at: '2026-12-10T00:00:00Z' }],
+    ]);
+    const cappedWithExisting = capSub25Rows([...sneakerVariants, ...extraUniqueSneakers], 250, {
+      existing: existingMap,
+    });
+    expect(cappedWithExisting).toHaveLength(1001);
+    expect(cappedWithExisting.some((r: { product_id: string }) => r.product_id === lowPriceLiveId)).toBe(true);
   });
 
   it('rejects expired MHD rows in normalizeRow and runFeedListFeeds, and tracks stale feeds (> 14d)', async () => {

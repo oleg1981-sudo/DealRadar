@@ -233,7 +233,12 @@ function canonicalEnhancedGroupKey(r) {
   return null;
 }
 
-function capSub25Rows(rows, cap = SUB25_MERCHANT_CAP, { zeroDiscountCap = ENHANCED_MERCHANT_ZERO_CAP } = {}) {
+function capSub25Rows(rows, cap = SUB25_MERCHANT_CAP, { zeroDiscountCap = ENHANCED_MERCHANT_ZERO_CAP, existing = null } = {}) {
+  const isExistingProtected = (r) => {
+    const e = existing && typeof existing.get === 'function' ? existing.get(r.product_id) : null;
+    return Boolean(e && (!e.hidden || Number(e.discount_percent) > 0 || e.first_published_at));
+  };
+  const isDiscountedOrProtected = (r) => Number(r.discount_percent) > 0 || isExistingProtected(r);
   const byAdv = new Map();
   for (const r of rows || []) {
     const mid = rowMerchantId(r);
@@ -242,35 +247,43 @@ function capSub25Rows(rows, cap = SUB25_MERCHANT_CAP, { zeroDiscountCap = ENHANC
   }
   const out = [];
   for (const list of byAdv.values()) {
-    // 1. Collapse identical-price size/color variant duplicates (e.g. 18 sneaker sizes per handle)
+    // 1. Collapse identical-price size/color variant duplicates while preserving already-live/published rows
     const orderedForGroup = [...list].sort((a, b) =>
+      (Number(isExistingProtected(b)) - Number(isExistingProtected(a))) ||
       (Number(b.discount_percent || 0) - Number(a.discount_percent || 0)) ||
       String(a.product_id).localeCompare(String(b.product_id)));
     const seenGroups = new Set();
     const deduped = [];
     for (const r of orderedForGroup) {
+      const prot = isExistingProtected(r);
       const gk = canonicalEnhancedGroupKey(r);
       if (gk) {
-        if (seenGroups.has(gk)) continue;
+        if (!prot && seenGroups.has(gk)) continue;
         seenGroups.add(gk);
       }
       deduped.push(r);
     }
 
-    // 2. Cap < €25 rows per merchant
+    // 2. Cap < €25 new rows per merchant without dropping already-live/published DB rows
     const ge25 = [];
-    const lt25 = [];
+    const protectedLt25 = [];
+    const candidateLt25 = [];
     for (const r of deduped) {
-      if (Number(r.sale_price) < 25) lt25.push(r);
-      else ge25.push(r);
+      if (Number(r.sale_price) < 25) {
+        if (isExistingProtected(r)) protectedLt25.push(r);
+        else candidateLt25.push(r);
+      } else {
+        ge25.push(r);
+      }
     }
-    lt25.sort((a, b) =>
+    candidateLt25.sort((a, b) =>
       (Number(b.discount_percent) - Number(a.discount_percent)) ||
       (Number(b.sale_price) - Number(a.sale_price)) ||
       String(a.product_id).localeCompare(String(b.product_id)));
-    const afterSub25 = [...ge25, ...lt25.slice(0, cap)];
+    const remainingSub25Cap = Math.max(0, cap - protectedLt25.length);
+    const afterSub25 = [...ge25, ...protectedLt25, ...candidateLt25.slice(0, remainingSub25Cap)];
 
-    // 3. Keep all discounted rows; bound 0%-discount hidden candidates to prevent 70k-variant DB/verifier bloat
+    // 3. Keep all discounted/protected rows; bound unproven 0%-discount hidden candidates to prevent variant bloat
     if (!zeroDiscountCap || zeroDiscountCap <= 0) {
       out.push(...afterSub25);
       continue;
@@ -278,7 +291,7 @@ function capSub25Rows(rows, cap = SUB25_MERCHANT_CAP, { zeroDiscountCap = ENHANC
     const disc = [];
     const zero = [];
     for (const r of afterSub25) {
-      if (Number(r.discount_percent) > 0) disc.push(r);
+      if (isDiscountedOrProtected(r)) disc.push(r);
       else zero.push(r);
     }
     zero.sort((a, b) =>
@@ -588,7 +601,7 @@ const LEGACY_FID_COLUMNS = [
  * feed list is unreachable or the api key can't be derived — the combined cid
  * ingest must never fail because of this.
  */
-async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fetchText, ingestFn = ingest, now = new Date() } = {}) {
+async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fetchText, ingestFn = ingest, now = new Date(), existing = null } = {}) {
   const key = (feedUrl.match(/\/apikey\/([0-9a-f]+)/i) || [])[1];
   if (!key) { console.log('[awin] feed-list pass: cannot derive feed api key from AWIN_FEED_URL — skipped'); return null; }
   const listUrl = `https://ui.awin.com/productdata-darwin-download/publisher/${PUBLISHER_ID}/${key}/1/feedList`;
@@ -706,7 +719,7 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
 
   // Apply per-merchant caps ONCE across all feeds of the same advertiser so dual-feed merchants never double caps.
   const takenByFeed = new Map();
-  const cappedEnhanced = capSub25Rows(allEnhancedCandidates.map((c) => c.row), SUB25_MERCHANT_CAP);
+  const cappedEnhanced = capSub25Rows(allEnhancedCandidates.map((c) => c.row), SUB25_MERCHANT_CAP, { existing });
   const keptEnhancedIds = new Set(cappedEnhanced.map((r) => r.product_id));
   for (const c of allEnhancedCandidates) {
     if (!keptEnhancedIds.has(c.row.product_id)) continue;
@@ -812,18 +825,23 @@ async function fetchExistingPrices({ supaUrl = SUPABASE_URL, key = KEY, fetchFn 
   const out = new Map();
   const headers = (extra) => ({ apikey: key, Authorization: `Bearer ${key}`, ...extra });
   for (let from = 0; ; from += 1000) {
-    const res = await fetchFn(`${supaUrl}/rest/v1/deals?source=eq.awin&select=product_id,sale_price,original_price,discount_percent,reference_price_basis,last_verified,gallery&order=product_id.asc`,
+    const res = await fetchFn(`${supaUrl}/rest/v1/deals?source=eq.awin&select=product_id,product_name,shop_name,category,sale_price,original_price,discount_percent,reference_price_basis,last_verified,gallery,hidden,first_published_at&order=product_id.asc`,
       { headers: headers({ Range: `${from}-${from + 999}` }) });
     if (!res.ok) throw new Error(`read existing failed: HTTP ${res.status} ${await res.text()}`);
     const rows = await res.json();
     for (const r of rows) {
       out.set(r.product_id, {
+        product_name: r.product_name || '',
+        shop_name: r.shop_name || '',
+        category: r.category || null,
         sale_price: Number(r.sale_price),
         original_price: Number(r.original_price),
         discount_percent: Number(r.discount_percent),
         reference_price_basis: r.reference_price_basis || null,
         last_verified: r.last_verified || null,
         gallery: Array.isArray(r.gallery) ? r.gallery : null,
+        hidden: r.hidden === undefined ? Number(r.discount_percent) <= 0 : Boolean(r.hidden),
+        first_published_at: r.first_published_at || null,
       });
     }
     if (rows.length < 1000) break;
@@ -895,11 +913,13 @@ async function main() {
 
   let legacyRows = batch; batch = [];
 
+  const existing = DO_UPSERT ? await fetchExistingPrices() : new Map();
+
   // ── ingest-v2: enhanced (Google-format) feeds — see audit/2026-07-16 ────────
   // Skipped on --limit smoke runs; a failure here never sinks the legacy pass.
   let feedListPass = null;
   if (ENHANCED && !LIMIT) {
-    try { feedListPass = await runFeedListFeeds({ byCategory, byMerchant, fillRates }, { now: runNow }); }
+    try { feedListPass = await runFeedListFeeds({ byCategory, byMerchant, fillRates }, { now: runNow, existing }); }
     catch (e) { console.error('::error::[awin] feed-list pass FAILED (cid ingest unaffected):', e.message); }
   }
   let excludedLegacy = 0;
@@ -947,9 +967,9 @@ async function main() {
       [...legacyRows, ...(feedListPass ? feedListPass.rows : []), ...enhancedRows]
         .map((r) => [r.product_id, r]),
     ).values()];
+    const upsertedIds = new Set(all.map((r) => r.product_id));
     // Preserve verified prices for products we already have; the feed price is
     // only used for brand-new products (until the verifier first checks them).
-    const existing = await fetchExistingPrices();
     let preserved = 0, galleriesKept = 0;
     const staleDiscountDemoteIds = new Set();
     for (const d of all) {
@@ -1001,6 +1021,39 @@ async function main() {
     }
     process.stdout.write('\n');
     if (hiddenNew.length) console.log(`[awin] enhanced: ${hiddenNew.length} new products inserted HIDDEN (await verifier-proven discounts)`);
+
+    // Self-heal stale categories on existing visible deals outside today's feed slice (e.g. soft-membership
+    // rows kept alive by verify-awin) whenever advertiserCategory or nameOverrideCategory overrides them.
+    const recatBySlug = new Map();
+    for (const [pid, e] of existing.entries()) {
+      if (e.hidden || upsertedIds.has(pid)) continue;
+      const targetCat = advertiserCategory(e.shop_name) || nameOverrideCategory(e.product_name);
+      if (targetCat && targetCat !== e.category) {
+        if (!recatBySlug.has(targetCat)) recatBySlug.set(targetCat, []);
+        recatBySlug.get(targetCat).push(pid);
+      }
+    }
+    let recatTotal = 0;
+    for (const [targetCat, pids] of recatBySlug.entries()) {
+      for (let i = 0; i < pids.length; i += 100) {
+        const chunk = pids.slice(i, i + 100);
+        const inFilter = chunk.map((id) => `"${String(id).replace(/"/g, '\\"')}"`).join(',');
+        try {
+          const rRes = await fetch(
+            `${SUPABASE_URL}/rest/v1/deals?product_id=in.(${encodeURIComponent(inFilter)})`,
+            {
+              method: 'PATCH',
+              headers: supaHeaders({ 'Content-Type': 'application/json', Prefer: 'return=minimal' }),
+              body: JSON.stringify({ category: targetCat }),
+            },
+          );
+          if (rRes.ok) recatTotal += chunk.length;
+        } catch {
+          // non-fatal best-effort category self-heal
+        }
+      }
+    }
+    if (recatTotal > 0) console.log(`[awin] self-healed stale category on ${recatTotal} existing visible deal(s)`);
 
     // Persist the run summary for the coverage watchdog (programmes-sync reads
     // it at 04:30 to reconcile "what the ingest actually consumed" against the

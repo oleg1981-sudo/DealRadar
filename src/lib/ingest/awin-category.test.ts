@@ -322,6 +322,30 @@ describe('AWIN category classification', () => {
       classifyCategory({ advertiserName: 'Nexalia DE', categoryName: 'Parfüm & Kosmetik', productName: 'Duftset' }),
     ).toEqual({ slug: 'beauty', defaulted: false });
     expect(
+      classifyCategory({ advertiserName: 'Nexalia DE', categoryName: '', productName: 'Avengers - Tripledecker, gefuelltes Schueleretui' }),
+    ).toEqual({ slug: 'toys', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Nexalia DE', categoryName: '', productName: 'Disney Minnie Mouse - Regenschirm "Don\'t Worry About Rain"' }),
+    ).toEqual({ slug: 'fashion', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Nexalia DE', categoryName: '', productName: 'Kosmos 682293 - CATAN - Logik Raetsel' }),
+    ).toEqual({ slug: 'toys', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Nexalia DE', categoryName: '', productName: 'Carolina Herrera 212 NYC Women Edt Spray 60 ml' }),
+    ).toEqual({ slug: 'beauty', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'DIY', productName: 'HOMCOM Beamer Leinwand 152 x 152 cm Projektionsleinwand' }),
+    ).toEqual({ slug: 'electronics', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Clothing Care', productName: 'HOMCOM Dampfbügeleisen Vertikal 1800W' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Aosom DE/AT', categoryName: 'Beauty', productName: 'HOMCOM Schminktisch mit LED-Spiegel' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({ advertiserName: 'Fornello (NL)', categoryName: '', productName: 'Fornello Supremo Brotbackautomat, Backform mit Keramikbeschichtung' }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
       classifyCategory({ advertiserName: 'Nexalia DE', categoryName: 'Unmapped Taxonomy XYZ', productName: 'Unbekannter Artikel' }),
     ).toEqual({ slug: 'electronics', defaulted: true });
 
