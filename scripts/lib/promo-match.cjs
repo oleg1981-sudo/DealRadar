@@ -26,10 +26,20 @@ const GENERIC_TARGET_RE =
 
 const UNIT_OR_GENERIC_TOKEN_RE = /^(?:\d+(?:hz|ah|kwh|wh|mah|gb|tb|mb|mm|cm|kg|w|v)|lifepo4|3-in-1|2-in-1|202\d)$/i;
 
+const MODEL_QUALIFIER_RE = /^(?:pro|ultra|max|plus|mini|lite|air|se|compact|speed|studio|evo|gen\d+|\d+(?:st|nd|rd|th))$/i;
+
+function canonicalizeModelText(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/\bgen(?:eration)?[\s.-]*(\d+)\b/g, ' gen$1 ')
+    .replace(/\b(\d+)\.\s*gen(?:eration)?\b/g, ' gen$1 ')
+    .replace(/-/g, ' ');
+}
+
 const TARGET_STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'code', 'selected', 'extra', 'off', 'rabatt', 'gutschein',
   'auf', 'fuer', 'für', 'und', 'mit', 'dem', 'der', 'die', 'das', 'den', 'des', 'ein', 'eine',
-  'alle', 'allen', 'im', 'in', 'am', 'an', 'von', 'zum', 'zur', 'bei', 'bis', 'nur', 'gen',
+  'alle', 'allen', 'im', 'in', 'am', 'an', 'von', 'zum', 'zur', 'bei', 'bis', 'nur',
   'get', 'save', 'shop', 'store', 'edition', 'series', 'serie', 'inkl', 'mwst', 'rosa',
 ]);
 
@@ -140,15 +150,20 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
       .split(/[^a-z0-9äöüß]+/)
       .filter((w) => w.length >= 2),
   );
-  const tokens = rawTarget
-    .toLowerCase()
+  const canonDealHaystack = canonicalizeModelText(dealHaystack);
+  const tokens = canonicalizeModelText(rawTarget)
     .split(/[^a-z0-9äöüß]+/)
     .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t) && !brandWords.has(t));
 
   if (tokens.length === 0) return true;
 
+  const qualifierTokens = tokens.filter((t) => MODEL_QUALIFIER_RE.test(t));
+  if (qualifierTokens.length > 0 && !qualifierTokens.every((q) => new RegExp(`\\b${q}\\b`).test(canonDealHaystack))) {
+    return false;
+  }
+
   const numericTokens = tokens.filter((t) => /^\d{2,4}$/.test(t));
-  if (numericTokens.length > 0 && !numericTokens.every((n) => new RegExp(`\\b${n}\\b`).test(dealHaystack))) {
+  if (numericTokens.length > 0 && !numericTokens.every((n) => new RegExp(`\\b${n}\\b`).test(canonDealHaystack))) {
     return false;
   }
 
@@ -157,7 +172,7 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
     return false;
   }
 
-  const matched = tokens.filter((t) => dealHaystack.includes(t));
+  const matched = tokens.filter((t) => canonDealHaystack.includes(t));
   const needed = Math.max(1, Math.ceil(tokens.length * 0.6));
   return matched.length >= needed;
 }

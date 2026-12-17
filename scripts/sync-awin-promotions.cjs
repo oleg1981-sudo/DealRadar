@@ -139,14 +139,44 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
     }
   }
 
+  const revokedByAdv = new Map();
+  for (const k of revokedKeys.keys()) {
+    const sep = k.indexOf(':');
+    if (sep <= 0) continue;
+    const advId = k.slice(0, sep);
+    const revCode = k.slice(sep + 1).trim();
+    if (revCode.length < 3) continue;
+    if (!revokedByAdv.has(advId)) revokedByAdv.set(advId, new Set());
+    revokedByAdv.get(advId).add(revCode);
+  }
+
   const out = [];
   const seenKeys = new Set();
   for (const p of incoming) {
     const key = p.code ? `${p.advertiser_id}:${p.code.toUpperCase()}` : null;
     if (key) seenKeys.add(key);
     const isRevoked = revokedIds.has(p.promotion_id) || (key ? revokedKeys.has(key) : false);
+
+    let title = p.title;
+    let description = p.description;
+    if (!isRevoked && p.code) {
+      const advRevoked = revokedByAdv.get(String(p.advertiser_id));
+      if (advRevoked && advRevoked.size > 0) {
+        const activeUpper = p.code.toUpperCase();
+        for (const revCode of advRevoked) {
+          if (revCode === activeUpper) continue;
+          const escaped = revCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const re = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, 'gi');
+          if (typeof title === 'string') title = title.replace(re, p.code);
+          if (typeof description === 'string') description = description.replace(re, p.code);
+        }
+      }
+    }
+
     out.push({
       ...p,
+      title,
+      description,
       status: isRevoked ? 'revoked' : p.status,
       updated_at: nowIso,
     });

@@ -375,23 +375,61 @@ async function fetchNonShopifyTargets({ baseUrl = BASE, supa = SUPA, fetchFn = f
  * a foreign-currency storefront, and we drop a market URL that redirects out of
  * its market (it may have switched currency).
  */
-async function liveState(deal) {
-  let u, variantId = null;
-  try { u = new URL(deal.merchant_url); variantId = u.searchParams.get('variant'); } catch { return { error: 'no-product-url' }; }
+/**
+ * Build ordered Shopify storefront market base URLs for a product URL.
+ * Supports two-segment regional subfolders (e.g. `/de-de/` for store.imou.com)
+ * in addition to `/<cc>/` and `/<cc>-<cc>/`, while preserving non-country
+ * fallback isolation (only `.de` / `de.`-style country hosts fall back to `/products/`).
+ */
+function shopifyMarketCandidates(merchantUrl, country = 'DE') {
+  let u;
+  try { u = new URL(merchantUrl); } catch { return null; }
   const m = u.pathname.match(/\/products\/([^/?#]+)/);
-  if (!m) return { error: 'no-product-url' };
+  if (!m) return null;
+
   const handle = m[1];
-  const cc = (deal.country || 'DE').toLowerCase();
+  const variantId = u.searchParams.get('variant');
+  const cc = String(country || 'DE').toLowerCase().replace(/[^a-z]/g, '') || 'de';
   const CC = cc.toUpperCase();
-  const market = `/${cc}/`;
-  const germanDomain = u.host.endsWith('.de') || u.host.startsWith('de.');
+  const marketDomain = u.host.endsWith(`.${cc}`) || u.host.startsWith(`${cc}.`);
+
+  const firstSeg = (u.pathname.split('/').filter(Boolean)[0] || '').toLowerCase();
+  const candidates = [];
+  const seen = new Set();
+  const addCandidate = (base, isMarket) => {
+    if (seen.has(base)) return;
+    seen.add(base);
+    candidates.push({ base, isMarket });
+  };
+
+  if (firstSeg === cc || new RegExp(`^[a-z]{2}-${cc}$`).test(firstSeg)) {
+    addCandidate(`${u.origin}/${firstSeg}/products/${handle}`, true);
+  }
+  addCandidate(`${u.origin}/${cc}/products/${handle}`, true);
+  addCandidate(`${u.origin}/${cc}-${cc}/products/${handle}`, true);
+  if (marketDomain) {
+    addCandidate(`${u.origin}/products/${handle}`, false);
+  }
+
+  return {
+    handle,
+    variantId,
+    cc,
+    CC,
+    marketRegex: new RegExp(`^\\/(?:${cc}|[a-z]{2}-${cc})\\/`, 'i'),
+    candidates,
+  };
+}
+
+async function liveState(deal) {
+  const spec = shopifyMarketCandidates(deal.merchant_url, deal.country || 'DE');
+  if (!spec) return { error: 'no-product-url' };
+  const { variantId, CC, marketRegex, candidates } = spec;
 
   // `?country=<CC>` forces the Shopify market for that country, so prices come
   // back in the market's currency (e.g. EUR for DE) — WITHOUT it, a UK store
   // like kuishi.com returns GBP and we'd store a GBP number as EUR.
   const q = `?country=${CC}`;
-  const candidates = [{ base: `${u.origin}/${cc}/products/${handle}`, isMarket: true }];
-  if (germanDomain) candidates.push({ base: `${u.origin}/products/${handle}`, isMarket: false });
 
   // Classify every failed attempt so the caller can tell a REMOVED product
   // (all attempts 404 → hide it) from a flaky/blocking shop (skip, never hide).
@@ -401,7 +439,7 @@ async function liveState(deal) {
     else if (r.status === 404) any404 = true;
     else anyTransient = true; // network error, 5xx, bad JSON — assume temporary
   };
-  const inMarket = (url) => { try { return new URL(url).pathname.startsWith(market); } catch { return false; } };
+  const inMarket = (url) => { try { return marketRegex.test(new URL(url).pathname); } catch { return false; } };
 
   for (const { base, isMarket } of candidates) {
     // .js — price + stock, in the deal's market currency
@@ -412,7 +450,7 @@ async function liveState(deal) {
       return { error: 'no-variant' };
     }
     note(js);
-    // .json — price only; only for the base German-domain path (EUR-safe).
+    // .json — price only; only for the base country-domain path (EUR-safe).
     if (!isMarket) {
       const jn = await fetchUrl(`${base}.json${q}`);
       if (jn.json) {
@@ -939,6 +977,7 @@ module.exports = {
   unproxy,
   unwrapTrackerUrl,
   isShopifyProductUrl,
+  shopifyMarketCandidates,
   parsePriceNumber,
   extractHtmlOfferState,
   fetchNonShopifyTargets,

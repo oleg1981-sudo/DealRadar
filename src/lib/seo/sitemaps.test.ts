@@ -117,12 +117,18 @@ describe('supabase/schema.sql sitemap & migration safety invariants', () => {
     expect(body).toContain('between 1 and 12');
     expect(body).toContain('make_date(');
 
-    // SKU deduplication + real affiliate_programmes KPIs + per-merchant cap <= 150
+    // SKU deduplication + real affiliate_programmes KPIs + voucher/AOV boost + low-EPC cap <= 25
     expect(body).toContain("regexp_replace(d.slug, '-awin-.*$', '')");
     expect(body).toContain('left join public.affiliate_programmes ap');
+    expect(body).toContain('active_promo_advs');
+    expect(body).toContain('public.merchant_promotions');
+    expect(body).toContain('has_active_promo');
+    expect(body).toContain('e.sale_price');
     expect(body).toContain('commission_max_pct');
     expect(body).toContain('approval_rate');
     expect(body).toContain('epc_eur');
     expect(body).toContain('merchant_rn <= 150');
+    expect(body).toContain('coalesce(r.epc_eur, 0.25) >= 0.15 or r.merchant_rn <= 25');
+    expect(body).toContain('order by r.score desc, r.rn asc, r.slug asc');
   });
 });

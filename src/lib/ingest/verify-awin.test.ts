@@ -6,6 +6,9 @@ const {
   isZeroDiscountAllowlistRow,
   decide,
   decideVerifyAction,
+  isShopifyProductUrl,
+  shopifyMarketCandidates,
+  parsePriceNumber,
   extractHtmlOfferState,
   fetchNonShopifyTargets,
 } = require('../../../scripts/verify-awin.cjs');
@@ -166,5 +169,31 @@ describe('verify-awin non-Shopify & expired-voucher allowlist regressions', () =
       _nonShopify: true,
       probe_url: 'https://www.storexppen.de/artist-16',
     });
+  });
+
+  it('builds regional Shopify market candidates (/de-de/, /de/) while preserving UK currency isolation', () => {
+    const imou = shopifyMarketCandidates('https://store.imou.com/de-de/products/imou-cam?variant=9', 'DE');
+    expect(imou.variantId).toBe('9');
+    expect(imou.candidates).toEqual([
+      { base: 'https://store.imou.com/de-de/products/imou-cam', isMarket: true },
+      { base: 'https://store.imou.com/de/products/imou-cam', isMarket: true },
+    ]);
+    expect(imou.marketRegex.test('/de-de/products/imou-cam.js')).toBe(true);
+    expect(imou.marketRegex.test('/de/products/imou-cam.js')).toBe(true);
+    expect(imou.marketRegex.test('/products/imou-cam.js')).toBe(false);
+    expect(imou.marketRegex.test('/en-gb/products/imou-cam.js')).toBe(false);
+
+    const kuishi = shopifyMarketCandidates('https://kuishi.com/products/dispenser', 'DE');
+    expect(kuishi.candidates).toEqual([
+      { base: 'https://kuishi.com/de/products/dispenser', isMarket: true },
+      { base: 'https://kuishi.com/de-de/products/dispenser', isMarket: true },
+    ]);
+
+    const deHost = shopifyMarketCandidates('https://de.example-shop.com/products/widget', 'DE');
+    expect(deHost.candidates).toEqual([
+      { base: 'https://de.example-shop.com/de/products/widget', isMarket: true },
+      { base: 'https://de.example-shop.com/de-de/products/widget', isMarket: true },
+      { base: 'https://de.example-shop.com/products/widget', isMarket: false },
+    ]);
   });
 });

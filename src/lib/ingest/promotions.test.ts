@@ -17,6 +17,7 @@ const {
 } = require('../../../scripts/awin-reconcile.cjs');
 const {
   evaluateAllowlistLifecycle,
+  isPromotionApplicableToDeal,
   matchAndUnlockAllowlistDeals,
 } = require('../../../scripts/lib/promo-match.cjs');
 
@@ -347,5 +348,55 @@ describe('awin-programmes-sync brand safety & economics policy', () => {
     });
     expect(res.verdict).toBe('apply');
     expect(res.score).toBeGreaterThanOrEqual(80);
+  });
+});
+
+describe('revoked code sanitization and promo-match qualifier parity', () => {
+  it('rewrites lingering revoked coupon codes inside active replacement promo copy', () => {
+    const incoming = [
+      {
+        promotion_id: '4212824',
+        advertiser_id: '19810',
+        code: 'XMAS15',
+        title: '15% Rabatt mit dem Code XMAS12',
+        description: 'Gültig mit Code XMAS12 auf alle Shark Produkte.',
+        status: 'active',
+      },
+      {
+        promotion_id: '4210000',
+        advertiser_id: '19810',
+        code: 'XMAS12',
+        title: '12% Rabatt XMAS12',
+        description: 'Alter Code XMAS12',
+        status: 'active',
+      },
+    ];
+    const merged = mergeWithRevocations(
+      incoming,
+      [{ promotion_id: '4210000', advertiser_id: '19810', code: 'XMAS12', status: 'revoked' }],
+      new Map([['19810:XMAS12', true]]),
+      '2026-12-17T18:00:00Z',
+    );
+    const active = merged.find((m: { promotion_id: string }) => m.promotion_id === '4212824');
+    const revoked = merged.find((m: { promotion_id: string }) => m.promotion_id === '4210000');
+    expect(active.status).toBe('active');
+    expect(active.title).toBe('15% Rabatt mit dem Code XMAS15');
+    expect(active.description).toBe('Gültig mit Code XMAS15 auf alle Shark Produkte.');
+    expect(revoked.status).toBe('revoked');
+    expect(revoked.title).toBe('12% Rabatt XMAS12');
+  });
+
+  it('enforces model qualifiers and generation parity in CJS allowlist promo-match', () => {
+    const ultra16 = { product_name: 'Artist Ultra 16', shop_name: 'XPPen DE', brand: 'XPPen', sale_price: 699 };
+    const pro16Gen1 = { product_name: 'Artist Pro 16', shop_name: 'XPPen DE', brand: 'XPPen', sale_price: 399 };
+    const pro16Gen2 = { product_name: 'Artist Pro 16 (Gen 2)', shop_name: 'XPPen DE', brand: 'XPPen', sale_price: 499 };
+    const pro14Gen2 = { product_name: 'Artist Pro 14 Gen 2', shop_name: 'XPPen DE', brand: 'XPPen', sale_price: 359 };
+    const artist16Gen2 = { product_name: 'Artist 16 (2. Generation)', shop_name: 'XPPen DE', brand: 'XPPen', sale_price: 279 };
+
+    expect(isPromotionApplicableToDeal(ultra16, { title: '16€ Rabatt auf Artist Pro 16 Gen 2', code: 'AWAP16G23P', discount_type: 'fixed', discount_value: 16 })).toBe(false);
+    expect(isPromotionApplicableToDeal(pro16Gen1, { title: '16€ Rabatt auf Artist Pro 16 Gen 2', code: 'AWAP16G23P', discount_type: 'fixed', discount_value: 16 })).toBe(false);
+    expect(isPromotionApplicableToDeal(pro16Gen2, { title: '16€ Rabatt auf Artist Pro 16 Gen 2', code: 'AWAP16G23P', discount_type: 'fixed', discount_value: 16 })).toBe(true);
+    expect(isPromotionApplicableToDeal(pro14Gen2, { title: '20€ Rabatt auf Artist Ultra 14', code: 'AWAU1420P', discount_type: 'fixed', discount_value: 20 })).toBe(false);
+    expect(isPromotionApplicableToDeal(artist16Gen2, { title: '20€ Rabatt auf Artist 16 3rd', code: 'AWA16X20', discount_type: 'fixed', discount_value: 20 })).toBe(false);
   });
 });

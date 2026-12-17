@@ -217,4 +217,124 @@ describe('resolveVerifiedOffer', () => {
     });
     expect(otherRes.bestVoucher?.code).toBe('AFFRNGAWDE');
   });
+
+  it('prevents cross-tier and cross-generation voucher bleed (Pro vs Ultra, Gen 1 vs Gen 2, 2. Generation vs 3rd)', () => {
+    const artistUltra16 = baseDeal({
+      productId: 'awin:DE:adv44051:ultra16',
+      productName: 'Artist Ultra 16 Grafikdisplay',
+      shopName: 'XPPen DE',
+      brand: 'XPPen',
+      merchantId: '44051',
+      salePrice: 699,
+      originalPrice: 799,
+      mpn: null,
+      slug: 'xppen-artist-ultra-16-grafikdisplay',
+    });
+    const artistPro16Gen1 = baseDeal({
+      productId: 'awin:DE:adv44051:pro16g1',
+      productName: 'XPPen Artist Pro 16 Zeichenpad',
+      shopName: 'XPPen DE',
+      brand: 'XPPen',
+      merchantId: '44051',
+      salePrice: 399,
+      originalPrice: 449,
+      mpn: null,
+      slug: 'xppen-artist-pro-16',
+    });
+    const artistPro16Gen2 = baseDeal({
+      productId: 'awin:DE:adv44051:pro16g2',
+      productName: 'Artist Pro 16 (Gen 2) 16K Display',
+      shopName: 'XPPen DE',
+      brand: 'XPPen',
+      merchantId: '44051',
+      salePrice: 499,
+      originalPrice: 599,
+      mpn: null,
+      slug: 'xppen-artist-pro-16-gen-2',
+    });
+    const artistPro14Gen2 = baseDeal({
+      productId: 'awin:DE:adv44051:pro14g2',
+      productName: 'Artist Pro 14 (Gen 2) Grafikdisplay',
+      shopName: 'XPPen DE',
+      brand: 'XPPen',
+      merchantId: '44051',
+      salePrice: 359,
+      originalPrice: 419,
+      mpn: null,
+      slug: 'xppen-artist-pro-14-gen-2',
+    });
+    const artist16Gen2 = baseDeal({
+      productId: 'awin:DE:adv44051:a16g2',
+      productName: 'Artist 16 (2. Generation) Zeichenmonitor',
+      shopName: 'XPPen DE',
+      brand: 'XPPen',
+      merchantId: '44051',
+      salePrice: 279,
+      originalPrice: 329,
+      mpn: null,
+      slug: 'xppen-artist-16-2-generation',
+    });
+    const artist16Gen3 = baseDeal({
+      productId: 'awin:DE:adv44051:a16g3',
+      productName: 'Artist 16 3rd Grafiktablett',
+      shopName: 'XPPen DE',
+      brand: 'XPPen',
+      merchantId: '44051',
+      salePrice: 319,
+      originalPrice: 369,
+      mpn: null,
+      slug: 'xppen-artist-16-3rd',
+    });
+
+    const pro16Gen2Promo = makePromo({
+      promotionId: 'xp1',
+      advertiserId: '44051',
+      code: 'AWAP16G23P',
+      title: '16€ Rabatt auf Artist Pro 16 Gen 2 mit dem Code AWAP16G23P',
+      discountType: 'fixed',
+      discountValue: 16,
+      minSpend: null,
+    });
+    const ultra16Promo = makePromo({
+      promotionId: 'xp2',
+      advertiserId: '44051',
+      code: 'AWAU1618P',
+      title: '18€ Rabatt auf Artist Ultra 16 mit dem Code AWAU1618P',
+      discountType: 'fixed',
+      discountValue: 18,
+      minSpend: null,
+    });
+    const ultra14Promo = makePromo({
+      promotionId: 'xp3',
+      advertiserId: '44051',
+      code: 'AWAU1420P',
+      title: '20€ Rabatt auf Artist Ultra 14 mit dem Code AWAU1420P',
+      discountType: 'fixed',
+      discountValue: 20,
+      minSpend: null,
+    });
+    const a16Gen3Promo = makePromo({
+      promotionId: 'xp4',
+      advertiserId: '44051',
+      code: 'AWA16X20',
+      title: '20€ Rabatt auf Artist 16 3rd mit dem Code AWA16X20',
+      discountType: 'fixed',
+      discountValue: 20,
+      minSpend: null,
+    });
+
+    expect(isPromotionApplicableToDeal(artistUltra16, pro16Gen2Promo)).toBe(false);
+    expect(isPromotionApplicableToDeal(artistPro16Gen1, pro16Gen2Promo)).toBe(false);
+    expect(isPromotionApplicableToDeal(artistPro16Gen2, pro16Gen2Promo)).toBe(true);
+    expect(isPromotionApplicableToDeal(artistPro14Gen2, ultra14Promo)).toBe(false);
+    expect(isPromotionApplicableToDeal(artist16Gen2, a16Gen3Promo)).toBe(false);
+    expect(isPromotionApplicableToDeal(artist16Gen3, a16Gen3Promo)).toBe(true);
+
+    const ultraResolved = resolveVerifiedOffer({
+      deal: artistUltra16,
+      promotions: [pro16Gen2Promo, ultra16Promo],
+      baseUrl: 'https://dealradar.me',
+    });
+    expect(ultraResolved.bestVoucher?.code).toBe('AWAU1618P');
+  });
 });

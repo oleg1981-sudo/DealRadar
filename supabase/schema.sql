@@ -675,7 +675,16 @@ returns table (slug text, country text, lastmod timestamptz)
 language sql stable
 set search_path = public
 as $$
-  with eligible as (
+  with active_promo_advs as (
+    select distinct mp.advertiser_id
+    from public.merchant_promotions mp
+    where mp.status = 'active'
+      and mp.code is not null
+      and nullif(trim(mp.code), '') is not null
+      and (mp.starts_at is null or mp.starts_at <= now())
+      and (mp.ends_at is null or mp.ends_at > now())
+  ),
+  eligible as (
     select d.slug,
            d.country::text as country,
            d.content_changed_at as lastmod,
@@ -686,6 +695,7 @@ as $$
              else trim(coalesce(d.description, ''))
            end as content_copy,
            d.discount_percent,
+           d.sale_price,
            d.shop_name,
            d.category,
            d.gallery,
@@ -694,10 +704,16 @@ as $$
            coalesce(nullif(trim(d.ean_code), ''), regexp_replace(d.slug, '-awin-.*$', '')) as sku_key,
            ap.commission_max_pct,
            ap.approval_rate,
-           ap.epc_eur
+           ap.epc_eur,
+           (apa.advertiser_id is not null) as has_active_promo
     from public.deals d
     left join public.affiliate_programmes ap
       on ap.programme_id::text = coalesce(
+           nullif(d.merchant_id, ''),
+           (regexp_match(d.product_id, '^awin:[A-Z]{2}:adv([0-9]+):'))[1]
+         )
+    left join active_promo_advs apa
+      on apa.advertiser_id = coalesce(
            nullif(d.merchant_id, ''),
            (regexp_match(d.product_id, '^awin:[A-Z]{2}:adv([0-9]+):'))[1]
          )
@@ -733,9 +749,12 @@ as $$
   ),
   scored as (
     select e.slug, e.country, e.lastmod, e.shop_name, e.category, e.sku_key,
+           e.epc_eur, e.has_active_promo,
            least(length(e.content_copy), 2000)::numeric / 2000 * 30
          + case when e.content_copy not in (select d2.content_copy from dup d2) then 25 else 0 end
          + least(coalesce(e.discount_percent, 0), 60)::numeric / 60 * 20
+         + case when e.has_active_promo then 20 else 0 end
+         + case when e.sale_price >= 80 then 10 when e.sale_price >= 35 then 5 else 0 end
          + case when e.historical_low_price is not null then 15 else 0 end
          + case when coalesce(array_length(e.gallery, 1), 0) >= 2 then 5 else 0 end
          + case when e.feed_attrs is not null and e.feed_attrs <> '{}'::jsonb then 5 else 0 end
@@ -746,7 +765,7 @@ as $$
     from eligible e
   ),
   deduped as (
-    select s.slug, s.country, s.lastmod, s.shop_name, s.category, s.score,
+    select s.slug, s.country, s.lastmod, s.shop_name, s.category, s.epc_eur, s.has_active_promo, s.score,
            row_number() over (
              partition by s.shop_name, s.sku_key
              order by s.score desc, length(s.slug) asc, s.slug asc
@@ -754,7 +773,7 @@ as $$
     from scored s
   ),
   ranked as (
-    select d2.slug, d2.country, d2.lastmod, d2.score,
+    select d2.slug, d2.country, d2.lastmod, d2.epc_eur, d2.has_active_promo, d2.score,
            row_number() over (
              partition by d2.shop_name, d2.category
              order by d2.score desc, d2.slug asc
@@ -769,7 +788,8 @@ as $$
   select r.slug, r.country, r.lastmod
   from ranked r
   where r.merchant_rn <= 150
-  order by r.rn asc, r.score desc, r.slug asc
+    and (r.has_active_promo or coalesce(r.epc_eur, 0.25) >= 0.15 or r.merchant_rn <= 25)
+  order by r.score desc, r.rn asc, r.slug asc
   limit greatest(p_limit, 0)
   offset greatest(p_offset, 0);
 $$;
