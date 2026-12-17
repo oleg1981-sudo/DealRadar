@@ -7,7 +7,7 @@ const withNextIntl = createNextIntlPlugin('./src/i18n/request.ts');
 // so `script-src` must allow 'unsafe-inline' or the site white-screens — the
 // real XSS sink (JSON-LD from feed data) is closed by escaping at the source.
 // `frame-ancestors 'none'` gives clickjacking protection with zero breakage.
-const CSP = [
+const CSP_BASE_DIRECTIVES = [
   "default-src 'self'",
   // *.clarity.ms: Microsoft Clarity (consent-gated); *.googletagmanager.com:
   // GA4 gtag.js (consent-gated, Consent Mode v2). Analytics uploads/beacons
@@ -17,20 +17,29 @@ const CSP = [
   "img-src 'self' https: data:",
   "font-src 'self' data:",
   "connect-src 'self' https:",
-  "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self'",
   'upgrade-insecure-requests',
-].join('; ');
+];
 
-const SECURITY_HEADERS = [
-  { key: 'Content-Security-Policy', value: CSP },
+const CSP = [...CSP_BASE_DIRECTIVES, "frame-ancestors 'none'"].join('; ');
+const WIDGET_CSP = [...CSP_BASE_DIRECTIVES, 'frame-ancestors https: http://localhost:*'].join('; ');
+
+const BASE_SECURITY_HEADERS = [
   { key: 'Strict-Transport-Security', value: 'max-age=63072000; includeSubDomains; preload' },
   { key: 'X-Content-Type-Options', value: 'nosniff' },
-  { key: 'X-Frame-Options', value: 'DENY' },
   { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
   { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=(self), interest-cohort=()' },
   { key: 'X-DNS-Prefetch-Control', value: 'on' },
+];
+
+const FRAME_DENY_HEADERS = [
+  { key: 'Content-Security-Policy', value: CSP },
+  { key: 'X-Frame-Options', value: 'DENY' },
+];
+
+const WIDGET_FRAME_HEADERS = [
+  { key: 'Content-Security-Policy', value: WIDGET_CSP },
 ];
 
 import { readFileSync } from 'node:fs';
@@ -73,7 +82,9 @@ const nextConfig = {
   output: process.env.BUILD_STANDALONE ? 'standalone' : undefined,
   async headers() {
     return [
-      { source: '/:path*', headers: SECURITY_HEADERS },
+      { source: '/:path*', headers: BASE_SECURITY_HEADERS },
+      { source: '/((?!api/widget/).*)', headers: FRAME_DENY_HEADERS },
+      { source: '/api/widget/:slug*', headers: WIDGET_FRAME_HEADERS },
       { source: '/:locale/deal/:slug', missing: RSC_PREFETCH_ABSENT, headers: CDN_CACHE_HEADERS },
       { source: '/:locale/deal/:slug', has: [{ type: 'header', key: 'rsc' }], headers: NO_STORE_CDN_HEADERS },
       { source: '/:locale/deal/:slug', has: [{ type: 'header', key: 'next-router-prefetch' }], headers: NO_STORE_CDN_HEADERS },

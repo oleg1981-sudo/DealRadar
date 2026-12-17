@@ -172,7 +172,8 @@
     "vouchers": "Kortingscodes",
     "solarIndex": "Solar EUR/kWh-index",
     "chairFit": "Stoelmaten-calculator",
-    "setups": "Hardware-setups"
+    "setups": "Hardware-setups",
+    "developers": "API & MCP"
   },
   "consent": {
     "title": "Wij hechten waarde aan uw privacy",

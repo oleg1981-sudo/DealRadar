@@ -5,7 +5,6 @@ import { queryDeals } from '@/lib/db/deals.repo';
 import { getPromotionsForMerchant, type MerchantPromotion } from '@/lib/db/promotions.repo';
 import { buildSolarIndexRows } from '@/lib/tools/solar-index';
 import { formatPrice } from '@/lib/utils/format';
-import { localizedAlternates } from '@/lib/seo/alternates';
 import { siteUrl } from '@/lib/utils/site-url';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 
@@ -15,12 +14,12 @@ interface Props {
   params: { locale: string };
 }
 
-export async function generateMetadata({ params }: Props): Promise<Metadata> {
+export async function generateMetadata(): Promise<Metadata> {
   return {
     title: 'Solar- & LiFePO4 Speicher-Preisindex (€/kWh) | DealRadar',
     description:
       'Aktuelle Lieferpreise pro Kilowattstunde (€/kWh) für LiFePO4-Batterien, Balkonkraftwerk-Speicher und Solar-Kits in Deutschland inklusive geprüfter Gutscheincodes.',
-    alternates: localizedAlternates(params.locale, '/solar-speicher-preisindex'),
+    alternates: { canonical: `${siteUrl()}/de/solar-speicher-preisindex` },
   };
 }
 

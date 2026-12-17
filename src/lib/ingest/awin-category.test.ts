@@ -86,4 +86,46 @@ describe('AWIN category classification', () => {
       defaulted: true,
     });
   });
+
+  it('classifies SharkNinja DE, Imou DE, and XPPen DE without falling through to default', () => {
+    expect(
+      classifyCategory({
+        advertiserName: 'Imou DE',
+        categoryName: '',
+        productName: 'IMOU Ranger 2C WiFi Sicherheitsüberwachung Smart Kamera',
+      }),
+    ).toEqual({ slug: 'electronics', defaulted: false });
+
+    expect(
+      classifyCategory({
+        advertiserName: 'XPPen DE',
+        categoryName: 'Keyboards',
+        productName: 'ACK09 Folio Tastatur für Magic Note Pad',
+      }),
+    ).toEqual({ slug: 'electronics', defaulted: false });
+
+    expect(
+      classifyCategory({
+        advertiserName: 'SharkNinja DE',
+        categoryName: 'Deep Fryers',
+        productName: 'Ninja 5-in-1 Grill & Heißluftfritteuse | EG351EU',
+      }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+
+    expect(
+      classifyCategory({
+        advertiserName: 'SharkNinja DE',
+        categoryName: 'Heating & Cooling',
+        productName: 'Shark Flex Breeze HydroGo Ventilator',
+      }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+
+    expect(
+      classifyCategory({
+        advertiserName: 'SharkNinja DE',
+        categoryName: '',
+        productName: 'Shark FlexStyle 5-in-1 Haarstyler & Haartrockner',
+      }),
+    ).toEqual({ slug: 'beauty', defaulted: false });
+  });
 });

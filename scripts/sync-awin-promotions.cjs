@@ -59,18 +59,20 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   const advertiserId = String(raw.advertiser?.id ?? raw.advertiserId ?? '').trim();
   if (!promotionId || !advertiserId) return null;
 
-  const code = raw.voucher?.code ? String(raw.voucher.code).trim() : null;
+  const rawCode = raw.voucher?.code ?? raw.voucherCode ?? null;
+  const code = rawCode ? String(rawCode).trim() : null;
   const title = String(raw.title || '').trim();
   if (!title) return null;
 
   const inferred = inferDiscount(`${title} ${raw.description || ''}`);
   const endsAt = raw.endDate || raw.endsAt || null;
   const isExpired = endsAt ? Date.parse(endsAt) < Date.parse(nowIso) : false;
+  const advName = raw.advertiser?.name ?? raw.advertiserName ?? null;
 
   return {
     promotion_id: promotionId,
     advertiser_id: advertiserId,
-    advertiser_name: raw.advertiser?.name ? String(raw.advertiser.name).trim() : null,
+    advertiser_name: advName ? String(advName).trim() : null,
     code,
     title,
     description: raw.description ? String(raw.description).slice(0, 2000) : null,
@@ -78,7 +80,7 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     discount_value: raw.discountValue ?? inferred.value,
     min_spend: raw.minSpend != null ? Number(raw.minSpend) : null,
     currency: 'EUR',
-    attributable: Boolean(raw.voucher?.exclusive || raw.voucher?.attributable),
+    attributable: Boolean(raw.voucher?.exclusive || raw.voucher?.attributable || raw.exclusive),
     deeplink: raw.urlTracking || raw.url || null,
     terms: raw.terms ? String(raw.terms).slice(0, 2000) : null,
     starts_at: raw.startDate || raw.startsAt || null,

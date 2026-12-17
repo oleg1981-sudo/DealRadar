@@ -4,7 +4,6 @@ import { queryDeals } from '@/lib/db/deals.repo';
 import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { ChairFitCalculator, type LiveChairOffer } from '@/components/tools/ChairFitCalculator';
-import { localizedAlternates } from '@/lib/seo/alternates';
 import { siteUrl } from '@/lib/utils/site-url';
 
 export const revalidate = 3600;
@@ -13,12 +12,12 @@ interface Props {
   params: { locale: string };
 }
 
-export async function generateMetadata({ params }: Props): Promise<Metadata> {
+export async function generateMetadata(): Promise<Metadata> {
   return {
     title: 'Passt der Stuhl unter meinen Schreibtisch? Rechner & Preise | DealRadar',
     description:
       'Interaktiver Größen- und Armlehnen-Rechner für ergonomische Bürostühle (AutoFull, COLAMY) gegen deine exakte Schreibtisch-Unterkante.',
-    alternates: localizedAlternates(params.locale, '/stuhl-passt-unter-schreibtisch'),
+    alternates: { canonical: `${siteUrl()}/de/stuhl-passt-unter-schreibtisch` },
   };
 }
 

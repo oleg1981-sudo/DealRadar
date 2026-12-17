@@ -63,4 +63,11 @@ describe('decidePromotion', () => {
     expect(decidePromotion(149.99, series([299, 299, 299, 129, 129, 129]))).toBeNull();
     expect(decidePromotion(149.99, series([299, 299, 299, 129, 129, 129, 149.99]))).toBeNull();
   });
+
+  it('uses the lowest prior 30-day price (PAngV § 11 / EuGH C-330/23) rather than an earlier higher anchor', () => {
+    // 299 (3d) -> 220 (3d) -> 198 (today): must calculate against 220 (-10%), never 299 (-34%).
+    expect(decidePromotion(198, series([299, 299, 299, 220, 220, 220, 198]))).toEqual({ original: 220, discount: 10 });
+    // 205 is only 6.8% below 220 -> must NOT promote against 299.
+    expect(decidePromotion(205, series([299, 299, 299, 220, 220, 220, 205]))).toBeNull();
+  });
 });

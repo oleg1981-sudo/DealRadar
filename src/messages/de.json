@@ -172,7 +172,8 @@
     "vouchers": "Gutscheincodes",
     "solarIndex": "Solar-€/kWh-Index",
     "chairFit": "Stuhl-Größenrechner",
-    "setups": "Hardware-Setups"
+    "setups": "Hardware-Setups",
+    "developers": "API & MCP"
   },
   "consent": {
     "title": "Wir schätzen Ihre Privatsphäre",

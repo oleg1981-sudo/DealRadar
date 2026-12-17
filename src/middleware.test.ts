@@ -122,4 +122,23 @@ describe('middleware — uncached paths set cookies without HTTP Link header con
     expect(matcherRe.test('/api/mcp')).toBe(false);
     expect(matcherRe.test('/de/gutscheine')).toBe(true);
   });
+
+  it('negotiates Accept: text/markdown on homepage, deal pages, and unknown 404 paths with Vary: Accept', () => {
+    const homeMd = middleware(req('/', { accept: 'text/markdown' }));
+    expect(homeMd.headers.get('x-middleware-rewrite')).toContain('/api/md-home');
+    expect(homeMd.headers.get('vary')).toContain('Accept');
+
+    const dealMd = middleware(req('/de/deal/renogy-200ah', { accept: 'text/markdown' }));
+    expect(dealMd.headers.get('x-middleware-rewrite')).toContain('/de/deal/renogy-200ah/md');
+    expect(dealMd.headers.get('vary')).toContain('Accept');
+
+    const missingMd = middleware(req('/__probe-404-path', { accept: 'text/markdown' }));
+    expect(missingMd.headers.get('x-middleware-rewrite')).toContain('/api/md-404?path=');
+    expect(missingMd.headers.get('vary')).toContain('Accept');
+
+    const homeHtml = middleware(req('/de', { accept: 'text/html' }));
+    expect(homeHtml.headers.get('x-middleware-rewrite') ?? '').not.toContain('/api/md-home');
+    expect(homeHtml.headers.get('x-middleware-rewrite') ?? '').not.toContain('/md');
+    expect(homeHtml.headers.get('vary')).toContain('Accept');
+  });
 });

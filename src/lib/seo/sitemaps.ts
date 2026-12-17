@@ -44,25 +44,33 @@ function urlEntry(base: string, path: string, lastmod?: string): string {
 const URLSET_OPEN =
   '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n';
 
-/** The static child: home + legal + category landing pages. */
+const DE_ONLY_STATIC_PATHS = [
+  '/gutscheine',
+  '/solar-speicher-preisindex',
+  '/stuhl-passt-unter-schreibtisch',
+  '/setups',
+  '/setups/ugreen-nas-home-server',
+  '/setups/hollyland-creator-audio',
+  '/setups/renogy-camper-lifepo4',
+  '/setups/home-office-ergonomie',
+  '/developers',
+];
+
+/** The static child: genuinely translated pages with hreflang + DE-only canonical DACH pages. */
 export function staticSitemap(): string {
   const base = siteUrl();
-  const paths = [
+  const translatedPaths = [
     '',
-    '/gutscheine',
-    '/solar-speicher-preisindex',
-    '/stuhl-passt-unter-schreibtisch',
-    '/setups',
-    '/setups/ugreen-nas-home-server',
-    '/setups/hollyland-creator-audio',
-    '/setups/renogy-camper-lifepo4',
-    '/setups/home-office-ergonomie',
     '/imprint',
     '/privacy',
     '/terms',
     ...CATEGORY_SLUGS.map((c) => `/category/${c}`),
   ];
-  return URLSET_OPEN + paths.map((p) => urlEntry(base, p)).join('\n') + '\n</urlset>\n';
+  const entries = [
+    ...translatedPaths.map((p) => urlEntry(base, p)),
+    ...DE_ONLY_STATIC_PATHS.map((p) => `<url><loc>${xmlEscape(`${base}/de${p}`)}</loc></url>`),
+  ];
+  return URLSET_OPEN + entries.join('\n') + '\n</urlset>\n';
 }
 
 /** Deal slugs in stable (slug-ordered) chunks. */

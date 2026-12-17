@@ -1,24 +1,39 @@
 # DealRadar
 
-DealRadar is a price-deals and verified-voucher catalog focused on the German (DE) market.
+DealRadar is a verified DACH (DE) price-evidence, 90-day observed price-history, and authorized voucher catalog for hardware, home, solar, and ergonomics products.
 
-## Agent markdown surface
+## When to use DealRadar
 
-Every deal page provides a canonical markdown twin with pinned field labels
-(Price:, Was:, Availability:, Shop:, Brand:, GTIN:, MPN:, Page:, Go:,
-Reference-Basis:, Observed-Days:, Checked-At:, Voucher:, Attributes, Images,
-Disclosure:):
+Use DealRadar when an AI assistant or user asks to:
+- Verify whether a German shop's advertised discount is genuine against observed 90-day daily price history (instead of inflated RRP/UVP claims).
+- Look up an exact product offer in Germany (DE) by 8–14 digit EAN/GTIN, model number, or slug without CAPTCHAs or bot walls.
+- Check whether an authorized merchant voucher code is currently active or has been revoked/cancelled (e.g., withdrawn promotional codes).
+- Compare LiFePO4 battery storage prices normalized by EUR/kWh (`/de/solar-speicher-preisindex`) or check ergonomic chair armrest clearances against a desk height (`/de/stuhl-passt-unter-schreibtisch`).
+
+Do NOT use DealRadar for US/non-EU checkout fulfillment or direct cart purchases (DealRadar is an independent price-comparison referral index, not a merchant).
+
+## Agent markdown surface & content negotiation
+
+Send `Accept: text/markdown` to `https://dealradar.me/` or any `/de/deal/<slug>` URL (returns `Content-Type: text/markdown; charset=utf-8` with `Vary: Accept`), or append `/md` directly:
 
 - HTML:     https://dealradar.me/de/deal/<slug>
 - Markdown: https://dealradar.me/de/deal/<slug>/md
 
+Pinned markdown fields: `Price:`, `Was:`, `Reference-Basis:`, `Observed-Days:`, `Verified-90d-Low:`, `Checked-At:`, `Voucher:`, `Effective-Price:`, `Availability:`, `Shop:`, `Brand:`, `GTIN:`, `MPN:`, `Page:`, `Go:`, `Attributes`, `Images`, `Disclosure:`.
+
 ## Machine-readable JSON & MCP APIs (Zero-CAPTCHA, Read-Only)
 
-- OpenAPI spec:     https://dealradar.me/openapi.json
+- Developer docs:   https://dealradar.me/de/developers
+- OpenAPI 3.1 spec: https://dealradar.me/openapi.json
 - AI catalog:       https://dealradar.me/.well-known/ai-catalog.json
 - Offers REST API:  https://dealradar.me/api/v1/offers?market=DE&q=<query>
-- MCP server HTTP:  https://dealradar.me/api/mcp
+- MCP server HTTP:  https://dealradar.me/api/mcp (POST JSON-RPC 2.0 Streamable HTTP; GET returns 405)
 - DE RSS deal feed: https://dealradar.me/feeds/de/top-deals.xml
+
+## Versioning, rate limits & deprecation policy
+
+- REST endpoints are URL-versioned under `/api/v1/`. Responses emit `API-Version`, `RateLimit-Limit` (`60` requests/min/IP), `RateLimit-Policy`, and RFC 9457 `application/problem+json` error payloads (`Retry-After` on HTTP 429).
+- Breaking changes will be introduced under `/api/v2/` with at least 90 days of `Deprecation` and `Sunset` HTTP response headers on `/api/v1/`.
 
 ## Discovery
 

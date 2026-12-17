@@ -3,7 +3,7 @@ import Link from 'next/link';
 import { setRequestLocale } from 'next-intl/server';
 import { getAllActiveAndRevokedPromotions } from '@/lib/db/promotions.repo';
 import { slugify } from '@/lib/utils/slug';
-import { localizedAlternates } from '@/lib/seo/alternates';
+import { siteUrl } from '@/lib/utils/site-url';
 
 export const revalidate = 1800;
 
@@ -11,12 +11,12 @@ interface Props {
   params: { locale: string };
 }
 
-export async function generateMetadata({ params }: Props): Promise<Metadata> {
+export async function generateMetadata(): Promise<Metadata> {
   return {
     title: 'Geprüfte Gutscheincodes & widerrufene Rabatte (DACH) | DealRadar',
     description:
       'Nur aktive AWIN-Partnercodes mit echtem Effektivpreis plus transparente Warnung bei widerrufenen Gutscheinen.',
-    alternates: localizedAlternates(params.locale, '/gutscheine'),
+    alternates: { canonical: `${siteUrl()}/de/gutscheine` },
   };
 }
 

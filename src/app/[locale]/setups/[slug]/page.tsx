@@ -4,7 +4,6 @@ import { notFound } from 'next/navigation';
 import { setRequestLocale } from 'next-intl/server';
 import { CURATED_SETUPS, resolveSetupItems } from '@/lib/tools/setups';
 import { formatPrice } from '@/lib/utils/format';
-import { localizedAlternates } from '@/lib/seo/alternates';
 import { siteUrl } from '@/lib/utils/site-url';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 
@@ -20,7 +19,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   return {
     title: `${setup.title} | DealRadar`,
     description: setup.summary,
-    alternates: localizedAlternates(params.locale, `/setups/${setup.slug}`),
+    alternates: { canonical: `${siteUrl()}/de/setups/${setup.slug}` },
   };
 }
 

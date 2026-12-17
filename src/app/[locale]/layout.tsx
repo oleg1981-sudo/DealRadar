@@ -36,14 +36,35 @@ export const metadata: Metadata = {
 };
 
 // Brand-entity signal for search/answer engines (GEO/AEO): one Organization
-// node, logo + canonical URL, rendered on every page.
-const ORG_JSONLD = JSON.stringify({
-  '@context': 'https://schema.org',
-  '@type': 'Organization',
-  name: 'DealRadar',
-  url: siteUrl(),
-  logo: `${siteUrl()}/dealradar-logo.png`,
-}).replace(/</g, '\\u003c');
+// node with description, domain expertise, and contact point on every page.
+function buildOrgJsonLd(): string {
+  const base = siteUrl();
+  const email = process.env.IMPRINT_EMAIL?.trim();
+  const address = process.env.IMPRINT_ADDRESS?.trim();
+  return JSON.stringify({
+    '@context': 'https://schema.org',
+    '@type': 'Organization',
+    name: 'DealRadar',
+    url: base,
+    logo: `${base}/dealradar-logo.png`,
+    description:
+      'Verified DACH hardware deal index, 90-day observed price history tracker, and authorized merchant voucher portal.',
+    knowsAbout: [
+      'DACH price comparison',
+      '90-day observed price history',
+      'verified German voucher codes',
+      'LiFePO4 solar storage EUR/kWh comparison',
+    ],
+    contactPoint: {
+      '@type': 'ContactPoint',
+      contactType: 'customer support',
+      url: `${base}/de/imprint`,
+      ...(email ? { email } : {}),
+    },
+    ...(address ? { address: { '@type': 'PostalAddress', streetAddress: address } } : {}),
+  }).replace(/</g, '\\u003c');
+}
+const ORG_JSONLD = buildOrgJsonLd();
 
 export function generateStaticParams() {
   return routing.locales.map((locale) => ({ locale }));

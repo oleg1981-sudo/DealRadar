@@ -171,7 +171,7 @@ function applyDealFilters(q: any, filters: DealFilters): any {
     q = q.gte('sale_price', 2);
   }
   if (!filters.q && !filters.includeLowTicket) {
-    q = q.or('discount_percent.lte.85,last_verified.not.is.null');
+    q = q.lte('discount_percent', 85);
   }
   return q;
 }
@@ -197,9 +197,7 @@ async function runQuery(filters: DealFilters, withTotal: boolean): Promise<Paged
     if (filters.maxPrice !== undefined) deals = deals.filter((d) => d.salePrice <= filters.maxPrice!);
     if (!filters.q && !filters.includeLowTicket) {
       deals = deals.filter(
-        (d) =>
-          (filters.minPrice !== undefined || d.salePrice >= 2) &&
-          (d.discountPercent <= 85 || Boolean(d.lastVerified) || Boolean(d.referencePriceBasis)),
+        (d) => (filters.minPrice !== undefined || d.salePrice >= 2) && d.discountPercent <= 85,
       );
     }
     const sorted = filters.sort === 'random'

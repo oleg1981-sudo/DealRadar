@@ -34,6 +34,32 @@ describe('sync-awin-promotions & revocation tombstones', () => {
       attributable: true,
       status: 'active',
     });
+
+    // Also accept flat Retrieve Offers response fields (voucherCode, advertiserName, exclusive).
+    const flatPromo = normalizePromotion(
+      {
+        id: 987654321,
+        advertiserId: 127459,
+        advertiserName: 'Renogy DE',
+        title: '10% Solar Code',
+        type: 'voucher',
+        voucherCode: 'RENOGY10',
+        exclusive: true,
+        url: 'https://www.awin1.com/cread.php?awinmid=127459',
+        endDate: '2026-12-31T23:59:59Z',
+      },
+      '2026-12-17T00:00:00Z',
+    );
+    expect(flatPromo).toMatchObject({
+      promotion_id: '987654321',
+      advertiser_id: '127459',
+      advertiser_name: 'Renogy DE',
+      code: 'RENOGY10',
+      attributable: true,
+      discount_type: 'percentage',
+      discount_value: 10,
+      status: 'active',
+    });
   });
 
   it('prevents cancelled codes like XMAS12 from ever reverting back to active', () => {

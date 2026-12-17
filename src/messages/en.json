@@ -187,7 +187,8 @@
     "vouchers": "Voucher Codes",
     "solarIndex": "Solar EUR/kWh Index",
     "chairFit": "Chair Fit Calculator",
-    "setups": "Hardware Setups"
+    "setups": "Hardware Setups",
+    "developers": "API & MCP"
   },
   "imprint": {
     "title": "Imprint (Impressum)",

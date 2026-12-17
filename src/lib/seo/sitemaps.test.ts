@@ -63,13 +63,16 @@ describe('sitemapIndex', () => {
 });
 
 describe('staticSitemap', () => {
-  it('keeps hreflang for pages whose copy really is translated', () => {
+  it('keeps hreflang for translated pages and emits single /de/ canonicals without hreflang for DE-only DACH pages', () => {
     const xml = staticSitemap();
     expect(xml).toContain('hreflang="de"');
     expect(xml).toContain('hreflang="x-default"');
-    expect(xml).toContain('/de/gutscheine');
-    expect(xml).toContain('/de/solar-speicher-preisindex');
-    expect(xml).toContain('/de/stuhl-passt-unter-schreibtisch');
-    expect(xml).toContain('/de/setups/ugreen-nas-home-server');
+    expect(xml).toContain('<url><loc>https://dealradar.me/de/gutscheine</loc></url>');
+    expect(xml).toContain('<url><loc>https://dealradar.me/de/solar-speicher-preisindex</loc></url>');
+    expect(xml).toContain('<url><loc>https://dealradar.me/de/stuhl-passt-unter-schreibtisch</loc></url>');
+    expect(xml).toContain('<url><loc>https://dealradar.me/de/setups/ugreen-nas-home-server</loc></url>');
+    expect(xml).toContain('<url><loc>https://dealradar.me/de/developers</loc></url>');
+    expect(xml).not.toContain('/en/solar-speicher-preisindex');
+    expect(xml).not.toContain('/fi/gutscheine');
   });
 });

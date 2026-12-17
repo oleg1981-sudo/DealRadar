@@ -8,7 +8,6 @@ import { VoucherBox } from '@/components/deals/VoucherBox';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 import { slugify } from '@/lib/utils/slug';
 import { formatPrice } from '@/lib/utils/format';
-import { localizedAlternates } from '@/lib/seo/alternates';
 import { siteUrl } from '@/lib/utils/site-url';
 
 export const revalidate = 1800;
@@ -37,7 +36,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     title: `${merchantLabel} Gutscheine & geprüfte Rabatte | DealRadar`,
     description: `Verifizierte Gutscheincodes, Effektivpreise und Stornierungs-Hinweise für ${merchantLabel} im deutschen Markt.`,
     robots: shouldIndex ? { index: true, follow: true } : { index: false, follow: true },
-    alternates: localizedAlternates(params.locale, `/gutscheine/${params.merchant}`),
+    alternates: { canonical: `${siteUrl()}/de/gutscheine/${params.merchant}` },
   };
 }
 

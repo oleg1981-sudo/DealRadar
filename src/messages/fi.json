@@ -172,7 +172,8 @@
     "vouchers": "Alennuskoodit",
     "solarIndex": "Solar EUR/kWh -indeksi",
     "chairFit": "Tuolilaskuri",
-    "setups": "Laitteistopaketit"
+    "setups": "Laitteistopaketit",
+    "developers": "API & MCP"
   },
   "consent": {
     "title": "Arvostamme yksityisyyttäsi",

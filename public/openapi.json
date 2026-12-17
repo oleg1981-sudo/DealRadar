@@ -3,7 +3,11 @@
   "info": {
     "title": "DealRadar Offers & Price Evidence API",
     "version": "1.0.0",
-    "description": "Read-only verified DACH deal, voucher, and 90-day observed price evidence API. Affiliate disclosure: outbound purchase redirects (/go/{slug}) earn referral commissions at no extra cost to buyers."
+    "description": "Read-only verified DACH deal, 90-day observed price history, and authorized AWIN voucher API. Versioning policy: breaking changes move to /api/v2 with a minimum 90-day Deprecation and Sunset header window on /api/v1. Affiliate disclosure: outbound purchase redirects (/go/{slug}) earn referral commissions at no extra cost to buyers.",
+    "contact": {
+      "name": "DealRadar",
+      "url": "https://dealradar.me/de/developers"
+    }
   },
   "servers": [
     { "url": "https://dealradar.me" }
@@ -13,20 +17,50 @@
       "get": {
         "operationId": "findVerifiedOffers",
         "summary": "Look up verified DE offers by GTIN/EAN, slug, keyword query, category, or merchant",
+        "description": "Returns verified DACH offers including effective price after active vouchers, PAngV § 11 reference price basis, observed history depth, and affiliate referral URL.",
         "parameters": [
-          { "name": "market", "in": "query", "schema": { "type": "string", "default": "DE", "enum": ["DE"] } },
-          { "name": "gtin", "in": "query", "schema": { "type": "string" } },
-          { "name": "slug", "in": "query", "schema": { "type": "string" } },
-          { "name": "q", "in": "query", "schema": { "type": "string" } },
-          { "name": "category", "in": "query", "schema": { "type": "string" } },
-          { "name": "merchant", "in": "query", "schema": { "type": "string" } },
-          { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 } }
+          { "name": "market", "in": "query", "description": "Active market ISO code", "schema": { "type": "string", "default": "DE", "enum": ["DE"] } },
+          { "name": "gtin", "in": "query", "description": "8-14 digit EAN or UPC barcode", "schema": { "type": "string" } },
+          { "name": "slug", "in": "query", "description": "Exact DealRadar product slug", "schema": { "type": "string" } },
+          { "name": "q", "in": "query", "description": "Keyword or brand search string", "schema": { "type": "string" } },
+          { "name": "category", "in": "query", "description": "DealRadar category slug", "schema": { "type": "string" } },
+          { "name": "merchant", "in": "query", "description": "Exact shop name", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "description": "Max offers returned (1-25)", "schema": { "type": "integer", "minimum": 1, "maximum": 25, "default": 10 } }
         ],
         "responses": {
-          "200": { "description": "Matched offers with effective price, voucher, PAngV reference basis, and go_url" },
+          "200": {
+            "description": "Matched offers with effective price, voucher, PAngV reference basis, and go_url",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OffersResponse" }
+              }
+            }
+          },
           "304": { "description": "Not modified (matching ETag)" },
-          "400": { "description": "Unsupported market or invalid parameters" },
-          "429": { "description": "Rate limit exceeded" }
+          "400": {
+            "description": "Unsupported market or invalid query parameters",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded (honor Retry-After header)",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          }
         }
       }
     },
@@ -34,8 +68,151 @@
       "post": {
         "operationId": "mcpJsonRpc",
         "summary": "Stateless Streamable HTTP MCP JSON-RPC 2.0 endpoint (read-only tools)",
+        "description": "Accepts MCP JSON-RPC 2.0 requests (initialize, tools/list, tools/call, ping) and notifications (HTTP 202 empty body).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/McpRequest" }
+            }
+          }
+        },
         "responses": {
-          "200": { "description": "JSON-RPC 2.0 response" }
+          "200": {
+            "description": "JSON-RPC 2.0 response payload",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/McpResponse" }
+              }
+            }
+          },
+          "202": { "description": "Accepted JSON-RPC notification with empty body" },
+          "400": {
+            "description": "Malformed JSON-RPC request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/McpResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Invalid Origin header",
+            "content": {
+              "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/McpResponse" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Voucher": {
+        "type": "object",
+        "required": ["code", "title", "savings_eur", "attributable"],
+        "properties": {
+          "code": { "type": "string" },
+          "title": { "type": "string" },
+          "savings_eur": { "type": "number" },
+          "ends_at": { "type": ["string", "null"], "format": "date-time" },
+          "attributable": { "type": "boolean" }
+        }
+      },
+      "Offer": {
+        "type": "object",
+        "required": [
+          "product_id", "title", "shop_name", "market", "currency", "availability",
+          "sale_price", "discount_percent", "effective_price", "effective_discount_percent",
+          "observed_days", "is_verified_historical_low", "checked_at",
+          "canonical_url", "markdown_url", "go_url", "disclosure"
+        ],
+        "properties": {
+          "product_id": { "type": "string" },
+          "slug": { "type": ["string", "null"] },
+          "title": { "type": "string" },
+          "brand": { "type": ["string", "null"] },
+          "gtin": { "type": ["string", "null"] },
+          "mpn": { "type": ["string", "null"] },
+          "shop_name": { "type": "string" },
+          "market": { "type": "string" },
+          "currency": { "type": "string" },
+          "availability": { "type": "string", "enum": ["in_stock", "out_of_stock"] },
+          "sale_price": { "type": "number" },
+          "original_price": { "type": ["number", "null"] },
+          "discount_percent": { "type": "integer" },
+          "effective_price": { "type": "number" },
+          "effective_discount_percent": { "type": "integer" },
+          "reference_basis": { "type": ["string", "null"], "enum": ["uvp", "merchant_previous", "observed_history", null] },
+          "observed_days": { "type": "integer" },
+          "is_verified_historical_low": { "type": "boolean" },
+          "historical_low_price": { "type": ["number", "null"] },
+          "checked_at": { "type": "string", "format": "date-time" },
+          "voucher": { "oneOf": [{ "$ref": "#/components/schemas/Voucher" }, { "type": "null" }] },
+          "canonical_url": { "type": "string", "format": "uri" },
+          "markdown_url": { "type": "string", "format": "uri" },
+          "go_url": { "type": "string", "format": "uri" },
+          "disclosure": { "type": "string" }
+        }
+      },
+      "OffersResponse": {
+        "type": "object",
+        "required": ["market", "count", "disclosure", "offers"],
+        "properties": {
+          "market": { "type": "string" },
+          "count": { "type": "integer" },
+          "disclosure": { "type": "string" },
+          "offers": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Offer" }
+          }
+        }
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "required": ["type", "title", "status", "code", "detail", "resolution"],
+        "properties": {
+          "type": { "type": "string", "format": "uri" },
+          "title": { "type": "string" },
+          "status": { "type": "integer" },
+          "code": { "type": "string" },
+          "detail": { "type": "string" },
+          "resolution": { "type": "string" }
+        }
+      },
+      "McpRequest": {
+        "type": "object",
+        "required": ["jsonrpc", "method"],
+        "properties": {
+          "jsonrpc": { "type": "string", "enum": ["2.0"] },
+          "id": { "type": ["string", "integer", "null"] },
+          "method": { "type": "string" },
+          "params": { "type": "object" }
+        }
+      },
+      "McpResponse": {
+        "type": "object",
+        "required": ["jsonrpc"],
+        "properties": {
+          "jsonrpc": { "type": "string", "enum": ["2.0"] },
+          "id": { "type": ["string", "integer", "null"] },
+          "result": { "type": "object" },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "integer" },
+              "message": { "type": "string" }
+            }
+          }
         }
       }
     }

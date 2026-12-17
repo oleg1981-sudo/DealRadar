@@ -172,7 +172,8 @@
     "vouchers": "Rabattkoder",
     "solarIndex": "Solar EUR/kWh-index",
     "chairFit": "Stolsanpassning",
-    "setups": "Hårdvarupaket"
+    "setups": "Hårdvarupaket",
+    "developers": "API & MCP"
   },
   "consent": {
     "title": "Vi värnar om din integritet",

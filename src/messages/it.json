@@ -172,7 +172,8 @@
     "vouchers": "Codici sconto",
     "solarIndex": "Indice Solare EUR/kWh",
     "chairFit": "Calcolatore sedia",
-    "setups": "Configurazioni"
+    "setups": "Configurazioni",
+    "developers": "API e MCP"
   },
   "consent": {
     "title": "Teniamo alla tua privacy",

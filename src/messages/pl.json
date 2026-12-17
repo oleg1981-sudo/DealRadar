@@ -172,7 +172,8 @@
     "vouchers": "Kody rabatowe",
     "solarIndex": "Indeks Solar EUR/kWh",
     "chairFit": "Kalkulator fotela",
-    "setups": "Zestawy sprzętowe"
+    "setups": "Zestawy sprzętowe",
+    "developers": "API i MCP"
   },
   "consent": {
     "title": "Szanujemy Twoją prywatność",

@@ -16,12 +16,15 @@ const CATEGORY_EXACT = {
   'Input Devices': 'electronics', 'Mobile Phone Accessories': 'electronics', 'Printers': 'electronics',
   'Printer Consumables': 'electronics', 'Peripherals': 'electronics', 'RAM': 'electronics',
   'Software': 'electronics', 'Power Supplies': 'electronics', 'Cameras': 'electronics',
-  'Monitors': 'electronics', 'Storage': 'electronics', 'Networking': 'electronics',
+  'Monitors': 'electronics', 'Storage': 'electronics', 'Networking': 'electronics', 'Keyboards': 'electronics',
   // home & garden
   'Bathrooms & Accessories': 'home-garden', 'Lighting': 'home-garden', 'Tables': 'home-garden',
   'House Accessories': 'home-garden', 'Power Tools': 'home-garden', 'Tools': 'home-garden',
   'Furniture': 'home-garden', 'Kitchen': 'home-garden', 'Garden': 'home-garden',
-  'Office Supplies': 'home-garden',
+  'Office Supplies': 'home-garden', 'Deep Fryers': 'home-garden', 'Heating & Cooling': 'home-garden',
+  'Small Kitchen Appliances': 'home-garden', 'Kitchen Appliances': 'home-garden', 'Vacuum Cleaners': 'home-garden',
+  'Air Purifiers': 'home-garden', 'Fans': 'home-garden', 'Blenders': 'home-garden', 'Coolers': 'home-garden',
+  'Hair Care': 'beauty', 'Hair Dryers': 'beauty', 'Hair Stylers': 'beauty',
   // sports / beauty / pets / health / food / toys / books / auto
   'Fitness': 'sports', 'Fitness Equipment': 'sports', 'Outdoor': 'sports', 'Football': 'sports',
   'Beauty': 'beauty', 'Cosmetics': 'beauty', 'Fragrance': 'beauty', 'Skincare': 'beauty',
@@ -66,6 +69,10 @@ const NAME_CATEGORY_OVERRIDES = [
   [/schlafanzug|pyjama|nachthemd|strampler|(baby|sommer|winter)schlafsack/i, 'fashion'],
   // Baby comfort blankets / plush loveys (Zizzz.de Schmusetuch).
   [/schmusetuch/i, 'toys'],
+  // Hair-care / styling appliances (Shark Beauty).
+  [/flexstyle|speedstyle|cryoglow|smoothstyle|haartrockner|haarstyler|lockenstab/i, 'beauty'],
+  // Small home, kitchen, cooling & floor-care appliances (SharkNinja DE).
+  [/hei[ßs]{1,2}luftfritteuse|air\s?fryer|staubsauger|wischsauger|hydrovac|dampfreiniger|k[üu]hlbox|frostvault|ventilator|flex\s?breeze|luftreiniger|eismaschine|creami|standmixer|multikocher|foodi|woodfire|slushi/i, 'home-garden'],
 ];
 
 function nameOverrideCategory(productName) {
@@ -86,6 +93,8 @@ const ADVERTISER_CATEGORY = [
   [/sinocare/i, 'health'],
   [/subside\s+sports/i, 'sports'],
   [/glamory/i, 'fashion'],
+  [/\bimou\b/i, 'electronics'],
+  [/xp[-\s]?pen/i, 'electronics'],
 ];
 
 function advertiserCategory(advertiserName) {

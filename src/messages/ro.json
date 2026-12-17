@@ -172,7 +172,8 @@
     "vouchers": "Coduri reducere",
     "solarIndex": "Indice Solar EUR/kWh",
     "chairFit": "Calculator scaun",
-    "setups": "Configurații hardware"
+    "setups": "Configurații hardware",
+    "developers": "API și MCP"
   },
   "consent": {
     "title": "Respectăm confidențialitatea dumneavoastră",

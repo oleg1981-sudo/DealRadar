@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getDealBySlug, queryDeals } from '@/lib/db/deals.repo';
+import { lookupDealsByGtin } from '@/lib/db/gtin';
 import { queryPriceHistory } from '@/lib/db/price-history.repo';
 import { getPromotionsForMerchant, type MerchantPromotion } from '@/lib/db/promotions.repo';
-import { supabase, supabaseConfigured } from '@/lib/db/supabase';
 import { rateLimitDeals } from '@/lib/cache/redis';
 import { isActiveCountry } from '@/lib/geo/countries';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
@@ -17,37 +17,64 @@ export const runtime = 'nodejs';
 const DISCLOSURE =
   'DealRadar may earn a commission when you buy through outbound links (/go/<slug>), at no extra cost to you.';
 
-async function lookupByGtin(gtin: string, market: CountryCode): Promise<NormalizedDeal[]> {
-  const clean = gtin.replace(/[^\d]/g, '');
-  if (clean.length < 8 || clean.length > 14) return [];
-  if (supabaseConfigured()) {
-    const { data, error } = await supabase()
-      .from('deals')
-      .select('*')
-      .eq('country', market)
-      .eq('hidden', false)
-      .or(`ean_code.eq.${clean},upc_code.eq.${clean}`)
-      .limit(10);
-    if (!error && data?.length) {
-      const slugs = data.map((r: { slug?: string }) => r.slug).filter(Boolean) as string[];
-      const resolved = await Promise.all(slugs.map((s) => getDealBySlug(s, market).catch(() => null)));
-      return resolved.filter((d): d is NormalizedDeal => d !== null);
-    }
-  }
-  const pool = await queryDeals({ country: market, limit: 200, includeLowTicket: true });
-  return pool.filter((d) => d.eanCode === clean || d.upcCode === clean);
+const STANDARD_API_HEADERS = {
+  'API-Version': '1.0.0',
+  'RateLimit-Limit': '60',
+  'RateLimit-Policy': '60;w=60',
+  Link: '<https://dealradar.me/openapi.json>; rel="service-desc"',
+};
+
+function problemJson(
+  status: number,
+  code: string,
+  title: string,
+  detail: string,
+  resolution: string,
+  extraHeaders?: Record<string, string>,
+) {
+  return new NextResponse(
+    JSON.stringify({
+      type: `https://dealradar.me/de/developers#${code}`,
+      title,
+      status,
+      code,
+      detail,
+      resolution,
+    }),
+    {
+      status,
+      headers: {
+        ...STANDARD_API_HEADERS,
+        'Content-Type': 'application/problem+json; charset=utf-8',
+        ...extraHeaders,
+      },
+    },
+  );
 }
 
 export async function GET(req: NextRequest) {
   const { success } = await rateLimitDeals(clientIp(req));
   if (!success) {
-    return NextResponse.json({ error: 'rate_limited' }, { status: 429 });
+    return problemJson(
+      429,
+      'rate_limit_exceeded',
+      'Too Many Requests',
+      'You have exceeded the per-minute request quota for /api/v1/offers.',
+      'Wait for the Retry-After window (60 seconds) before retrying.',
+      { 'Retry-After': '60' },
+    );
   }
 
   const sp = req.nextUrl.searchParams;
   const rawMarket = (sp.get('market') ?? 'DE').trim().toUpperCase();
   if (!isActiveCountry(rawMarket)) {
-    return NextResponse.json({ error: 'unsupported_market', supported: ['DE'] }, { status: 400 });
+    return problemJson(
+      400,
+      'unsupported_market',
+      'Unsupported Market',
+      `Market "${rawMarket}" is not active on DealRadar.`,
+      'Pass market=DE (currently the only active market).',
+    );
   }
   const market = rawMarket as CountryCode;
 
@@ -57,7 +84,13 @@ export async function GET(req: NextRequest) {
   const merchant = sp.get('merchant')?.trim() || '';
   const category = sp.get('category')?.trim() || '';
   if (category && !CATEGORY_SLUGS.includes(category as CategorySlug)) {
-    return NextResponse.json({ error: 'unknown_category' }, { status: 400 });
+    return problemJson(
+      400,
+      'unknown_category',
+      'Unknown Category',
+      `Category "${category}" is not a valid DealRadar category slug.`,
+      `Use one of: ${CATEGORY_SLUGS.join(', ')}.`,
+    );
   }
 
   const rawLimit = Number.parseInt(sp.get('limit') ?? '10', 10);
@@ -68,7 +101,7 @@ export async function GET(req: NextRequest) {
     const one = await getDealBySlug(slug, market);
     if (one) deals = [one];
   } else if (gtin) {
-    deals = await lookupByGtin(gtin, market);
+    deals = await lookupDealsByGtin(gtin, market);
   } else {
     deals = await queryDeals({
       country: market,
@@ -87,9 +120,8 @@ export async function GET(req: NextRequest) {
   );
   const promoMap = new Map<string, MerchantPromotion[]>(promoEntries.map(([k, v]) => [k, [...v]]));
 
-  const histories = slice.length <= 5
-    ? await Promise.all(slice.map((d) => queryPriceHistory(d.productId).catch(() => [])))
-    : slice.map(() => []);
+  const histories =
+    slice.length <= 5 ? await Promise.all(slice.map((d) => queryPriceHistory(d.productId).catch(() => []))) : slice.map(() => []);
 
   const base = siteUrl();
   let minTtl = 3600;
@@ -146,6 +178,7 @@ export async function GET(req: NextRequest) {
   const ifNoneMatch = req.headers.get('if-none-match');
   const maxAge = Math.max(60, Math.min(300, minTtl));
   const headers = {
+    ...STANDARD_API_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     ETag: etag,
     'Cache-Control': `public, s-maxage=${maxAge}, stale-while-revalidate=600`,

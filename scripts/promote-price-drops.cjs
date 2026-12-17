@@ -70,12 +70,15 @@ function decidePromotion(currentPrice, series, { dropPct = DROP_PCT, minDays = M
   let i = prices.length - 1;
   while (i >= 0 && Math.abs(prices[i] - currentPrice) < 0.005) i--;
   if (i >= 0 && currentPrice > prices[i]) return null;
-  // Highest price observed on ≥ sustainDays distinct days.
+  // Highest price observed on ≥ sustainDays distinct days BEFORE the current flat run,
+  // anchored to the LOWEST prior price in that 30-day window (PAngV § 11 / EuGH C-330/23).
+  const priorPrices = i >= 0 ? prices.slice(0, i + 1) : [];
+  if (!priorPrices.length) return null;
   const dayCounts = new Map();
-  for (const v of byDay.values()) dayCounts.set(v, (dayCounts.get(v) || 0) + 1);
+  for (const v of priorPrices) dayCounts.set(v, (dayCounts.get(v) || 0) + 1);
   const sustained = [...dayCounts.entries()].filter(([, n]) => n >= sustainDays).map(([v]) => v);
   if (!sustained.length) return null;
-  const baseline = Math.max(...sustained);
+  const baseline = Math.min(...priorPrices);
   const dropFraction = (baseline - currentPrice) / baseline;
   if (dropFraction * 100 < dropPct) return null;
   // A drop past the sanity ceiling is treated as a data glitch, not a deal —

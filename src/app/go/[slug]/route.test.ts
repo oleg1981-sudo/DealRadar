@@ -141,4 +141,16 @@ describe('GET /go/[slug]', () => {
     expect(res.status).toBe(302);
     expect(res.headers.get('location')).toContain('https://www.awin1.com/');
   });
+
+  it('forwards sanitized GA clickref3 through /go/[slug] without pipe characters', async () => {
+    const req = new NextRequest(
+      'https://dealradar.me/go/renogy-lifepo4-200ah-awin-1?c=web&clickref3=GA1.1.123456.1720000000_987654321',
+      { headers: { 'user-agent': 'Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36' } },
+    );
+    const res = await GET(req, { params: { slug: 'renogy-lifepo4-200ah-awin-1' } });
+    expect(res.status).toBe(302);
+    const u = new URL(res.headers.get('location') ?? '');
+    expect(u.searchParams.get('clickref3')).toBe('GA1.1.123456.1720000000_987654321');
+    expect(u.searchParams.get('clickref4')).toBe('web');
+  });
 });

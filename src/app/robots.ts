@@ -43,6 +43,8 @@ const DISALLOW = [
   '/api/travel-launch',
   '/api/travel-notify',
   '/api/widget',
+  '/api/md-home',
+  '/api/md-404',
   '/*/search',    // internal search results (noindex'd as belt; blocked as suspenders)
   '/*?*seed=',    // random-shuffle seed → infinite unique-URL space
   // Facet/sort params (?brand=, ?shop=, ?sort=, ?minPrice=, ?maxPrice=, ?minDiscount=)

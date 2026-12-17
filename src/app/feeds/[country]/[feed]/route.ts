@@ -3,6 +3,7 @@ import { queryDeals } from '@/lib/db/deals.repo';
 import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
 import { isActiveCountry } from '@/lib/geo/countries';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import { computeExpectedYieldScore, diversifyByMerchant, isJunkOffer } from '@/lib/utils/deal-yield';
 import type { CountryCode } from '@/lib/providers/types';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
 import { siteUrl } from '@/lib/utils/site-url';
@@ -26,20 +27,27 @@ export async function GET(
   }
 
   const base = siteUrl();
-  const deals = await queryDeals({
+  const selfUrl = `${base}/feeds/${country.toLowerCase()}/${feed}`;
+  const rawDeals = await queryDeals({
     country: country as CountryCode,
-    minPrice: feed === 'high-ticket.xml' ? 100 : 15,
-    sort: feed === 'high-ticket.xml' ? 'price-desc' : 'discount',
-    limit: 40,
+    minPrice: feed === 'high-ticket.xml' ? 100 : 20,
+    sort: feed === 'high-ticket.xml' ? 'price-desc' : 'price-desc',
+    limit: 80,
   }).catch(() => []);
 
-  const merchantIds = [...new Set(deals.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
+  const cleanDeals = rawDeals.filter((d) => !isJunkOffer(d) && d.discountPercent <= 85);
+  const rankedDeals = diversifyByMerchant(
+    cleanDeals.sort((a, b) => computeExpectedYieldScore(b) - computeExpectedYieldScore(a)),
+    { maxPerMerchant: 2, topSlots: 25 },
+  );
+
+  const merchantIds = [...new Set(rankedDeals.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
   const promoEntries = await Promise.all(
     merchantIds.map(async (mid) => [mid, await getPromotionsForMerchant(mid).catch(() => [])] as const),
   );
   const promoMap = new Map(promoEntries);
 
-  const items = deals
+  const items = rankedDeals
     .map((deal) => {
       const promos = deal.merchantId ? promoMap.get(deal.merchantId) ?? [] : [];
       const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl: base });
@@ -67,10 +75,11 @@ export async function GET(
     .join('\n');
 
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0">
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
 <channel>
   <title>${xmlEscape(`DealRadar ${country} — ${feed.replace('.xml', '')}`)}</title>
   <link>${xmlEscape(`${base}/${country.toLowerCase()}`)}</link>
+  <atom:link href="${xmlEscape(selfUrl)}" rel="self" type="application/rss+xml" />
   <description>${xmlEscape('Verifizierte DACH Hardware-Preise und Gutscheine · ' + DISCLOSURE)}</description>
 ${xmlItems}
 </channel>

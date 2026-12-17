@@ -16,6 +16,7 @@ export function Footer() {
             <Link href={`/${locale}/solar-speicher-preisindex`} className={linkCls}>{t('solarIndex')}</Link>
             <Link href={`/${locale}/stuhl-passt-unter-schreibtisch`} className={linkCls}>{t('chairFit')}</Link>
             <Link href={`/${locale}/setups`} className={linkCls}>{t('setups')}</Link>
+            <Link href={`/${locale}/developers`} className={linkCls}>{t('developers')}</Link>
             <Link href={`/${locale}/imprint`} className={linkCls}>{t('imprint')}</Link>
             <Link href={`/${locale}/privacy`} className={linkCls}>{t('privacy')}</Link>
             <Link href={`/${locale}/terms`} className={linkCls}>{t('terms')}</Link>

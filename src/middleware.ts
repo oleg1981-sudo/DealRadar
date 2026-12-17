@@ -6,15 +6,50 @@ import { siteUrl } from './lib/utils/site-url';
 
 const handleIntl = createMiddleware(routing);
 
-/** Paths served from the CDN cache — must match the cache-header sources in
- *  next.config.mjs (`/:locale/deal/:slug` and its `/md` variant). */
-const CDN_CACHED_PATH = new RegExp(`^/(?:${routing.locales.join('|')})/deal/`);
+const LOCALE_GROUP = routing.locales.join('|');
+const CDN_CACHED_PATH = new RegExp(`^/(?:${LOCALE_GROUP})/deal/`);
+const DEAL_HTML_PATH = new RegExp(`^/(${LOCALE_GROUP})/deal/([^/]+)/?$`);
+const HOME_PATH = new RegExp(`^/(?:(?:${LOCALE_GROUP})/?)?$`);
+const DE_ONLY_DACH_PATH = new RegExp(
+  `^/(?:${LOCALE_GROUP})/(?:gutscheine|solar-speicher-preisindex|stuhl-passt-unter-schreibtisch|setups|developers)(?:/|$)`,
+);
+const KNOWN_ROOT_SEGMENTS = new Set<string>([
+  ...routing.locales,
+  'api',
+  'go',
+  'feeds',
+  'sitemaps',
+  'sitemap.xml',
+  'robots.txt',
+  'llms.txt',
+  'openapi.json',
+  '.well-known',
+  'manifest.webmanifest',
+  'icon.png',
+  'apple-icon.png',
+  'favicon.ico',
+]);
+
+function wantsMarkdown(req: NextRequest): boolean {
+  const accept = (req.headers.get('accept') || '').toLowerCase();
+  if (!accept.includes('text/markdown')) return false;
+  const mdIdx = accept.indexOf('text/markdown');
+  const htmlIdx = accept.indexOf('text/html');
+  return htmlIdx < 0 || mdIdx < htmlIdx;
+}
+
+function appendVaryAccept(res: NextResponse): void {
+  const current = res.headers.get('vary');
+  if (!current) {
+    res.headers.set('Vary', 'Accept');
+  } else if (!current.toLowerCase().includes('accept')) {
+    res.headers.set('Vary', `${current}, Accept`);
+  }
+}
 
 export default function middleware(req: NextRequest) {
   // Canonical host consolidation: only redirect exact `www.<trusted-apex>`
-  // derived from Host + siteUrl() (never x-forwarded-host) to a fixed origin,
-  // normalizing leading slashes so protocol-relative paths (`//evil.com`) never
-  // turn into open redirects, and mark no-store.
+  // derived from Host + siteUrl() (never x-forwarded-host) to a fixed origin.
   const trustedOrigin = new URL(siteUrl());
   const requestHost = (req.headers.get('host') || req.nextUrl.host || '')
     .split(',')[0]
@@ -35,21 +70,45 @@ export default function middleware(req: NextRequest) {
     });
   }
 
+  const pathname = req.nextUrl.pathname;
+
+  // Content negotiation for AI/agent clients sending Accept: text/markdown.
+  if (wantsMarkdown(req)) {
+    if (HOME_PATH.test(pathname)) {
+      const res = NextResponse.rewrite(new URL('/api/md-home', req.url));
+      appendVaryAccept(res);
+      return res;
+    }
+    const dealMatch = pathname.match(DEAL_HTML_PATH);
+    if (dealMatch) {
+      const res = NextResponse.rewrite(new URL(`/${dealMatch[1]}/deal/${dealMatch[2]}/md`, req.url));
+      appendVaryAccept(res);
+      return res;
+    }
+    const firstSegment = pathname.split('/')[1] || '';
+    if (firstSegment && !KNOWN_ROOT_SEGMENTS.has(firstSegment)) {
+      const res = NextResponse.rewrite(new URL(`/api/md-404?path=${encodeURIComponent(pathname)}`, req.url));
+      appendVaryAccept(res);
+      return res;
+    }
+  }
+
   const res = handleIntl(req);
 
-  // A CDN-cached response must NEVER carry a per-visitor Set-Cookie: the first
-  // visitor's cookie would be stored in the cache entry and replayed to every
-  // later visitor behind it — pinning them to that visitor's detected country.
-  // Also strip next-intl's HTTP `Link: ... rel="alternate"; hreflang="..."`
-  // header on deal pages (and /md): deal pages canonicalise to one
-  // content-language URL (commit baf8c50), and emitting 13 hreflang alternates
-  // alongside a cross-locale canonical sends contradictory search signals.
-  if (CDN_CACHED_PATH.test(req.nextUrl.pathname)) {
+  if (HOME_PATH.test(pathname)) {
+    appendVaryAccept(res);
+  }
+
+  // Strip next-intl HTTP Link hreflang headers on single-canonical DE-only DACH pages.
+  if (DE_ONLY_DACH_PATH.test(pathname)) {
+    res.headers.delete('link');
+  }
+
+  // A CDN-cached response must NEVER carry a per-visitor Set-Cookie or conflicting hreflang Link header.
+  if (CDN_CACHED_PATH.test(pathname)) {
     res.headers.delete('set-cookie');
     res.headers.delete('link');
-    // Cloudflare Free ignores `Vary: RSC`: if an unparameterized cold request
-    // arrives with `RSC: 1` or `Next-Router-Prefetch: 1`, prevent the CDN from
-    // storing a React Flight payload under the public HTML URL.
+    appendVaryAccept(res);
     if (req.headers.has('rsc') || req.headers.has('next-router-prefetch')) {
       res.headers.set('CDN-Cache-Control', 'no-store');
       res.headers.set('Netlify-CDN-Cache-Control', 'no-store');
@@ -58,8 +117,7 @@ export default function middleware(req: NextRequest) {
     return res;
   }
 
-  // If geo cookie isn't set yet, extract platform edge geo headers and clamp to
-  // currently active markets so visitors in unlaunched regions still browse deals.
+  // If geo cookie isn't set yet, extract platform edge geo headers and clamp to active markets.
   if (!req.cookies.has('dr_location')) {
     const headerCountry = (
       req.headers.get('x-nf-country') ||
@@ -68,13 +126,11 @@ export default function middleware(req: NextRequest) {
       DEFAULT_COUNTRY
     ).toUpperCase();
 
-    const matchedCountry = isActiveCountry(headerCountry)
-      ? headerCountry
-      : DEFAULT_COUNTRY;
+    const matchedCountry = isActiveCountry(headerCountry) ? headerCountry : DEFAULT_COUNTRY;
 
     res.cookies.set('dr_location', `${matchedCountry}|`, {
       path: '/',
-      maxAge: 30 * 24 * 60 * 60, // 30 days
+      maxAge: 30 * 24 * 60 * 60,
       sameSite: 'lax',
     });
   }

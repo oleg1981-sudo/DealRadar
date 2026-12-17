@@ -172,7 +172,8 @@
     "vouchers": "Rabattkoder",
     "solarIndex": "Solar EUR/kWh-indeks",
     "chairFit": "Stolpassform-kalkulator",
-    "setups": "Maskinvare-oppsett"
+    "setups": "Maskinvare-oppsett",
+    "developers": "API & MCP"
   },
   "consent": {
     "title": "Vi verdsetter ditt personvern",

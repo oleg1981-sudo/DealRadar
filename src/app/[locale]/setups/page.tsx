@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { setRequestLocale } from 'next-intl/server';
 import { CURATED_SETUPS } from '@/lib/tools/setups';
-import { localizedAlternates } from '@/lib/seo/alternates';
+import { siteUrl } from '@/lib/utils/site-url';
 
 export const revalidate = 3600;
 
@@ -10,12 +10,12 @@ interface Props {
   params: { locale: string };
 }
 
-export async function generateMetadata({ params }: Props): Promise<Metadata> {
+export async function generateMetadata(): Promise<Metadata> {
   return {
     title: 'Geprüfte Hardware-Setups & Live-Preislisten (DACH) | DealRadar',
     description:
       'Gepflegte Hardware-Konfigurationen (UGREEN NASync, Hollyland Audio, Renogy LiFePO4, Ergonomie) mit verifizierten DACH-Preisen und Einbettungs-Widget.',
-    alternates: localizedAlternates(params.locale, '/setups'),
+    alternates: { canonical: `${siteUrl()}/de/setups` },
   };
 }
 

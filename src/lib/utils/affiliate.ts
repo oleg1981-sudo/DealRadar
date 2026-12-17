@@ -70,6 +70,13 @@ export function decodeSubId(
   return { country, category, productId };
 }
 
+const TERTIARY_SUBID_PARAM: Record<string, string> = {
+  kelkoo: 'custom3',
+  awin: 'clickref3',
+  tradedoubler: 'epi3',
+  strackr: 'subid3',
+};
+
 export interface AffiliateDecorationOptions {
   shopUrl: string;
   source: string;
@@ -77,6 +84,7 @@ export interface AffiliateDecorationOptions {
   category?: string;
   productId?: string;
   channel?: string;
+  gaSubId?: string;
 }
 
 export const AWIN_MAX_CLICKREF_LEN = 50;
@@ -102,7 +110,7 @@ export function resolvePostbackProductId(subid: string, secondaryId: string): st
 }
 
 export function decorateAffiliateUrl(options: AffiliateDecorationOptions): string {
-  const { shopUrl, source, country, category, productId, channel } = options;
+  const { shopUrl, source, country, category, productId, channel, gaSubId } = options;
   const param = SUBID_PARAM[source];
   if (!param || !shopUrl) return shopUrl;
   try {
@@ -113,6 +121,13 @@ export function decorateAffiliateUrl(options: AffiliateDecorationOptions): strin
     // fits within 50 chars so postback attribution survives truncation.
     if (source === 'awin' && productId && productId.length <= AWIN_MAX_CLICKREF_LEN) {
       url.searchParams.set('clickref2', productId);
+    }
+    if (gaSubId) {
+      const tertiaryParam = TERTIARY_SUBID_PARAM[source];
+      const cleanedGa = gaSubId.replace(/\|/g, '_').replace(/[^A-Za-z0-9._-]/g, '').slice(0, AWIN_MAX_CLICKREF_LEN);
+      if (tertiaryParam && cleanedGa) {
+        url.searchParams.set(tertiaryParam, cleanedGa);
+      }
     }
     if (source === 'awin' && channel) {
       const sanitized = channel.toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, AWIN_MAX_CLICKREF_LEN);

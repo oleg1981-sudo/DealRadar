@@ -56,6 +56,13 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
     }
   }
 
+  const gaSubId =
+    req.nextUrl.searchParams.get('clickref3') ||
+    req.nextUrl.searchParams.get('custom3') ||
+    req.nextUrl.searchParams.get('epi3') ||
+    req.nextUrl.searchParams.get('subid3') ||
+    undefined;
+
   const target = decorateAffiliateUrl({
     shopUrl: deal.shopUrl,
     source: deal.source,
@@ -63,6 +70,7 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
     category: deal.category,
     productId: deal.productId,
     channel,
+    gaSubId,
   });
 
   try {

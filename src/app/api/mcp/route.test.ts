@@ -4,6 +4,7 @@ import type { NormalizedDeal } from '@/lib/providers/types';
 
 const h = vi.hoisted(() => ({
   deal: null as NormalizedDeal | null,
+  gtinQueries: [] as string[],
 }));
 
 vi.mock('@/lib/cache/redis', () => ({
@@ -13,6 +14,13 @@ vi.mock('@/lib/cache/redis', () => ({
 vi.mock('@/lib/db/deals.repo', () => ({
   getDealBySlug: vi.fn(async () => h.deal),
   queryDeals: vi.fn(async () => (h.deal ? [h.deal] : [])),
+}));
+
+vi.mock('@/lib/db/gtin', () => ({
+  lookupDealsByGtin: vi.fn(async (gtin: string) => {
+    h.gtinQueries.push(gtin);
+    return h.deal ? [h.deal] : [];
+  }),
 }));
 
 vi.mock('@/lib/db/price-history.repo', () => ({
@@ -34,15 +42,16 @@ vi.mock('@/lib/utils/site-url', () => ({ siteUrl: () => 'https://dealradar.me' }
 
 import { POST, GET } from './route';
 
-function rpcReq(body: unknown) {
+function rpcReq(body: unknown, headers: Record<string, string> = {}) {
   return new NextRequest('https://dealradar.me/api/mcp', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(body),
   });
 }
 
 beforeEach(() => {
+  h.gtinQueries.length = 0;
   h.deal = {
     productId: 'awin:DE:adv127459:1',
     productName: 'Renogy LiFePO4 200Ah',
@@ -67,7 +76,7 @@ beforeEach(() => {
     lastUpdated: '2026-12-16T00:00:00.000Z',
     lastVerified: '2026-12-17T04:00:00.000Z',
     slug: 'renogy-lifepo4-200ah-awin-1',
-    eanCode: null,
+    eanCode: '0712345678901',
     upcCode: null,
     mpn: null,
     modelNumber: null,
@@ -79,12 +88,21 @@ beforeEach(() => {
 });
 
 describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
-  it('exposes server metadata on GET and 4 readOnly tools on initialize + tools/list', async () => {
-    const infoRes = await GET();
-    expect(infoRes.status).toBe(200);
-    expect((await infoRes.json()).tools).toContain('find_exact_offer');
+  it('returns 405 Method Not Allowed on GET (non-SSE Streamable HTTP spec) and 202 empty body on notifications', async () => {
+    const getRes = await GET();
+    expect(getRes.status).toBe(405);
+    expect(getRes.headers.get('allow')).toBe('POST, OPTIONS');
+    expect(getRes.headers.get('content-type')).toContain('application/problem+json');
 
+    const notifRes = await POST(rpcReq({ jsonrpc: '2.0', method: 'notifications/initialized' }));
+    expect(notifRes.status).toBe(202);
+    expect(await notifRes.text()).toBe('');
+  });
+
+  it('exposes 4 readOnly tools on initialize + tools/list with MCP-Protocol-Version CORS header', async () => {
     const initRes = await POST(rpcReq({ jsonrpc: '2.0', id: 1, method: 'initialize' }));
+    expect(initRes.headers.get('mcp-protocol-version')).toBe('2025-03-26');
+    expect(initRes.headers.get('access-control-allow-headers')).toContain('MCP-Protocol-Version');
     const initJson = await initRes.json();
     expect(initJson.result.serverInfo.name).toBe('dealradar-mcp');
 
@@ -96,26 +114,41 @@ describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
     }
   });
 
-  it('executes find_exact_offer and returns verified metadata plus /go/[slug]?c=mcp link', async () => {
+  it('uses direct GTIN lookup on find_exact_offer and returns isError:true on unsupported markets', async () => {
     const callRes = await POST(
       rpcReq({
         jsonrpc: '2.0',
         id: 3,
         method: 'tools/call',
-        params: { name: 'find_exact_offer', arguments: { slug: 'renogy-lifepo4-200ah-awin-1' } },
+        params: { name: 'find_exact_offer', arguments: { gtin: '0712345678901' } },
       }),
     );
     const json = await callRes.json();
+    expect(h.gtinQueries).toEqual(['0712345678901']);
     expect(json.result.structuredContent).toMatchObject({
       found: true,
       effective_price: 449,
       is_verified_historical_low: true,
       go_url: 'https://dealradar.me/go/renogy-lifepo4-200ah-awin-1?c=mcp',
     });
+
+    const badMarketRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'find_exact_offer', arguments: { market: 'US', query: 'nas' } },
+      }),
+    );
+    const badMarketJson = await badMarketRes.json();
+    expect(badMarketJson.result.isError).toBe(true);
   });
 
-  it('returns JSON-RPC method-not-found error on unknown methods', async () => {
-    const errRes = await POST(rpcReq({ jsonrpc: '2.0', id: 4, method: 'resources/delete' }));
+  it('rejects malformed Origin headers with 403 and unknown methods with -32601', async () => {
+    const badOrigin = await POST(rpcReq({ jsonrpc: '2.0', id: 5, method: 'ping' }, { origin: 'not-a-valid-origin' }));
+    expect(badOrigin.status).toBe(403);
+
+    const errRes = await POST(rpcReq({ jsonrpc: '2.0', id: 6, method: 'resources/delete' }));
     const json = await errRes.json();
     expect(json.error.code).toBe(-32601);
   });

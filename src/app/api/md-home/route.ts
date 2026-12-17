@@ -1,0 +1,66 @@
+import { NextResponse } from 'next/server';
+import { queryDeals } from '@/lib/db/deals.repo';
+import { computeExpectedYieldScore, diversifyByMerchant, isJunkOffer } from '@/lib/utils/deal-yield';
+import { dealCanonicalUrl } from '@/lib/seo/deal-url';
+import { siteUrl } from '@/lib/utils/site-url';
+
+export const runtime = 'nodejs';
+
+export async function GET() {
+  const base = siteUrl();
+  const [highTicket, topDiscount] = await Promise.all([
+    queryDeals({ country: 'DE', minPrice: 40, sort: 'price-desc', limit: 60, excludeHomepageHidden: true }).catch(() => []),
+    queryDeals({ country: 'DE', sort: 'discount', limit: 60, excludeHomepageHidden: true }).catch(() => []),
+  ]);
+
+  const deduped = new Map<string, (typeof highTicket)[number]>();
+  for (const d of [...highTicket, ...topDiscount]) {
+    if (!isJunkOffer(d) && !deduped.has(d.productId)) deduped.set(d.productId, d);
+  }
+  const topDeals = diversifyByMerchant(
+    [...deduped.values()].sort((a, b) => computeExpectedYieldScore(b) - computeExpectedYieldScore(a)),
+    { maxPerMerchant: 2, topSlots: 10 },
+  ).slice(0, 10);
+
+  const dealLines = topDeals.map((d) => {
+    const canonical = dealCanonicalUrl(base, d.slug ?? d.productId, d.country);
+    return `- [${d.productName}](${canonical}) — ${d.salePrice.toFixed(2)} ${d.currency}${d.discountPercent > 0 ? ` (-${d.discountPercent}%)` : ''} at ${d.shopName} ([Markdown](${canonical}/md))`;
+  });
+
+  const md = [
+    '# DealRadar — Verified DACH Hardware Deals, Price History & Voucher Codes',
+    '',
+    'DealRadar tracks real daily prices, 90-day observed lows, and authorized AWIN voucher codes across German (DE) merchants.',
+    '',
+    '## Machine-Readable Surfaces',
+    '',
+    `- Agent instructions: ${base}/llms.txt`,
+    `- OpenAPI 3.1 spec: ${base}/openapi.json`,
+    `- AI catalog manifest: ${base}/.well-known/ai-catalog.json`,
+    `- REST Offers API: ${base}/api/v1/offers?market=DE&q=<query>`,
+    `- Streamable HTTP MCP server (POST JSON-RPC 2.0): ${base}/api/mcp`,
+    `- Developer documentation: ${base}/de/developers`,
+    `- Curated XML sitemap: ${base}/sitemap.xml`,
+    `- RSS feeds: ${base}/feeds/de/top-deals.xml`,
+    '',
+    '## DACH Decision Tools & Hubs',
+    '',
+    `- Solar & LiFePO4 EUR/kWh Index: ${base}/de/solar-speicher-preisindex`,
+    `- Ergonomic Chair Fit Calculator: ${base}/de/stuhl-passt-unter-schreibtisch`,
+    `- Verified Voucher Codes: ${base}/de/gutscheine`,
+    `- Curated Hardware Setups: ${base}/de/setups`,
+    '',
+    ...(dealLines.length ? ['## Featured Verified DE Offers', '', ...dealLines, ''] : []),
+    'Disclosure: DealRadar may earn a commission on qualifying purchases via outbound referral links (`/go/<slug>`), at no extra cost to buyers.',
+    '',
+  ].join('\n');
+
+  return new NextResponse(md, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      Vary: 'Accept',
+      'Cache-Control': 'public, s-maxage=600, stale-while-revalidate=3600',
+    },
+  });
+}

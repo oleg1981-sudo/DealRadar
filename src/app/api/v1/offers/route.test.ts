@@ -21,6 +21,10 @@ vi.mock('@/lib/db/deals.repo', () => ({
   queryDeals: vi.fn(async () => (h.deal ? [h.deal] : [])),
 }));
 
+vi.mock('@/lib/db/gtin', () => ({
+  lookupDealsByGtin: vi.fn(async () => (h.deal ? [h.deal] : [])),
+}));
+
 vi.mock('@/lib/db/price-history.repo', () => ({
   queryPriceHistory: vi.fn(async () => []),
 }));
@@ -120,9 +124,14 @@ describe('GET /api/v1/offers', () => {
     expect(res304.status).toBe(304);
   });
 
-  it('rejects unsupported markets with HTTP 400', async () => {
+  it('rejects unsupported markets with HTTP 400 RFC 9457 problem+json and includes RateLimit headers', async () => {
     const res = await GET(new NextRequest('https://dealradar.me/api/v1/offers?market=US&q=nas'));
     expect(res.status).toBe(400);
-    expect((await res.json()).error).toBe('unsupported_market');
+    expect(res.headers.get('content-type')).toContain('application/problem+json');
+    expect(res.headers.get('ratelimit-limit')).toBe('60');
+    expect(await res.json()).toMatchObject({
+      code: 'unsupported_market',
+      status: 400,
+    });
   });
 });
