@@ -49,9 +49,13 @@ const pgHeaders = {
 };
 
 async function awinGet(relationship) {
-  // accessToken as documented; never log the full URL.
-  const url = `${API}/publishers/${PUBLISHER_ID}/programmes?relationship=${encodeURIComponent(relationship)}&accessToken=${encodeURIComponent(TOKEN)}`;
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
+  const url = `${API}/publishers/${PUBLISHER_ID}/programmes?relationship=${encodeURIComponent(relationship)}`;
+  const res = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${TOKEN}`,
+      Accept: 'application/json',
+    },
+  });
   if (!res.ok) throw new Error(`AWIN ${relationship}: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
   return res.json();
 }
@@ -435,12 +439,18 @@ async function runMain() {
     let invitePendingLines = [];
     try {
       const invRes = await fetch(
-        `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers?partnershipStatus=INVITE_PENDING`,
+        `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers?partnershipStatus=INVITE_PENDING&limit=50`,
         { headers: { Authorization: `Bearer ${TOKEN}`, Accept: 'application/json' } },
       );
       if (invRes.ok) {
         const invJson = await invRes.json();
-        const invList = Array.isArray(invJson) ? invJson : Array.isArray(invJson?.advertisers) ? invJson.advertisers : [];
+        const invList = Array.isArray(invJson?.results)
+          ? invJson.results
+          : Array.isArray(invJson?.advertisers)
+            ? invJson.advertisers
+            : Array.isArray(invJson)
+              ? invJson
+              : [];
         invitePendingLines = invList
           .map((a) => ({
             id: Number(a.id ?? a.advertiserId ?? 0),

@@ -4,6 +4,8 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
   normalizePromotion,
+  inferDiscount,
+  inferMinSpend,
   parseRevokeArgs,
   mergeWithRevocations,
 } = require('../../../scripts/sync-awin-promotions.cjs');
@@ -11,6 +13,7 @@ const {
   splitDateWindows,
   normalizeAwinTransaction,
   summarizeLedger,
+  extractCommissionBounds,
 } = require('../../../scripts/awin-reconcile.cjs');
 
 describe('sync-awin-promotions & revocation tombstones', () => {
@@ -93,9 +96,48 @@ describe('sync-awin-promotions & revocation tombstones', () => {
     expect(xmas.status).toBe('revoked');
     expect(bu.status).toBe('active');
   });
+
+  it('extracts code-specific discounts, minSpend thresholds, and strips placeholder terms from live AWIN copy', () => {
+    expect(
+      inferDiscount('Black Friday Ansturm: Bis zu 800 € Rabatt + Exklusiver -15 € Code: BLACK15AF!'),
+    ).toEqual({ type: 'fixed', value: 15 });
+    expect(inferMinSpend('Neukunden-Gutschein 40€ ab 180€ MBW')).toBe(180);
+    expect(inferMinSpend('5% Rabatt auf das gesamte Sortiment ab 35,00 € Bestellwert')).toBe(35);
+
+    const promo = normalizePromotion(
+      {
+        promotionId: 4212299,
+        advertiser: { id: 19810, name: 'SharkNinja DE' },
+        title: '100€ Rabatt auf Shark Freestyle Max SV2002EU',
+        description: 'Für nur 99,99€: Shark Freestyle Max SV2002EU',
+        terms: 'x',
+        voucher: { code: 'SAUBER99', exclusive: false, attributable: false },
+        endDate: '2026-12-31T22:59:00+00:00',
+      },
+      '2026-12-17T12:00:00Z',
+    );
+    expect(promo.discount_type).toBe('fixed');
+    expect(promo.discount_value).toBe(100);
+    expect(promo.terms).toBeNull();
+  });
 });
 
 describe('awin-reconcile helpers', () => {
+  it('extracts percentage bounds from programmedetails.commissionRange with commissiongroups fallback', () => {
+    expect(
+      extractCommissionBounds(
+        { commissionRange: [{ min: 1, max: 3, type: 'percentage' }] },
+        null,
+      ),
+    ).toEqual({ minPct: 1, maxPct: 3 });
+
+    expect(
+      extractCommissionBounds(
+        { commissionRange: [{ min: 5, max: 10, type: 'amount' }] },
+        { commissionGroups: [{ percentage: 4 }, { percentage: 8 }] },
+      ),
+    ).toEqual({ minPct: 4, maxPct: 8 });
+  });
   it('splits 180 days into <= 31-day windows and computes advertiser P&L summary', () => {
     const windows = splitDateWindows('2026-06-20T00:00:00Z', '2026-12-17T00:00:00Z', 31);
     expect(windows.length).toBe(6);

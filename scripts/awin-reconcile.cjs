@@ -127,9 +127,52 @@ function summarizeLedger(transactions, clicksByAdvertiser = new Map()) {
     .sort((a, b) => (b.approvedEur + b.pendingEur) - (a.approvedEur + a.pendingEur));
 }
 
-async function awinFetch(url, token) {
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-  if (!res.ok) throw new Error(`AWIN API HTTP ${res.status} on ${url.split('?')[0]}`);
+const TARGET_REGIONS = new Set(['DE', 'AT', 'CH']);
+const MIN_REQUEST_GAP_MS = 3200; // <= 18.75 req/min to stay below AWIN's 20 req/min rate limit
+let lastRequestAt = 0;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractCommissionBounds(details, groups) {
+  const ranges = Array.isArray(details?.commissionRange) ? details.commissionRange : [];
+  const pctRanges = ranges.filter((r) => String(r?.type || '').toLowerCase() === 'percentage');
+  const mins = pctRanges.map((r) => Number(r.min)).filter((n) => Number.isFinite(n) && n > 0);
+  const maxs = pctRanges.map((r) => Number(r.max)).filter((n) => Number.isFinite(n) && n > 0);
+  if (mins.length || maxs.length) {
+    return {
+      minPct: mins.length ? Math.min(...mins) : maxs.length ? Math.min(...maxs) : null,
+      maxPct: maxs.length ? Math.max(...maxs) : mins.length ? Math.max(...mins) : null,
+    };
+  }
+  const pcts = (Array.isArray(groups?.commissionGroups) ? groups.commissionGroups : [])
+    .map((g) => Number(g.percentage))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  return {
+    minPct: pcts.length ? Math.min(...pcts) : null,
+    maxPct: pcts.length ? Math.max(...pcts) : null,
+  };
+}
+
+async function awinFetch(url, token, attempt = 0) {
+  const now = Date.now();
+  const waitMs = Math.max(0, lastRequestAt + MIN_REQUEST_GAP_MS - now);
+  if (waitMs > 0) await sleep(waitMs);
+  lastRequestAt = Date.now();
+
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } });
+  if (res.status === 429 && attempt < 2) {
+    const retryAfterSec = Number.parseInt(res.headers.get('retry-after') || '65', 10);
+    const delayMs = (Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec : 65) * 1000;
+    console.warn(`[reconcile] HTTP 429 on ${url.split('?')[0]} — sleeping ${Math.round(delayMs / 1000)}s`);
+    await sleep(delayMs);
+    return awinFetch(url, token, attempt + 1);
+  }
+  if (!res.ok) {
+    const snippet = (await res.text()).slice(0, 200);
+    throw new Error(`AWIN API HTTP ${res.status} on ${url.split('?')[0]}: ${snippet}`);
+  }
   return res.json();
 }
 
@@ -137,6 +180,7 @@ async function main() {
   loadEnvLocal();
   const argv = process.argv.slice(2);
   const dryRun = argv.includes('--dry-run');
+  const allRegions = argv.includes('--all-regions');
   const daysArg = argv.find((a) => a.startsWith('--days='));
   const days = Math.min(365, Math.max(1, Number.parseInt((daysArg || '--days=180').split('=')[1], 10) || 180));
 
@@ -176,32 +220,37 @@ async function main() {
     `https://api.awin.com/publishers/${publisherId}/programmes?relationship=joined`,
     token,
   );
-  const joinedList = Array.isArray(joined) ? joined : [];
-  console.log(`[reconcile] inspecting commission groups for ${joinedList.length} joined programmes`);
+  const joinedList = (Array.isArray(joined) ? joined : []).filter(
+    (p) => allRegions || TARGET_REGIONS.has(String(p?.primaryRegion?.countryCode || '').toUpperCase()),
+  );
+  console.log(`[reconcile] inspecting programme KPIs & commission bounds for ${joinedList.length} joined programmes (allRegions=${allRegions})`);
 
   const programmeMetrics = [];
   for (const prog of joinedList) {
     try {
-      const [groups, details] = await Promise.all([
-        awinFetch(`https://api.awin.com/publishers/${publisherId}/commissiongroups?advertiserId=${prog.id}`, token).catch(() => null),
-        awinFetch(`https://api.awin.com/publishers/${publisherId}/programmedetails?advertiserId=${prog.id}`, token).catch(() => null),
-      ]);
-      const pcts = (Array.isArray(groups?.commissionGroups) ? groups.commissionGroups : [])
-        .map((g) => Number(g.percentage))
-        .filter((n) => Number.isFinite(n) && n > 0);
-      const minPct = pcts.length ? Math.min(...pcts) : null;
-      const maxPct = pcts.length ? Math.max(...pcts) : null;
+      const details = await awinFetch(
+        `https://api.awin.com/publishers/${publisherId}/programmedetails?advertiserId=${prog.id}`,
+        token,
+      );
+      let bounds = extractCommissionBounds(details, null);
+      if (bounds.minPct == null && bounds.maxPct == null) {
+        const groups = await awinFetch(
+          `https://api.awin.com/publishers/${publisherId}/commissiongroups?advertiserId=${prog.id}`,
+          token,
+        ).catch(() => null);
+        bounds = extractCommissionBounds(details, groups);
+      }
       const kpi = details?.kpi || {};
       programmeMetrics.push({
         programme_id: prog.id,
-        commission_min_pct: minPct,
-        commission_max_pct: maxPct,
+        commission_min_pct: bounds.minPct,
+        commission_max_pct: bounds.maxPct,
         validation_days: Number.isFinite(Number(kpi.validationDays)) ? Number(kpi.validationDays) : null,
         approval_rate: Number.isFinite(Number(kpi.approvalPercentage)) ? Number(kpi.approvalPercentage) : null,
         epc_eur: Number.isFinite(Number(kpi.epc)) ? Number(kpi.epc) : null,
       });
     } catch (e) {
-      console.warn(`[reconcile] skipped commissiongroups for ${prog.id}: ${e.message}`);
+      console.warn(`[reconcile] skipped programmedetails for ${prog.id}: ${e.message}`);
     }
   }
 
@@ -229,8 +278,10 @@ async function main() {
     }
 
     if (!dryRun && programmeMetrics.length > 0) {
+      let patched = 0;
+      let patchErrors = 0;
       for (const m of programmeMetrics) {
-        await fetch(`${supaUrl}/rest/v1/affiliate_programmes?programme_id=eq.${m.programme_id}`, {
+        const patchRes = await fetch(`${supaUrl}/rest/v1/affiliate_programmes?programme_id=eq.${m.programme_id}`, {
           method: 'PATCH',
           headers: { ...pgHeaders, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
           body: JSON.stringify({
@@ -241,9 +292,14 @@ async function main() {
             epc_eur: m.epc_eur,
           }),
         });
+        if (patchRes.ok) patched++;
+        else patchErrors++;
       }
+      console.log(`[reconcile] updated affiliate_programmes KPIs: patched=${patched} errors=${patchErrors}`);
     }
   }
+
+  console.log(`[reconcile] programmeMetrics=${programmeMetrics.length} (with EPC=${programmeMetrics.filter((m) => m.epc_eur != null).length}, with commission%=${programmeMetrics.filter((m) => m.commission_max_pct != null).length})`);
 
   const ledger = summarizeLedger(transactions, clicksByAdv);
   console.log('\n[reconcile] Advertiser P&L Summary:');
@@ -259,4 +315,4 @@ if (IS_MAIN) {
   });
 }
 
-module.exports = { splitDateWindows, normalizeAwinTransaction, summarizeLedger };
+module.exports = { splitDateWindows, normalizeAwinTransaction, summarizeLedger, extractCommissionBounds };

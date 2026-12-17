@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { resolveVerifiedOffer } from './resolve-verified-offer';
+import { resolveVerifiedOffer, isPromotionApplicableToDeal } from './resolve-verified-offer';
 import type { NormalizedDeal } from '@/lib/providers/types';
 import type { MerchantPromotion } from '@/lib/db/promotions.repo';
 
@@ -100,5 +100,121 @@ describe('resolveVerifiedOffer', () => {
     });
     expect(summary.observedDays).toBe(21);
     expect(summary.isVerifiedHistoricalLow).toBe(true);
+  });
+
+  it('scopes SKU/model-specific and bundle vouchers accurately so unrelated products never show false discounts', () => {
+    const hydrovac = baseDeal({
+      productName: 'Shark HydroVac kabelloser 3-in-1 Nass- und Trockensauger WD210EU',
+      salePrice: 299.99,
+      originalPrice: 349.99,
+      mpn: 'WD210EU',
+    });
+    const wrongSkuPromo = makePromo({
+      promotionId: 'sv2002',
+      code: 'SAUBER99',
+      title: '100€ Rabatt auf Shark Freestyle Max SV2002EU',
+      description: 'Für nur 99,99€: Shark Freestyle Max SV2002EU',
+      discountType: 'fixed',
+      discountValue: 100,
+      minSpend: null,
+    });
+    const matchingSkuPromo = makePromo({
+      promotionId: 'wd210',
+      code: 'XMAS149',
+      title: '150€ Rabatt auf Shark HydroVac kabelloser 3-in-1 Nass- und Trockensauger WD210EU',
+      description: 'Für nur 149,99: Shark HydroVac kabelloser 3-in-1 Nass- und Trockensauger WD210EU',
+      discountType: 'fixed',
+      discountValue: 150,
+      minSpend: null,
+    });
+    const bundlePromo = makePromo({
+      promotionId: 'bundle3',
+      code: 'SOMMERFIT25',
+      title: 'Kaufe 3 - spare 25%',
+      description: 'Beim Kauf von 3 Produkten aus der Kategorie Energie & Fokus',
+      discountType: 'percentage',
+      discountValue: 25,
+      minSpend: null,
+    });
+
+    expect(isPromotionApplicableToDeal(hydrovac, wrongSkuPromo)).toBe(false);
+    expect(isPromotionApplicableToDeal(hydrovac, matchingSkuPromo)).toBe(true);
+    expect(isPromotionApplicableToDeal(hydrovac, bundlePromo)).toBe(false);
+
+    const renogySolar2400 = baseDeal({
+      productId: 'awin:DE:adv127459:1',
+      productName: 'Renogy Plug-In Solar 2400 Balkonkraftwerk Batteriespeicher 2.4kWh',
+      shopName: 'Renogy DE',
+      brand: 'Renogy',
+      merchantId: '127459',
+      salePrice: 1299,
+      originalPrice: 1499,
+      mpn: null,
+      slug: 'renogy-plug-in-solar-2400-balkonkraftwerk',
+    });
+    const renogyOtherBattery = baseDeal({
+      productId: 'awin:DE:adv127459:2',
+      productName: 'Renogy 12V 100Ah Core Mini LiFePO4 Batterie',
+      shopName: 'Renogy DE',
+      brand: 'Renogy',
+      merchantId: '127459',
+      salePrice: 349,
+      originalPrice: 399,
+      mpn: null,
+      slug: 'renogy-12v-100ah-core-mini-lifepo4',
+    });
+    const solar2400Promo = makePromo({
+      promotionId: 'r1',
+      advertiserId: '127459',
+      code: 'AFFSolar2400',
+      title: 'Get 6% OFF on Renogy plug in 2400 balkonkraftwerk batteriespeicher',
+      discountType: 'percentage',
+      discountValue: 6,
+      minSpend: null,
+    });
+    const sitewideRenogy = makePromo({
+      promotionId: 'r2',
+      advertiserId: '127459',
+      code: 'AFFRNGAWDE',
+      title: '5 % auf alle Produkte im Renogy mit dem',
+      discountType: 'percentage',
+      discountValue: 5,
+      minSpend: null,
+    });
+    const reserveMiniPromo = makePromo({
+      promotionId: 'r3',
+      advertiserId: '127459',
+      code: 'AFFRMS',
+      title: 'Get Extra 15% OFF on Selected Renogy Reserve Mini Smart 3214Ah/200Ah LiFePO4 Battery',
+      discountType: 'percentage',
+      discountValue: 15,
+      minSpend: null,
+    });
+    const spotCleanerPromo = makePromo({
+      promotionId: 'spot10',
+      advertiserId: '19810',
+      code: 'SPOT10',
+      title: '10% Rabatt auf alle Teppich- und Fleckenreiniger',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+    });
+
+    expect(isPromotionApplicableToDeal(hydrovac, spotCleanerPromo)).toBe(false);
+    expect(isPromotionApplicableToDeal(renogyOtherBattery, reserveMiniPromo)).toBe(false);
+
+    const solarRes = resolveVerifiedOffer({
+      deal: renogySolar2400,
+      promotions: [solar2400Promo, reserveMiniPromo, sitewideRenogy],
+      baseUrl: 'https://dealradar.me',
+    });
+    expect(solarRes.bestVoucher?.code).toBe('AFFSolar2400');
+
+    const otherRes = resolveVerifiedOffer({
+      deal: renogyOtherBattery,
+      promotions: [solar2400Promo, reserveMiniPromo, sitewideRenogy],
+      baseUrl: 'https://dealradar.me',
+    });
+    expect(otherRes.bestVoucher?.code).toBe('AFFRNGAWDE');
   });
 });

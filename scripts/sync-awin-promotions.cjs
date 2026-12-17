@@ -44,14 +44,43 @@ function parseRevokeArgs(argv) {
   return revoked;
 }
 
-function inferDiscount(text) {
+function inferMinSpend(text) {
   const s = String(text || '');
-  const pct = s.match(/(\d{1,2}(?:[.,]\d)?)\s*%/);
+  const m =
+    s.match(/\bab\s*(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:€|EUR\b)/i) ||
+    s.match(/Mindestbestellwert(?:\s+von)?\s*(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:€|EUR\b)/i) ||
+    s.match(/min(?:imum)?\s*(?:spend|order)(?:\s+of)?\s*(?:€|EUR\b)?\s*(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:€|EUR\b)?/i);
+  if (!m) return null;
+  const val = Number(m[1].replace(',', '.'));
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function inferDiscount(text) {
+  const raw = String(text || '');
+  // 1. Prefer explicit negative code amounts ("Exklusiver -15 € Code") over hero "Bis zu 800 €" banners.
+  const explicitNeg = raw.match(/(?:exklusiv\w*\s*|code\s*:?\s*)?-\s*(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:€|EUR)/i);
+  if (explicitNeg) return { type: 'fixed', value: Number(explicitNeg[1].replace(',', '.')) };
+
+  // 2. Strip hero-banner "bis zu / up to" ceilings, price-point tags ("Für nur 99,99€"), and min-spend thresholds.
+  const cleaned = raw
+    .replace(/\b(?:bis\s+zu|up\s+to)\s*\d{1,5}(?:[.,]\d{1,2})?\s*(?:€|EUR|%)/gi, ' ')
+    .replace(/\b(?:f[üu]r\s+nur|nur|for\s+only)\s*\d{1,5}(?:[.,]\d{1,2})?\s*(?:€|EUR)?/gi, ' ')
+    .replace(/\bab\s*\d{1,5}(?:[.,]\d{1,2})?\s*(?:€|EUR)(?:\s*(?:MBW|Bestellwert|Mindestbestellwert))?/gi, ' ')
+    .replace(/Mindestbestellwert(?:\s+von)?\s*\d{1,5}(?:[.,]\d{1,2})?\s*(?:€|EUR)/gi, ' ');
+
+  const pct = cleaned.match(/(\d{1,2}(?:[.,]\d)?)\s*%/);
   if (pct) return { type: 'percentage', value: Number(pct[1].replace(',', '.')) };
-  const eur = s.match(/(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:€|EUR)/i);
+  const eur = cleaned.match(/(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:€|EUR)/i) || cleaned.match(/(?:€|EUR)\s*(\d{1,4}(?:[.,]\d{1,2})?)/i);
   if (eur) return { type: 'fixed', value: Number(eur[1].replace(',', '.')) };
-  if (/versandkostenfrei|free shipping/i.test(s)) return { type: 'free_shipping', value: 0 };
+  if (/versandkostenfrei|free shipping/i.test(cleaned)) return { type: 'free_shipping', value: 0 };
   return { type: null, value: null };
+}
+
+function cleanTerms(rawTerms) {
+  if (!rawTerms) return null;
+  const s = String(rawTerms).trim();
+  if (s.length < 3 || /^[-x.]+$/i.test(s)) return null;
+  return s.slice(0, 2000);
 }
 
 function normalizePromotion(raw, nowIso = new Date().toISOString()) {
@@ -64,7 +93,9 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   const title = String(raw.title || '').trim();
   if (!title) return null;
 
-  const inferred = inferDiscount(`${title} ${raw.description || ''}`);
+  const fullText = `${title} ${raw.description || ''}`;
+  const inferred = inferDiscount(fullText);
+  const inferredMinSpend = inferMinSpend(fullText);
   const endsAt = raw.endDate || raw.endsAt || null;
   const isExpired = endsAt ? Date.parse(endsAt) < Date.parse(nowIso) : false;
   const advName = raw.advertiser?.name ?? raw.advertiserName ?? null;
@@ -78,11 +109,11 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     description: raw.description ? String(raw.description).slice(0, 2000) : null,
     discount_type: raw.discountType || inferred.type,
     discount_value: raw.discountValue ?? inferred.value,
-    min_spend: raw.minSpend != null ? Number(raw.minSpend) : null,
+    min_spend: raw.minSpend != null ? Number(raw.minSpend) : inferredMinSpend,
     currency: 'EUR',
     attributable: Boolean(raw.voucher?.exclusive || raw.voucher?.attributable || raw.exclusive),
     deeplink: raw.urlTracking || raw.url || null,
-    terms: raw.terms ? String(raw.terms).slice(0, 2000) : null,
+    terms: cleanTerms(raw.terms),
     starts_at: raw.startDate || raw.startsAt || null,
     ends_at: endsAt,
     status: isExpired ? 'expired' : 'active',
@@ -149,6 +180,27 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
   return out;
 }
 
+const TARGET_REGIONS = new Set(['DE', 'AT', 'CH']);
+
+async function fetchDachJoinedAdvertiserIds(publisherId, token) {
+  try {
+    const res = await fetch(`https://api.awin.com/publishers/${publisherId}/programmes?relationship=joined`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    });
+    if (!res.ok) return null;
+    const list = await res.json();
+    if (!Array.isArray(list)) return null;
+    const ids = new Set();
+    for (const p of list) {
+      const cc = String(p?.primaryRegion?.countryCode || '').toUpperCase();
+      if (TARGET_REGIONS.has(cc)) ids.add(String(p.id));
+    }
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchAwinPromotions(publisherId, token) {
   const all = [];
   for (let page = 1; page <= 20; page++) {
@@ -172,7 +224,8 @@ async function fetchAwinPromotions(publisherId, token) {
     const payload = await res.json();
     const list = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : [];
     for (const item of list) all.push(item);
-    if (list.length < 200) break;
+    const total = Number(payload?.pagination?.total);
+    if (list.length < 200 || (Number.isFinite(total) && all.length >= total)) break;
   }
   return all;
 }
@@ -193,8 +246,14 @@ async function main() {
   }
 
   const nowIso = new Date().toISOString();
-  const raw = await fetchAwinPromotions(publisherId, token);
-  const normalized = raw.map((r) => normalizePromotion(r, nowIso)).filter(Boolean);
+  const [dachIds, raw] = await Promise.all([
+    fetchDachJoinedAdvertiserIds(publisherId, token),
+    fetchAwinPromotions(publisherId, token),
+  ]);
+  const scopedRaw = dachIds
+    ? raw.filter((r) => dachIds.has(String(r.advertiser?.id ?? r.advertiserId ?? '')))
+    : raw;
+  const normalized = scopedRaw.map((r) => normalizePromotion(r, nowIso)).filter(Boolean);
 
   let existingRevoked = [];
   const pgHeaders = { apikey: srk, Authorization: `Bearer ${srk}` };
@@ -228,4 +287,4 @@ if (IS_MAIN) {
   });
 }
 
-module.exports = { normalizePromotion, parseRevokeArgs, mergeWithRevocations };
+module.exports = { normalizePromotion, inferDiscount, inferMinSpend, parseRevokeArgs, mergeWithRevocations };
