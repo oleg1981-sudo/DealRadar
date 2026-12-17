@@ -20,6 +20,14 @@ on:
         description: 'Dry run (no DB writes, no digest)'
         type: boolean
         default: false
+      verify_invitations:
+        description: 'Verify pending AWIN invitations and accept endpoint without mutating'
+        type: boolean
+        default: false
+      accept_approved_ids:
+        description: 'Comma-separated operator-approved advertiser IDs to accept'
+        type: string
+        default: ''
 
 concurrency:
   group: awin-programmes-sync
@@ -53,8 +61,19 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          VERIFY_INVITATIONS: ${{ github.event.inputs.verify_invitations }}
+          APPROVED_IDS: ${{ github.event.inputs.accept_approved_ids }}
         run: |
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          if [ -n "$APPROVED_IDS" ]; then
+            if [ "$DRY_RUN" = "true" ]; then
+              node scripts/awin-programmes-sync.cjs --accept-invitations "--approved-ids=$APPROVED_IDS" --dry-run
+            else
+              node scripts/awin-programmes-sync.cjs --accept-invitations "--approved-ids=$APPROVED_IDS"
+            fi
+          elif [ "$VERIFY_INVITATIONS" = "true" ]; then
+            node scripts/awin-programmes-sync.cjs --verify-invitations
+          elif [ "$DRY_RUN" = "true" ]; then
             node scripts/awin-programmes-sync.cjs --dry-run
           else
             node scripts/awin-programmes-sync.cjs
