@@ -40,6 +40,9 @@ jobs:
           AWIN_PUBLISHER_ID: '2951525'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          NEXT_PUBLIC_SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL }}
           INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
           INPUT_REVOKE_CODES: ${{ github.event.inputs.revoke_codes }}
         run: |

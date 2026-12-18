@@ -32,6 +32,7 @@ const { normalizeBrand } = require('./lib/brand-normalize.cjs');
 const { repairMojibake } = require('./lib/text-encoding.cjs');
 const { classifyCategory, advertiserCategory, nameOverrideCategory, isGiftCardProduct } = require('./lib/awin-category.cjs');
 const { HIGH_EV_ALLOWLIST_CAPS, HIGH_EV_LEGACY_ALLOWLIST, matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
+const { isValidPostgrestPrintableId, isValidRawMerchantItemId, quotePostgrestInValue } = require('./lib/product-id.cjs');
 const { feedAgeDays } = require('./lib/coverage.cjs');
 
 const IS_MAIN = require.main === module;
@@ -457,7 +458,7 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false, minZeroDisco
 
   const awId = g('aw_product_id').trim();
   const deepLink = g('aw_deep_link').trim();
-  if (!awId || !deepLink) return null;
+  if (!isValidRawMerchantItemId(awId) || !deepLink) return null;
 
   // Real gallery: the card image (productserve proxy) + any merchant images the
   // feed ships. Deduped, http(s) only.
@@ -1174,8 +1175,9 @@ async function main() {
     let recatTotal = 0;
     for (const [targetCat, pids] of recatBySlug.entries()) {
       for (let i = 0; i < pids.length; i += 100) {
-        const chunk = pids.slice(i, i + 100);
-        const inFilter = chunk.map((id) => `"${String(id).replace(/"/g, '\\"')}"`).join(',');
+        const chunk = pids.slice(i, i + 100).filter(isValidPostgrestPrintableId);
+        if (chunk.length === 0) continue;
+        const inFilter = chunk.map((id) => quotePostgrestInValue(id, 'ingest-awin')).join(',');
         try {
           const rRes = await fetch(
             `${SUPABASE_URL}/rest/v1/deals?product_id=in.(${encodeURIComponent(inFilter)})`,

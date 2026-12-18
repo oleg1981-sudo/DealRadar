@@ -23,6 +23,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { isValidPostgrestPrintableId, quotePostgrestInValue } = require('./lib/product-id.cjs');
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
@@ -116,9 +117,9 @@ if (IS_MAIN) (async () => {
   // (never a full 1M-row table scan), deterministic PK order.
   const since = new Date(Date.now() - 30 * 86400e3).toISOString().slice(0, 10);
   const series = new Map();
-  const ids = [...byId.keys()];
+  const ids = [...byId.keys()].filter(isValidPostgrestPrintableId);
   for (let i = 0; i < ids.length; i += 80) {
-    const chunk = ids.slice(i, i + 80).map((id) => `"${id}"`).join(',');
+    const chunk = ids.slice(i, i + 80).map((id) => quotePostgrestInValue(id, 'promote-price-drops')).join(',');
     const hist = await page(`price_history?day=gte.${since}&product_id=in.(${encodeURIComponent(chunk)})&select=product_id,day,sale_price,currency&order=product_id.asc,day.asc`);
     for (const h of hist) {
       const cand = byId.get(h.product_id);

@@ -5,9 +5,9 @@ import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getDealBySlug, getRelatedDealPool } from '@/lib/db/deals.repo';
 import { enrichDealCards } from '@/lib/db/deal-index.repo';
-import { getPromotionsForMerchantResult } from '@/lib/db/promotions.repo';
 import { supabaseConfigured } from '@/lib/db/supabase';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import { loadFreshMerchantPromotionsForPdp } from '@/lib/offers/voucher-hub-cache';
 import type { CategorySlug, CountryCode, NormalizedDeal } from '@/lib/providers/types';
 import { formatPrice, formatDiscount } from '@/lib/utils/format';
 import { priceWindow, priceSeries } from '@/lib/utils/price-history';
@@ -64,29 +64,24 @@ const BASE_URL = siteUrl();
 // function + live query (the Aug 6/8 incident). Cached per-arg, revalidated
 // hourly, so Netlify serves the page from its CDN. React cache() then dedupes
 // the deal lookup across generateMetadata + render within one request.
-const getDealCached = unstable_cache((slug: string) => getDealBySlug(slug), ['deal-by-slug'], { revalidate: 900 });
+const getDealCached = unstable_cache((slug: string) => getDealBySlug(slug), ['deal-by-slug'], {
+  revalidate: 900,
+  tags: ['deals'],
+});
 const getDeal = cache((slug: string) => getDealCached(slug));
 const getHistory = unstable_cache(
   (productId: string, currency?: string) => queryPriceHistory(productId, 90, currency),
   ['deal-price-history'],
-  { revalidate: 900 },
+  { revalidate: 900, tags: ['deals'] },
 );
 const getRelatedPoolCached = unstable_cache(
   async (country: CountryCode, category: CategorySlug, brand: string) =>
     enrichDealCards(await getRelatedDealPool(country, category, brand || null, 9)),
   ['deal-related-pool'],
-  { revalidate: 900 },
+  { revalidate: 900, tags: ['deals'] },
 );
-const getMerchantPromotionsCached = unstable_cache(
-  async (merchantId: string) => {
-    const res = await getPromotionsForMerchantResult(merchantId);
-    if (supabaseConfigured() && !res.ok) {
-      throw new Error(`[deal-pdp] promotions read failed for advertiser ${merchantId}`);
-    }
-    return res.promotions;
-  },
-  ['merchant-promotions'],
-  { revalidate: 900 },
+const getMerchantPromotionsForPdpRequest = cache((merchantId: string) =>
+  loadFreshMerchantPromotionsForPdp(merchantId, Date.now()),
 );
 
 // Must cover ISR revalidate (900s) + CDN stale-while-revalidate (60s in next.config.mjs)
@@ -171,8 +166,8 @@ export default async function DealDetailPage({ params }: Props) {
     getRelatedPoolCached(deal.country, deal.category, deal.brand ?? '').catch(() => []),
     advId
       ? supabaseConfigured()
-        ? getMerchantPromotionsCached(advId)
-        : getMerchantPromotionsCached(advId).catch(() => [])
+        ? getMerchantPromotionsForPdpRequest(advId)
+        : getMerchantPromotionsForPdpRequest(advId).catch(() => [])
       : Promise.resolve([]),
   ]);
   const renderNowMs = Date.now();

@@ -3704,4 +3704,654 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     );
     expect(horizonCheck.unlockIds).toEqual([]);
   });
+
+  it('enforces negated DE eligibility, multi-regional EUR floors, reversed/English spend thresholds, comma-thousands + decimal-dot amounts, currency-first exclusions and caps, and raw oversized boundaries', async () => {
+    const deal100 = makeDeal({
+      productId: 'awin:DE:adv19810:d-100',
+      merchantId: '19810',
+      salePrice: 100,
+      originalPrice: 100,
+      discountPercent: 0,
+      currency: 'EUR',
+      hidden: false,
+      description: 'Kompaktgerät',
+      lastVerifyOutcome: 'no-discount',
+      lastVerified: '2026-12-18T10:00:00Z',
+    });
+    const deal200 = makeDeal({ ...deal100, productId: 'awin:DE:adv19810:d-200', salePrice: 200, originalPrice: 200 });
+    const deal260 = makeDeal({ ...deal100, productId: 'awin:DE:adv19810:d-260', salePrice: 260, originalPrice: 260 });
+
+    // 1. Negated German eligibility ("Nur gültig in Österreich, nicht in Deutschland") & multi-regional EUR floors
+    for (const terms of [
+      'Nur gültig in Österreich, nicht in Deutschland',
+      'Gültig in AT und CH, ausgenommen Deutschland',
+      'Valid in Austria, not in Germany',
+      'Österreich: ab 50 EUR. Deutschland: ab 150 EUR',
+      'AT: ab 50 EUR / DE: ab 150 EUR',
+    ]) {
+      const norm = normalizePromotion({
+        id: `reg-${terms.slice(0, 12)}`,
+        advertiserId: '19810',
+        voucherCode: 'REG10',
+        title: '10 € Rabatt',
+        terms,
+        discountType: 'fixed',
+        discountValue: 10,
+        minSpend: 50,
+        currency: 'EUR',
+      });
+      const runtime = makePromo({
+        promotionId: String(norm?.promotion_id),
+        advertiserId: '19810',
+        code: 'REG10',
+        title: String(norm?.title),
+        terms: (norm?.terms as string) ?? null,
+        discountType: (norm?.discount_type as string) ?? null,
+        discountValue: (norm?.discount_value as number) ?? null,
+        minSpend: (norm?.min_spend as number) ?? null,
+        currency: String(norm?.currency),
+      });
+      expect(
+        resolveVerifiedOffer({ deal: deal100, promotions: [runtime], baseUrl: 'https://dealradar.me' }).effectivePrice,
+        terms,
+      ).toBe(100);
+      expect(cjsPromoMatch.isPromotionApplicableToDeal(deal100, runtime), terms).toBe(false);
+    }
+
+    // Conversely, "Deutschland: ab 50 EUR. Österreich: ab 150 EUR" honors the €50 German floor for a €100 German deal,
+    // and lowercase French "de" in "Ausgenommen: Eau de Parfum" never triggers false German exclusion.
+    const de50At150Promo = makePromo({
+      promotionId: 'de50-at150',
+      advertiserId: '19810',
+      code: 'DE50',
+      title: '10 € Rabatt',
+      terms: 'Deutschland: ab 50 EUR. Österreich: ab 150 EUR. Ausgenommen: Eau de Parfum.',
+      discountType: 'fixed',
+      discountValue: 10,
+      minSpend: 50,
+      currency: 'EUR',
+    });
+    expect(
+      resolveVerifiedOffer({ deal: deal100, promotions: [de50At150Promo], baseUrl: 'https://dealradar.me' }).effectivePrice,
+    ).toBe(90);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(deal100, de50At150Promo)).toBe(true);
+
+    // 2. Minimum order values never become fabricated fixed discounts across English, punctuation, and reversed noun orders
+    for (const mbwTitle of [
+      'Gutschein: Mindestbestellwert €150',
+      'Voucher: minimum order value €150',
+      'Voucher: minimum spend: EUR 150',
+      'Gutschein: 150 € Mindestbestellwert',
+      'Coupon: orders over €150',
+      'Voucher: min. basket value EUR 150',
+    ]) {
+      const norm = normalizePromotion({
+        id: `mbw-${mbwTitle.slice(0, 14)}`,
+        advertiserId: '19810',
+        voucherCode: 'MBWONLY',
+        title: mbwTitle,
+        currency: 'EUR',
+      });
+      expect(norm?.discount_type, mbwTitle).toBeNull();
+      expect(norm?.discount_value, mbwTitle).toBeNull();
+      expect(norm?.min_spend, mbwTitle).toBe(150);
+      const runtime = makePromo({
+        promotionId: String(norm?.promotion_id),
+        advertiserId: '19810',
+        code: 'MBWONLY',
+        title: mbwTitle,
+        discountType: norm?.discount_type ?? null,
+        discountValue: norm?.discount_value ?? null,
+        minSpend: norm?.min_spend ?? null,
+        currency: 'EUR',
+      });
+      expect(
+        resolveVerifiedOffer({ deal: deal260, promotions: [runtime], baseUrl: 'https://dealradar.me' }).effectivePrice,
+        mbwTitle,
+      ).toBe(260);
+    }
+
+    // Genuine fixed-EUR discount phrases continue to normalize accurately
+    expect(inferDiscount('15 € Gutschein auf alles')).toEqual({ type: 'fixed', value: 15 });
+    expect(inferDiscount('Save €20 on vacuums')).toEqual({ type: 'fixed', value: 20 });
+    expect(inferDiscount('Gutschein über €25')).toEqual({ type: 'fixed', value: 25 });
+
+    // 3. Both comma-thousands + decimal-dot ("1,250.00") and dot-thousands + decimal-comma ("1.250,00") preserve €1,250 minimum spend
+    for (const formattedFloor of ['Mindestbestellwert 1,250.00 EUR', 'Mindestbestellwert 1.250,00 EUR']) {
+      expect(inferMinSpend(formattedFloor), formattedFloor).toBe(1250);
+      const norm = normalizePromotion({
+        id: 'fmt-1250',
+        advertiserId: '19810',
+        voucherCode: 'HIGH10',
+        title: '10% Rabatt',
+        terms: formattedFloor,
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+      });
+      expect(norm?.min_spend, formattedFloor).toBe(1250);
+      const unparsedRuntime = makePromo({
+        promotionId: 'fmt-1250-inline',
+        advertiserId: '19810',
+        code: 'HIGH10',
+        title: '10% Rabatt',
+        terms: formattedFloor,
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        currency: 'EUR',
+      });
+      expect(extractInlineMinSpend(unparsedRuntime), formattedFloor).toBe(1250);
+      expect(cjsPromoMatch.extractInlineMinSpend(unparsedRuntime), formattedFloor).toBe(1250);
+      expect(
+        resolveVerifiedOffer({ deal: deal260, promotions: [unparsedRuntime], baseUrl: 'https://dealradar.me' })
+          .effectivePrice,
+        formattedFloor,
+      ).toBe(260);
+      expect(cjsPromoMatch.isPromotionApplicableToDeal(deal260, unparsedRuntime), formattedFloor).toBe(false);
+    }
+
+    // 4. Currency-first exclusions ("Produkte ab €250 sind ausgeschlossen") and savings caps ("Maximaler Rabatt: EUR 10")
+    const curFirstExclusion = makePromo({
+      promotionId: 'cur-first-excl',
+      advertiserId: '19810',
+      code: 'EXCL10',
+      title: '10% Rabatt',
+      terms: 'MBW 150 - Produkte ab €250 sind ausgeschlossen',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+      currency: 'EUR',
+    });
+    expect(
+      resolveVerifiedOffer({ deal: deal200, promotions: [curFirstExclusion], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(180);
+    expect(
+      resolveVerifiedOffer({ deal: deal260, promotions: [curFirstExclusion], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(260);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(deal200, curFirstExclusion)).toBe(true);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(deal260, curFirstExclusion)).toBe(false);
+
+    for (const capTerms of ['Maximaler Rabatt: EUR 10', 'Maximaler Rabatt: €10', 'capped at EUR 10']) {
+      const curFirstCap = makePromo({
+        promotionId: 'cur-first-cap',
+        advertiserId: '19810',
+        code: 'CAP20',
+        title: '20% Rabatt',
+        terms: capTerms,
+        discountType: 'percentage',
+        discountValue: 20,
+        minSpend: null,
+        currency: 'EUR',
+      });
+      expect(
+        resolveVerifiedOffer({ deal: deal200, promotions: [curFirstCap], baseUrl: 'https://dealradar.me' })
+          .effectivePrice,
+        capTerms,
+      ).toBe(190);
+      expect(cjsPromoMatch.computeVoucherSavings(200, curFirstCap, 'EUR'), capTerms).toBe(10);
+    }
+
+    // 5. Raw untrimmed oversized terms (32,000 'a' + '\n' and 32,001 'x') stamp marker and fail closed across every surface
+    for (const rawTerms of [`${'a'.repeat(32_000)}\n`, 'x'.repeat(32_001)]) {
+      expect(rawTerms.length).toBe(32_001);
+      const norm = normalizePromotion({
+        id: 'raw-over',
+        advertiserId: '19810',
+        voucherCode: 'RAWOVER10',
+        title: '10% Rabatt',
+        terms: rawTerms,
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+      });
+      expect(norm?.discount_value).toBeNull();
+      expect(String(norm?.terms || '')).toContain('[UNVERIFIED_OVERSIZED_TERMS]');
+      const runtimeFromNorm = makePromo({
+        promotionId: 'raw-over',
+        advertiserId: '19810',
+        code: 'RAWOVER10',
+        title: '10% Rabatt',
+        terms: (norm?.terms as string) ?? null,
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+      });
+      expect(isShopperOfferPromotion(runtimeFromNorm)).toBe(false);
+      expect(isPromotionApplicableToDeal(deal260, runtimeFromNorm)).toBe(false);
+      expect(cjsPromoMatch.isPromotionApplicableToDeal(deal260, runtimeFromNorm)).toBe(false);
+
+      // Direct un-ingested raw 32,001-char object also fails closed without relying on ingestion marker
+      const directRawPromo = makePromo({
+        promotionId: 'direct-raw-over',
+        advertiserId: '19810',
+        code: 'RAWOVER10',
+        title: '10% Rabatt',
+        terms: rawTerms,
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+      });
+      expect(isShopperOfferPromotion(directRawPromo)).toBe(false);
+      expect(isPromotionApplicableToDeal(deal260, directRawPromo)).toBe(false);
+      expect(cjsPromoMatch.isPromotionApplicableToDeal(deal260, directRawPromo)).toBe(false);
+      expect(computeVoucherSavings(260, directRawPromo, 'EUR')).toBe(0);
+      expect(cjsPromoMatch.computeVoucherSavings(260, directRawPromo, 'EUR')).toBe(0);
+    }
+  });
+
+  it('performs full-page pagination lookahead, preserves legacy WhatsApp h_ digests across roster removals, handles printable slash IDs, conflicting variant IDs, null-price JSON-LD OOS, solar Stk./12V cables, + coffee bundles, supplement capsules, and post-fetch clock horizon', async () => {
+    const syncModule = req('../../../scripts/sync-awin-promotions.cjs');
+    const verifyModule = req('../../../scripts/verify-awin.cjs');
+    const livenessModule = req('../../../scripts/verify-liveness.cjs');
+    const productIdModule = req('../../../scripts/lib/product-id.cjs');
+    const broadcastModule = req('../../../scripts/publish-deal-alerts.cjs');
+    const nodeCrypto = req('node:crypto');
+    const fsNode = req('node:fs');
+    const pathNode = req('node:path');
+
+    // 1. Full-page pagination lookahead: understated total=200 on page 1 and total=400 on page 2 fetch all 401 rows with _complete=false,
+    // while a genuine 200-row catalogue confirms empty page 2 lookahead with _complete=true.
+    const origFetch = globalThis.fetch;
+    try {
+      for (const misleadingFullPageTotal of [200, 400]) {
+        let calls = 0;
+        globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+          calls++;
+          const body = init?.body ? JSON.parse(String(init.body)) : {};
+          const page = Number(body?.pagination?.page || 1);
+          if (page === 1) {
+            return new Response(
+              JSON.stringify({
+                data: Array.from({ length: 200 }, (_, i) => ({
+                  id: `${ i + 1 }`,
+                  advertiser: { id: 19810, name: 'SharkNinja DE' },
+                  title: '10% Rabatt',
+                })),
+                pagination: { total: misleadingFullPageTotal },
+              }),
+              { status: 200 },
+            );
+          }
+          if (page === 2) {
+            return new Response(
+              JSON.stringify({
+                data: Array.from({ length: 200 }, (_, i) => ({
+                  id: `${ 201 + i }`,
+                  advertiser: { id: 19810, name: 'SharkNinja DE' },
+                  title: '10% Rabatt',
+                })),
+                pagination: { total: misleadingFullPageTotal === 200 ? 401 : 400 },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: [{ id: '401', advertiser: { id: 19810, name: 'SharkNinja DE' }, title: '10% Rabatt' }],
+              pagination: { total: 401 },
+            }),
+            { status: 200 },
+          );
+        }) as typeof fetch;
+
+        const rows = await fetchAwinPromotions('2951525', 'tok', ['DE', 'AT', 'CH']);
+        expect(calls).toBe(3);
+        expect(rows).toHaveLength(401);
+        expect(rows._complete).toBe(false);
+        const snap = preparePromotionsSyncSnapshot(rows, new Set(['19810']), '2026-12-18T12:00:00Z');
+        expect(snap.snapshotComplete).toBe(false);
+        const retire = selectPromotionsToRetire({
+          snapshotComplete: snap.snapshotComplete,
+          dachIds: new Set(['19810']),
+          raw: snap.scopedRaw,
+          merged: snap.normalized,
+          existingActive: [
+            { promotion_id: '1', advertiser_id: '19810' },
+            { promotion_id: '2', advertiser_id: '19810' },
+            { promotion_id: '401', advertiser_id: '19810' },
+          ],
+        });
+        expect(retire.staleIds).toEqual([]);
+      }
+
+      // Genuine 200-row catalogue: page 1 returns 200 rows (total=200), page 2 lookahead returns [] (total=200) -> _complete=true
+      let exact200Calls = 0;
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        exact200Calls++;
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        const page = Number(body?.pagination?.page || 1);
+        return new Response(
+          JSON.stringify({
+            data:
+              page === 1
+                ? Array.from({ length: 200 }, (_, i) => ({
+                    id: `ok-${i + 1}`,
+                    advertiser: { id: 19810, name: 'SharkNinja DE' },
+                    title: '10% Rabatt',
+                  }))
+                : [],
+            pagination: { total: 200 },
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch;
+      const exact200 = await fetchAwinPromotions('2951525', 'tok', ['DE', 'AT', 'CH']);
+      expect(exact200Calls).toBe(2);
+      expect(exact200).toHaveLength(200);
+      expect(exact200._complete).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 2. Legacy `whatsapp:h_` checkpoint history preserves absent recipient B across [A] -> [A, B] without replaying B
+    const histWaToken = 'known-hist-wa-token';
+    const recA = '491510000111';
+    const recB = '491510000222';
+    const hA = `whatsapp:h_${nodeCrypto.createHmac('sha256', histWaToken).update(recA).digest('hex').slice(0, 16)}`;
+    const hB = `whatsapp:h_${nodeCrypto.createHmac('sha256', histWaToken).update(recB).digest('hex').slice(0, 16)}`;
+    const waDeals = [
+      {
+        product_id: 'awin:DE:adv19810:hist-wa-1',
+        slug: 'hist-wa-1',
+        product_name: 'Shark Stratos',
+        shop_name: 'SharkNinja DE',
+        merchant_id: '19810',
+        sale_price: 220,
+        original_price: 300,
+        discount_percent: 27,
+        currency: 'EUR',
+        hidden: false,
+        last_verified: '2026-12-18T10:00:00Z',
+        last_verify_outcome: 'ok-live',
+      },
+    ];
+    const deliveredRecipients: string[] = [];
+    const mockFetchWa = async (_url: string, init?: RequestInit) => {
+      const b = init?.body ? JSON.parse(String(init.body)) : {};
+      if (b.to) deliveredRecipients.push(String(b.to));
+      return new Response('ok', { status: 200 });
+    };
+
+    const runOnlyA = await broadcastModule.runBroadcastCycle({
+      deals: waDeals,
+      promos: [],
+      prevMeta: {
+        revision: 4,
+        ids: ['awin:DE:adv19810:hist-wa-1'],
+        byChannel: { 'awin:DE:adv19810:hist-wa-1': [hA, hB] },
+      },
+      channels: {
+        waToken: 'new-wa-token',
+        legacyWaTokens: [histWaToken],
+        waPhoneId: 'phone-1',
+        waRecipients: [recA],
+        broadcastKeySalt: 'stable-v2-salt',
+      },
+      now: new Date('2026-12-18T12:00:00Z'),
+      fetchImpl: mockFetchWa,
+    });
+    expect(deliveredRecipients).toEqual([]);
+    expect(runOnlyA.meta.byChannel['awin:DE:adv19810:hist-wa-1']).toHaveLength(2);
+    expect(runOnlyA.meta.byChannel['awin:DE:adv19810:hist-wa-1']).toContain(hB);
+
+    const runRestoredAB = await broadcastModule.runBroadcastCycle({
+      deals: waDeals,
+      promos: [],
+      prevMeta: runOnlyA.meta,
+      channels: {
+        waToken: 'new-wa-token',
+        legacyWaTokens: [histWaToken],
+        waPhoneId: 'phone-1',
+        waRecipients: [recA, recB],
+        broadcastKeySalt: 'stable-v2-salt',
+      },
+      now: new Date('2026-12-18T12:05:00Z'),
+      fetchImpl: mockFetchWa,
+    });
+    expect(deliveredRecipients).toEqual([]);
+    const finalKeys = runRestoredAB.meta.byChannel['awin:DE:adv19810:hist-wa-1'];
+    expect(finalKeys).toHaveLength(2);
+    expect(finalKeys.every((k: string) => /^whatsapp:v2_[0-9a-f]{16}$/.test(k))).toBe(true);
+
+    // 3. Printable product ID contract (`awin:DE:adv19810:X/1` vs C1 `\u0081`) across promo-match, verify-awin, verify-liveness, and enhanced-feed
+    expect(() => cjsPromoMatch.quotePostgrestInValue('awin:DE:adv19810:X\u00811')).toThrow();
+    expect(productIdModule.isValidCanonicalProductId('awin:DE:adv19810:X/1')).toBe(true);
+    expect(productIdModule.isValidCanonicalProductId('awin:DE:adv19810:X\u00811')).toBe(false);
+
+    verifyModule._test.resetStats();
+    const verifyPatchedUrls: string[] = [];
+    verifyModule._test.queuePatch('awin:DE:adv19810:X/1', { hidden: true }, 'liveness', false, 'out-of-stock');
+    const flushOk = await verifyModule._test.flushPatches(async (url: string) => {
+      verifyPatchedUrls.push(url);
+      return new Response(null, { status: 204 });
+    });
+    expect(flushOk).toEqual({ attempted: 1, committed: 1, failed: 0 });
+    expect(verifyPatchedUrls[0]).toContain('product_id=eq.awin%3ADE%3Aadv19810%3AX%2F1');
+
+    // Uncommitted patch failure increments uncommittedPatches counter for non-zero job exit
+    verifyModule._test.resetStats();
+    verifyModule._test.queuePatch('awin:DE:adv19810:X/1', { hidden: true }, 'liveness', false, 'out-of-stock');
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const flushFail = await verifyModule._test.flushPatches(async () => new Response('db down', { status: 503 }));
+      expect(flushFail).toEqual({ attempted: 1, committed: 0, failed: 1 });
+      expect(verifyModule._test.stats().uncommittedPatches).toBe(1);
+    } finally {
+      errSpy.mockRestore();
+      verifyModule._test.resetStats();
+    }
+
+    let livenessUrl = '';
+    const supCount = await livenessModule.markCircuitBreakerSuppressedBatch(['awin:DE:adv19810:X/1'], {
+      baseUrl: 'https://supa.example.co',
+      supa: { apikey: 'k', Authorization: 'Bearer k' },
+      fetchFn: async (url: string) => {
+        livenessUrl = url;
+        return new Response(null, { status: 204 });
+      },
+    });
+    expect(supCount).toBe(1);
+    expect(decodeURIComponent(livenessUrl)).toContain('"awin:DE:adv19810:X/1"');
+
+    // 4. Implicit variant ID collision checks conflicting duplicate-SKU stock first; JSON-LD OutOfStock with null price hides deal;
+    // and 0%-rounded enhanced-feed rows store `reference_price_basis: null`.
+    expect(
+      pickVariant(
+        [
+          { id: 123, sku: '123', available: true, price: 10000 },
+          { id: 124, sku: '123', available: false, price: null },
+        ],
+        { merchant_sku: '123', sale_price: 100 },
+        null,
+        true,
+      ),
+    ).toBeNull();
+
+    const oosJsonLdHtml = `<html><head><script type="application/ld+json">${JSON.stringify({
+      '@context': 'https://schema.org',
+      '@type': 'Product',
+      sku: 'SN-OOS-1',
+      offers: {
+        '@type': 'Offer',
+        price: null,
+        priceCurrency: 'EUR',
+        availability: 'https://schema.org/OutOfStock',
+      },
+    })}</script></head><body><h1>Out of stock</h1></body></html>`;
+    const oosState = extractHtmlOfferState(oosJsonLdHtml, {
+      merchant_sku: 'SN-OOS-1',
+      sale_price: 199,
+      currency: 'EUR',
+    });
+    expect(oosState).toMatchObject({ ok: true, available: false, price: null });
+    expect(decide({ sale_price: 199 }, oosState)).toEqual({ hide: true, reason: 'out-of-stock' });
+
+    const microCols: Record<string, string> = {
+      availability: 'in_stock',
+      condition: 'new',
+      advertiser_id: '19810',
+      id: 'X/1',
+      aw_deep_link: 'https://www.awin1.com/cread.php?awinmid=19810',
+      title: 'Shark Handstaubsauger',
+      description: 'Kompakt',
+      price: '70.05 EUR',
+      sale_price: '70.00 EUR',
+      advertiser_name: 'SharkNinja DE',
+      google_product_category: 'Home & Garden > Household Appliances',
+    };
+    const microNorm = normalizeEnhancedRow((k: string) => microCols[k] || '', {
+      country: 'DE',
+      allowedCurrencies: new Set(['EUR']),
+      feedDescription: (s: string) => s,
+      fallbackCategory: () => ({ slug: 'home-garden', defaulted: false }),
+    });
+    expect(microNorm?.product_id).toBe('awin:DE:adv19810:X/1');
+    expect(microNorm?.discount_percent).toBe(0);
+    expect(microNorm?.reference_price_basis).toBeNull();
+
+    // 5. Solar capacity handles terminal `Stk.` / `Stück.` and ignores `12V Ladekabel` / `12V Autoladekabel` / `Batteriekabel`
+    expect(parseEnergyWh('Powerstation 1024Wh, 2 Stück 12V Ladekabel')).toBe(1024);
+    expect(parseEnergyWh('Powerstation 1024Wh, 2 Stück 12V Autoladekabel')).toBe(1024);
+    expect(parseEnergyWh('Powerstation 1024Wh, 2 Stück Batteriekabel')).toBe(1024);
+    expect(parseEnergyWh('Powerstation 2048Wh 2 Stk.')).toBe(4096);
+    expect(parseEnergyWh('Powerstation 2048Wh 2 Stück.')).toBe(4096);
+    expect(parseEnergyWh('Akku 12V 100Ah, 2 Stk.')).toBe(2400);
+
+    // 6. Coffee `+` starter bundles classify as `home-garden` and supplement `… Kapseln` classify as `health` (`defaulted: false`)
+    for (const applianceBundle of [
+      'Nespresso Vertuo Pop + 14 Kaffeekapseln',
+      'Philips Senseo Select CSA230/50 + 48 Kaffeepads',
+    ]) {
+      expect(
+        classifyCategory({
+          categoryName: 'Coffee',
+          productName: applianceBundle,
+          advertiserName: 'Generic Shop',
+        }),
+        applianceBundle,
+      ).toEqual({ slug: 'home-garden', defaulted: false });
+    }
+    for (const supplementCapsules of [
+      'Kurkuma Kapseln',
+      'Q10 Kapseln',
+      'Magnesiumglycinat Kapseln',
+      'Kreatin Kapseln',
+      'Multivitamin Kapseln',
+      'Biotin Kapseln',
+      'NAC 600 Kapseln',
+    ]) {
+      expect(
+        classifyCategory({
+          categoryName: '',
+          productName: supplementCapsules,
+          advertiserName: 'Generic Supplement Shop',
+        }),
+        supplementCapsules,
+      ).toEqual({ slug: 'health', defaulted: false });
+    }
+
+    // 7. Post-fetch clock sampling rejects a voucher whose remaining lifetime drops from 965s (at sync start) to 955s (after DB fetch)
+    let clockReads = 0;
+    const syncStartMs = Date.parse('2026-12-18T12:00:00Z');
+    const voucherEndsIso = new Date(syncStartMs + 965_000).toISOString();
+    let unlockPatchCount = 0;
+    const postFetchClockRes = await cjsPromoMatch.matchAndUnlockAllowlistDeals({
+      supabaseUrl: 'https://supa.example.co',
+      serviceRoleKey: 'srk-test',
+      allowlistIds: new Set(['19810']),
+      staleFeedAdvIds: new Set(),
+      nowFn: () => {
+        clockReads++;
+        // Advance clock by 10 seconds (955s remaining <= 960s horizon) by the time data retrieval completes
+        return new Date(syncStartMs + 10_000);
+      },
+      fetchFn: async (url: string, init?: RequestInit) => {
+        if (init?.method === 'PATCH') {
+          unlockPatchCount++;
+          return new Response(null, { status: 204 });
+        }
+        if (url.includes('/rest/v1/merchant_promotions')) {
+          return new Response(
+            JSON.stringify([
+              {
+                promotion_id: 'exp-965',
+                advertiser_id: '19810',
+                code: 'EDGE10',
+                title: '10% auf alles',
+                discount_type: 'percentage',
+                discount_value: 10,
+                currency: 'EUR',
+                ends_at: voucherEndsIso,
+                status: 'active',
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              product_id: 'awin:DE:adv19810:clock-1',
+              product_name: 'Shark Staubsauger',
+              description: 'Sauger',
+              sale_price: 150,
+              original_price: 150,
+              discount_percent: 0,
+              currency: 'EUR',
+              hidden: true,
+              merchant_id: '19810',
+              last_updated: '2026-12-18T11:30:00Z',
+              last_verify_outcome: 'no-discount',
+              last_verified: '2026-12-18T11:30:00Z',
+            },
+          ]),
+          { status: 200 },
+        );
+      },
+    });
+    expect(clockReads).toBeGreaterThanOrEqual(1);
+    expect(postFetchClockRes.unlocked).toBe(0);
+    expect(unlockPatchCount).toBe(0);
+
+    // 8. Production promotion sync revalidation helper verifies HTTP 200 + tags, workflow exports CRON_SECRET/APP_URL, and PDP wires tagged cache
+    await expect(
+      syncModule.revalidatePromotionCaches({
+        siteBase: 'https://dealradar.me',
+        cronSecret: '',
+        requireAuth: true,
+      }),
+    ).rejects.toThrow('CRON_SECRET');
+    await expect(
+      syncModule.revalidatePromotionCaches({
+        siteBase: 'https://dealradar.me',
+        cronSecret: 'sec',
+        requireAuth: true,
+        fetchFn: async () => new Response('unauthorized', { status: 401 }),
+      }),
+    ).rejects.toThrow('HTTP 401');
+    const okReval = await syncModule.revalidatePromotionCaches({
+      siteBase: 'https://dealradar.me',
+      cronSecret: 'sec',
+      requireAuth: true,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ ok: true, revalidatedTags: ['promotions', 'deals'] }), { status: 200 }),
+    });
+    expect(okReval).toEqual({ skipped: false, revalidatedTags: ['promotions', 'deals'] });
+
+    const syncWf = fsNode.readFileSync(
+      pathNode.join(process.cwd(), '.github/workflows/sync-promotions.yml'),
+      'utf8',
+    );
+    expect(syncWf).toContain('CRON_SECRET: ${{ secrets.CRON_SECRET }}');
+    expect(syncWf).toContain('APP_URL: ${{ secrets.APP_URL }}');
+
+    const pdpSource = fsNode.readFileSync(
+      pathNode.join(process.cwd(), 'src/app/[locale]/deal/[slug]/page.tsx'),
+      'utf8',
+    );
+    expect(pdpSource).toContain('loadFreshMerchantPromotionsForPdp');
+  });
 });

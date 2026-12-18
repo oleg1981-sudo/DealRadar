@@ -51,19 +51,26 @@ function extractNominalVoltage(text: string): number | null {
 // Strip trailing "+ 2 Stück Solarpanel" / "inkl. 2 Stück Solarmodul" / "mit 2 Stück Tragetasche" accessory tails
 // whenever the tail does NOT carry the storage unit's own Wh/kWh/Ah capacity or an explicit battery/storage noun
 // (keeping "Plus" out of the alternation so "Explorer 1000 Plus 1264Wh 2er Set" retains its 2x pack multiplier).
-const ACCESSORY_PACK_TAIL_CLAUSE_RE =
-  /(?:(?:\b(?:inkl(?:usive|\.)?|mit|including)\b|\+)\s*(?![^/;\n]*\b(?:speicher\w*|batterie\w*|akku\w*|powerstation\w*|lifepo4|lfp|solarbank\w*|\d{1,5}(?:[.,]\d{1,3})?\s*k?wh|\d{2,4}(?:[.,]\d)?\s*ah)\b)[^/;\n]*$)/i;
+const STORAGE_UNIT_NOUN_GUARD =
+  '(?!-?(?:kabel|klemme|polklemme|halter|tester|w[äa]chter|ladeger[äa]t|tasche|box|geh[äa]use|gehaeuse|abdeckung|schalter|sicherung))';
+
+const ACCESSORY_PACK_TAIL_CLAUSE_RE = new RegExp(
+  `(?:(?:\\b(?:inkl(?:usive|\\.)?|mit|including)\\b|\\+)\\s*(?![^/;\\n]*\\b(?:(?:speicher|batterie|akku)${STORAGE_UNIT_NOUN_GUARD}\\w*|powerstation\\w*|lifepo4|lfp|solarbank\\w*|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh|\\d{2,4}(?:[.,]\\d)?\\s*ah)\\b)[^/;\\n]*$)`,
+  'i',
+);
 
 const NON_BATTERY_SPEC_QUALIFIERS =
-  '(?:\\b(?:je(?:weils)?|[aà]|ca\\.?|inkl\\.?|mit|usb(?:[-\\s]*[abc234])?|typ[-\\s]*c)\\b|\\d{2,4}[-\\s]*w(?:p|att)?(?:[-\\s]+|\\b)|[a-z]{1,6}\\d{2,4}[a-z]?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
+  '(?:\\b(?:je(?:weils)?|[aà]|ca\\.?|inkl\\.?|mit|usb(?:[-\\s]*[abc234])?|typ[-\\s]*c|dc|ac|kfz|auto|car|zigarettenanz[üu]nder)\\b|\\d{1,3}(?:[.,]\\d)?(?:\\s*\\/\\s*\\d{1,3})?\\s*v(?:olt)?(?!\\s*[-/×x*]?\\s*(?:\\d{2,4}(?:[.,]\\d)?\\s*ah|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh)\\b)(?:[-\\s]+|\\b)|\\d{2,4}[-\\s]*w(?:p|att)?(?:[-\\s]+|\\b)|[a-z]{1,6}\\d{2,4}[a-z]?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
 
 const NON_BATTERY_ACCESSORY_NOUNS =
-  '(?:pv\\d{2,4}[a-z]?\\b|solarmodul\\w*|solarpanel\\w*|pv[-\\s]*modul\\w*|solarsaga\\w*|modul\\w*|panel\\w*|solarkabel\\w*|anschlusskabel\\w*|verl[äa]ngerungskabel\\w*|ladekabel\\w*|netzkabel\\w*|kabel\\w*|tragetasche\\w*|tasche\\w*|schutzh[üu]lle\\w*|adapter\\w*|montageset\\w*|montage\\w*|halterung\\w*|wandhalterung\\w*|solarhalterung\\w*|stecker\\w*|mc4\\b|schraub\\w*|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b|laderegler\\w*|(?:mikro|micro)[-\\s]*(?:wechselrichter|inverter)\\w*)';
+  '(?:pv\\d{2,4}[a-z]?\\b|solarmodul\\w*|solarpanel\\w*|pv[-\\s]*modul\\w*|solarsaga\\w*|modul\\w*|panel\\w*|autoladekabel\\w*|kfz[-\\s]*ladekabel\\w*|kfz[-\\s]*kabel\\w*|batteriekabel\\w*|akkukabel\\w*|solarkabel\\w*|anschlusskabel\\w*|verl[äa]ngerungskabel\\w*|verbindungskabel\\w*|stromkabel\\w*|ladekabel\\w*|netzkabel\\w*|kabel\\w*|batterieklemme\\w*|polklemme\\w*|batteriehalter\\w*|batterietester\\w*|batteriew[äa]chter\\w*|batterieladeger[äa]t\\w*|ladeger[äa]t\\w*|sicherung\\w*|tragetasche\\w*|tasche\\w*|schutzh[üu]lle\\w*|adapter\\w*|montageset\\w*|montage\\w*|halterung\\w*|wandhalterung\\w*|solarhalterung\\w*|stecker\\w*|mc4\\b|schraub\\w*|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b|laderegler\\w*|(?:mikro|micro)[-\\s]*(?:wechselrichter|inverter)\\w*)';
 
-const STORAGE_COUNT_TARGET_NOUN_RE =
-  /^\s*[-\s,/]*\b(?:speicher\w*|balkonspeicher\w*|solarspeicher\w*|stromspeicher\w*|batterie\w*|akku\w*|zusatzakku\w*|erweiterungsakku\w*|powerstation\w*|solarbank\w*|lifepo4|lfp|\d{1,2}(?:[.,]\d)?\s*v\b|\d{1,5}(?:[.,]\d{1,3})?\s*k?wh\b|\d{2,4}(?:[.,]\d)?\s*ah\b)/i;
+const STORAGE_COUNT_TARGET_NOUN_RE = new RegExp(
+  `^\\s*[-\\s,/]*\\b(?:(?:speicher|balkonspeicher|solarspeicher|stromspeicher|batterie|akku|zusatzakku|erweiterungsakku)${STORAGE_UNIT_NOUN_GUARD}\\w*|powerstation\\w*|solarbank\\w*|lifepo4|lfp|\\d{1,2}(?:[.,]\\d)?\\s*v\\s*[-/×x*]?\\s*(?:\\d{2,4}(?:[.,]\\d)?\\s*ah|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh)\\b|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh\\b|\\d{2,4}(?:[.,]\\d)?\\s*ah\\b)`,
+  'i',
+);
 
-const PIECE_COUNT_END_OF_CLAUSE_RE = /^\s*(?:$|[,;|)/]|[-–—]\s)/;
+const PIECE_COUNT_END_OF_CLAUSE_RE = /^\s*(?:$|[.,;|)/!]|[-–—]\s)/;
 
 const NON_BATTERY_COUNT_FOLLOW_RE = new RegExp(
   `^\\s*${NON_BATTERY_SPEC_QUALIFIERS}${NON_BATTERY_ACCESSORY_NOUNS}`,
@@ -96,8 +103,8 @@ function extractPackCountMultiplier(text: string): number | null {
   const primaryClause = text.replace(ACCESSORY_PACK_TAIL_CLAUSE_RE, ' ');
   const patterns = [
     /(?<![\d.,])([2-9]|1[0-6])\s*er[-\s]*(?:set|pack|paket|bundle|packung)\b/gi,
-    /\(\s*([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk\.?|pcs)\s*\)/gi,
-    /(?<![\d.,])([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk\.?|pcs)\b/gi,
+    /\(\s*([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk|pcs)\b\.?\s*\)/gi,
+    /(?<![\d.,])([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk|pcs)\b\.?/gi,
   ];
   for (const re of patterns) {
     let m: RegExpExecArray | null;

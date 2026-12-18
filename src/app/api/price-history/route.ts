@@ -7,6 +7,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import * as priceHistoryRepo from '@/lib/db/price-history.repo';
 import { cacheGet, cacheKey, cacheSet, rateLimitPublicApi } from '@/lib/cache/redis';
 import { clientIp } from '@/lib/utils/request-ip';
+import { isValidCanonicalProductId } from '@/lib/utils/product-id';
 
 export const runtime = 'nodejs';
 
@@ -20,8 +21,8 @@ export async function GET(req: NextRequest) {
   }
 
   const productId = req.nextUrl.searchParams.get('productId') ?? '';
-  // provider-prefixed ids like "awin:12345" or "awin:DE:adv127459:46139558297731"
-  if (!/^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(productId)) {
+  // provider-prefixed ids like "awin:12345", "awin:DE:adv127459:46139558297731", or "awin:DE:adv19810:X/1"
+  if (!isValidCanonicalProductId(productId)) {
     return NextResponse.json({ error: 'bad_product_id' }, { status: 400 });
   }
 

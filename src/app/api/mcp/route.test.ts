@@ -594,4 +594,100 @@ describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
     expect(dedupedJson.revoked_promotions[0].title).toBe('12% Weihnachtsrabatt');
     expect(dedupedJson.active_count).toBe(0);
   });
+
+  it('rejects minimum-order-value false discounts, currency-first exclusions, and trailing-newline oversized terms across find_exact_offer and check_voucher', async () => {
+    const { createRequire } = await import('node:module');
+    const cjsReq = createRequire(import.meta.url);
+    const { normalizePromotion } = cjsReq('../../../../scripts/sync-awin-promotions.cjs');
+
+    h.deal = {
+      ...h.deal!,
+      productId: 'awin:DE:adv19810:item-260',
+      slug: 'shark-260-item',
+      productName: 'Shark Staubsauger 260',
+      shopName: 'SharkNinja DE',
+      merchantId: '19810',
+      salePrice: 260,
+      originalPrice: 260,
+      discountPercent: 0,
+      currency: 'EUR',
+      hidden: false,
+    };
+
+    const rawMbwPromo = normalizePromotion({
+      id: 'eng-mov-150',
+      advertiserId: '19810',
+      voucherCode: 'MOV150',
+      title: 'Voucher: minimum order value €150',
+      currency: 'EUR',
+    });
+    expect(rawMbwPromo?.discount_type).toBeNull();
+    expect(rawMbwPromo?.discount_value).toBeNull();
+    expect(rawMbwPromo?.min_spend).toBe(150);
+
+    h.merchantPromos = [
+      {
+        promotionId: rawMbwPromo.promotion_id,
+        advertiserId: rawMbwPromo.advertiser_id,
+        advertiserName: 'SharkNinja DE',
+        code: rawMbwPromo.code,
+        title: rawMbwPromo.title,
+        discountType: rawMbwPromo.discount_type,
+        discountValue: rawMbwPromo.discount_value,
+        minSpend: rawMbwPromo.min_spend,
+        currency: rawMbwPromo.currency,
+        status: 'active',
+      },
+      {
+        promotionId: 'cur-first-excl',
+        advertiserId: '19810',
+        advertiserName: 'SharkNinja DE',
+        code: 'EXCL250',
+        title: '10% Rabatt',
+        terms: 'MBW 150 - Produkte ab €250 sind ausgeschlossen',
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: 150,
+        currency: 'EUR',
+        status: 'active',
+      },
+      {
+        promotionId: 'raw-32k-newline',
+        advertiserId: '19810',
+        advertiserName: 'SharkNinja DE',
+        code: 'NL32K',
+        title: '10% Rabatt',
+        terms: `${'a'.repeat(32_000)}\n`,
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        currency: 'EUR',
+        status: 'active',
+      },
+    ];
+
+    const offerRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 40,
+        method: 'tools/call',
+        params: { name: 'find_exact_offer', arguments: { slug: 'shark-260-item' } },
+      }),
+    );
+    const offerBody = (await offerRes.json()).result.structuredContent;
+    expect(offerBody.effective_price).toBe(260);
+    expect(offerBody.best_voucher).toBeNull();
+
+    const checkRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 41,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { slug: 'shark-260-item' } },
+      }),
+    );
+    const checkBody = (await checkRes.json()).result.structuredContent;
+    expect(checkBody.active_count).toBe(0);
+    expect(checkBody.active_promotions).toEqual([]);
+  });
 });

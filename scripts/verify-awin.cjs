@@ -48,6 +48,7 @@ const path = require('path');
 const { reduceMerchantHtml } = require('./lib/description.cjs');
 const { extractPageContent, jsonLdBlocks } = require('./lib/extractors/page-content.cjs');
 const { HIGH_EV_LEGACY_ALLOWLIST, matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
+const { encodePostgrestEqValue, isValidPostgrestPrintableId, quotePostgrestInValue } = require('./lib/product-id.cjs');
 const { isSafePublicIp, isSafePublicUrl, safeFetch } = require('./lib/safe-fetch.cjs');
 
 const args = process.argv.slice(2);
@@ -75,7 +76,7 @@ let pendingTouches = [];        // liveness heartbeat (visible verified-alive ro
 let pendingVerifiedOnly = [];   // content-class watermark (hidden rows that stay hidden)
 let writePromise = Promise.resolve();
 // Patch accounting [FR-3.4/EC-11]: attempted vs committed, one retry each.
-let patchesAttempted = 0, patchesCommitted = 0;
+let patchesAttempted = 0, patchesCommitted = 0, touchFailures = 0;
 // A real browser UA (not a bot string) — same as a price-checking browser would send.
 const HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
@@ -163,12 +164,10 @@ function pickVariant(variants, deal, variantId, inCents = true) {
   const rawDealSku = deal?.merchant_sku != null ? String(deal.merchant_sku).trim() : '';
   if (rawDealSku) {
     const byId = variants.filter((v) => v?.id != null && String(v.id).trim() === rawDealSku);
-    if (byId.length === 1) return byId[0];
     const variantsWithSku = variants.filter((v) => typeof v?.sku === 'string' && v.sku.trim() !== '');
     if (variantsWithSku.length > 0) {
       const dealSkuUpper = rawDealSku.toUpperCase();
       const skuMatches = variantsWithSku.filter((v) => v.sku.trim().toUpperCase() === dealSkuUpper);
-      if (skuMatches.length === 1) return skuMatches[0];
       if (skuMatches.length > 1) {
         const hasUnavailable = skuMatches.some((v) => v?.available === false);
         const hasNonUnavailable = skuMatches.some((v) => v?.available !== false);
@@ -190,9 +189,18 @@ function pickVariant(variants, deal, variantId, inCents = true) {
         }
         return best;
       }
-      // Shopify populated explicit variant SKUs, none matching `deal.merchant_sku`: do not certify a sibling SKU by price proximity.
+      if (skuMatches.length === 1) {
+        // Reject contradictory identity when `merchant_sku` collides with a different variant's numeric ID.
+        if (byId.length === 1 && byId[0] !== skuMatches[0]) {
+          return null;
+        }
+        return skuMatches[0];
+      }
+      if (byId.length === 1) return byId[0];
+      // Shopify populated explicit variant SKUs, none matching `deal.merchant_sku` or `variant.id`: do not certify a sibling SKU by price proximity.
       return null;
     }
+    if (byId.length === 1) return byId[0];
   }
   if (variants.length === 1) return variants[0];
   const priced = variants.filter((v) => parseShopifyPrice(v?.price, inCents) != null);
@@ -410,6 +418,8 @@ function extractHtmlOfferState(html, deal = {}) {
   const dealMpn = normIdentifier(deal.mpn);
   const dealModel = normIdentifier(deal.model_number);
   const candidates = [];
+  const unpricedUnavailableCandidates = [];
+  let nonConflictingOfferCount = 0;
   let sawJsonLdOffers = false;
 
   for (const block of jsonLdBlocks(html)) {
@@ -423,31 +433,6 @@ function extractHtmlOfferState(html, deal = {}) {
         if (lp != null && hp != null && Math.abs(lp - hp) > 0.01) continue;
       }
 
-      const specs = Array.isArray(offer.priceSpecification)
-        ? offer.priceSpecification
-        : offer.priceSpecification ? [offer.priceSpecification] : [];
-
-      const saleSpec = specs.find((sp) => !/ListPrice|StrikethroughPrice|SRP|MSRP/i.test(String(sp?.priceType || ''))) || null;
-      let price = null;
-      let priceNodeCurrency = null;
-      if (offer.price != null) {
-        price = parsePriceNumber(offer.price);
-        priceNodeCurrency = offer.priceCurrency ?? entry.inherited.priceCurrency ?? null;
-      } else if (!entry.isAggregate && offer.lowPrice != null) {
-        price = parsePriceNumber(offer.lowPrice);
-        priceNodeCurrency = offer.priceCurrency ?? entry.inherited.priceCurrency ?? null;
-      } else if (entry.isAggregate && offer.lowPrice != null) {
-        price = parsePriceNumber(offer.lowPrice);
-        priceNodeCurrency = offer.priceCurrency ?? entry.inherited.priceCurrency ?? null;
-      } else if (saleSpec && saleSpec.price != null) {
-        price = parsePriceNumber(saleSpec.price);
-        priceNodeCurrency = saleSpec.priceCurrency ?? offer.priceCurrency ?? entry.inherited.priceCurrency ?? null;
-      }
-      if (price == null) continue;
-      if (expectedCurrency && (!priceNodeCurrency || String(priceNodeCurrency).trim().toUpperCase() !== expectedCurrency)) {
-        continue;
-      }
-
       const available = parseAvailabilityMarker(offer.availability);
       const offerSku = normIdentifier(offer.sku ?? entry.inherited.sku);
       const offerMpn = normIdentifier(offer.mpn ?? entry.inherited.mpn);
@@ -456,6 +441,47 @@ function extractHtmlOfferState(html, deal = {}) {
         continue;
       }
       const skuMatch = identity.matched;
+
+      const specs = Array.isArray(offer.priceSpecification)
+        ? offer.priceSpecification
+        : offer.priceSpecification ? [offer.priceSpecification] : [];
+
+      const saleSpec = specs.find((sp) => !/ListPrice|StrikethroughPrice|SRP|MSRP/i.test(String(sp?.priceType || ''))) || null;
+      let price = null;
+      let priceNodeCurrency = offer.priceCurrency ?? entry.inherited.priceCurrency ?? null;
+      if (offer.price != null) {
+        price = parsePriceNumber(offer.price);
+      } else if (!entry.isAggregate && offer.lowPrice != null) {
+        price = parsePriceNumber(offer.lowPrice);
+      } else if (entry.isAggregate && offer.lowPrice != null) {
+        price = parsePriceNumber(offer.lowPrice);
+      } else if (saleSpec && saleSpec.price != null) {
+        price = parsePriceNumber(saleSpec.price);
+        priceNodeCurrency = saleSpec.priceCurrency ?? priceNodeCurrency;
+      }
+
+      if (price == null) {
+        if (
+          available === false &&
+          (!expectedCurrency || !priceNodeCurrency || String(priceNodeCurrency).trim().toUpperCase() === expectedCurrency)
+        ) {
+          nonConflictingOfferCount++;
+          unpricedUnavailableCandidates.push({
+            price: null,
+            compareAt: null,
+            referenceBasis: null,
+            available: false,
+            skuMatch,
+          });
+        } else {
+          nonConflictingOfferCount++;
+        }
+        continue;
+      }
+      if (expectedCurrency && (!priceNodeCurrency || String(priceNodeCurrency).trim().toUpperCase() !== expectedCurrency)) {
+        continue;
+      }
+      nonConflictingOfferCount++;
 
       let compareAt = null;
       let referenceBasis = 'merchant_previous';
@@ -479,29 +505,44 @@ function extractHtmlOfferState(html, deal = {}) {
   }
 
   let chosen = null;
+  const unpricedSkuUnavailable = unpricedUnavailableCandidates.filter((c) => c.skuMatch);
+  const hasAnySkuCandidate = candidates.some((c) => c.skuMatch) || unpricedSkuUnavailable.length > 0;
   if (candidates.length > 0) {
     const skuMatched = candidates.filter((c) => c.skuMatch && isPlausibleSkuMatchedPrice(c.price, targetPrice));
-    const hasAnySkuCandidate = candidates.some((c) => c.skuMatch);
-    const pool = skuMatched.length > 0
-      ? skuMatched
-      : hasAnySkuCandidate
-        ? []
-        : candidates.filter((c) => isPlausibleLivePrice(c.price, targetPrice));
-    if (pool.length > 0) {
-      pool.sort((a, b) => {
-        if (!a.skuMatch && Number.isFinite(targetPrice) && targetPrice > 0) {
-          const diffDelta = Math.abs(a.price - targetPrice) - Math.abs(b.price - targetPrice);
-          if (Math.abs(diffDelta) > 0.01) return diffDelta;
-        }
-        const stockDiff = (b.available !== false ? 1 : 0) - (a.available !== false ? 1 : 0);
-        if (stockDiff !== 0) return stockDiff;
-        if (Number.isFinite(targetPrice) && targetPrice > 0) {
-          return Math.abs(a.price - targetPrice) - Math.abs(b.price - targetPrice);
-        }
-        return a.price - b.price;
-      });
-      chosen = pool[0];
+    if (skuMatched.length > 0 && unpricedSkuUnavailable.length > 0 && skuMatched.some((c) => c.available !== false)) {
+      // Conflicting duplicate-SKU availability (one priced in-stock, one unpriced out-of-stock): refuse to certify live.
+      chosen = null;
+    } else if (skuMatched.length === 0 && unpricedSkuUnavailable.length > 0) {
+      chosen = unpricedSkuUnavailable[0];
+    } else {
+      const pool = skuMatched.length > 0
+        ? skuMatched
+        : hasAnySkuCandidate
+          ? []
+          : candidates.filter((c) => isPlausibleLivePrice(c.price, targetPrice));
+      if (pool.length > 0) {
+        pool.sort((a, b) => {
+          if (!a.skuMatch && Number.isFinite(targetPrice) && targetPrice > 0) {
+            const diffDelta = Math.abs(a.price - targetPrice) - Math.abs(b.price - targetPrice);
+            if (Math.abs(diffDelta) > 0.01) return diffDelta;
+          }
+          const stockDiff = (b.available !== false ? 1 : 0) - (a.available !== false ? 1 : 0);
+          if (stockDiff !== 0) return stockDiff;
+          if (Number.isFinite(targetPrice) && targetPrice > 0) {
+            return Math.abs(a.price - targetPrice) - Math.abs(b.price - targetPrice);
+          }
+          return a.price - b.price;
+        });
+        chosen = pool[0];
+      }
     }
+  } else if (unpricedSkuUnavailable.length > 0) {
+    chosen = unpricedSkuUnavailable[0];
+  } else if (
+    unpricedUnavailableCandidates.length > 0 &&
+    unpricedUnavailableCandidates.length === nonConflictingOfferCount
+  ) {
+    chosen = unpricedUnavailableCandidates[0];
   } else if (!sawJsonLdOffers) {
     // Only fall back to identity-free <meta> tags when the page shipped NO JSON-LD Offer blocks at all;
     // never let page-level <meta> override a rejected JSON-LD SKU/MPN/currency/range conflict.
@@ -935,11 +976,9 @@ function patchBody(fields, klass, hasContent, outcome) {
   return body;
 }
 
-async function applyPatch(productId, fields, klass, hasContent, outcome) {
-  if (!/^[\w:.-]+$/.test(productId)) {
-    throw new Error(`Invalid/unsafe product ID for patch: ${productId}`);
-  }
-  const r = await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodeURIComponent(productId)}`, {
+async function applyPatch(productId, fields, klass, hasContent, outcome, fetchFn = fetch) {
+  const encodedId = encodePostgrestEqValue(productId, 'verify-awin');
+  const r = await fetchFn(`${BASE}/rest/v1/deals?product_id=eq.${encodedId}`, {
     method: 'PATCH',
     headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
     body: JSON.stringify(patchBody(fields, klass, hasContent, outcome)),
@@ -949,12 +988,13 @@ async function applyPatch(productId, fields, klass, hasContent, outcome) {
 
 /** Liveness heartbeat: refresh last_updated (+last_verified) on checked-and-
  *  confirmed-alive VISIBLE deals — the signal ingest's stale-hide relies on. */
-async function touchBatch(ids, liveness) {
+async function touchBatch(ids, liveness, fetchFn = fetch) {
   const now = new Date().toISOString();
-  const safeIds = ids.filter(id => /^[\w:.-]+$/.test(id));
+  const safeIds = ids.filter((id) => isValidPostgrestPrintableId(String(id ?? '')));
   const rejected = ids.length - safeIds.length;
   if (rejected > 0) {
-    console.warn(`[verify] touch: rejected ${rejected} unsafe product IDs`);
+    touchFailures += rejected;
+    console.warn(`[verify] touch: rejected ${rejected} invalid product IDs`);
   }
   if (safeIds.length === 0) return;
   const body = liveness
@@ -962,8 +1002,8 @@ async function touchBatch(ids, liveness) {
     : (contentCols ? { last_verified: now } : null);
   if (!body) return; // content-class watermark impossible pre-migration — skip, never bump last_updated
   for (let i = 0; i < safeIds.length; i += 80) {
-    const chunk = safeIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
-    const r = await fetch(`${BASE}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})`, {
+    const chunk = safeIds.slice(i, i + 80).map((id) => quotePostgrestInValue(id, 'verify-awin')).join(',');
+    const r = await fetchFn(`${BASE}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})`, {
       method: 'PATCH',
       headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
       body: JSON.stringify(body),
@@ -972,37 +1012,38 @@ async function touchBatch(ids, liveness) {
   }
 }
 
-async function flushPatches() {
+async function flushPatches(fetchFn = fetch) {
   const batch = pendingPatches;
   pendingPatches = [];
-  if (batch.length === 0) return;
+  if (batch.length === 0) return { attempted: patchesAttempted, committed: patchesCommitted, failed: patchesAttempted - patchesCommitted };
   for (const p of batch) {
     patchesAttempted++;
     try {
-      await applyPatch(p.id, p.fields, p.klass, p.hasContent, p.outcome);
+      await applyPatch(p.id, p.fields, p.klass, p.hasContent, p.outcome, fetchFn);
       patchesCommitted++;
     } catch (e) {
       // One retry [FR-3.4] — transient PostgREST hiccups shouldn't drop a row.
       try {
-        await applyPatch(p.id, p.fields, p.klass, p.hasContent, p.outcome);
+        await applyPatch(p.id, p.fields, p.klass, p.hasContent, p.outcome, fetchFn);
         patchesCommitted++;
       } catch (e2) {
         console.error(`[verify] Failed to apply patch for ${p.id} (after retry):`, e2.message);
       }
     }
   }
+  return { attempted: patchesAttempted, committed: patchesCommitted, failed: patchesAttempted - patchesCommitted };
 }
 
-async function flushTouches() {
+async function flushTouches(fetchFn = fetch) {
   const live = pendingTouches; pendingTouches = [];
   const cont = pendingVerifiedOnly; pendingVerifiedOnly = [];
   if (live.length) {
-    try { await touchBatch(live, true); }
-    catch (e) { console.error(`[verify] Failed liveness-touch batch of ${live.length}:`, e.message); }
+    try { await touchBatch(live, true, fetchFn); }
+    catch (e) { touchFailures += live.length; console.error(`[verify] Failed liveness-touch batch of ${live.length}:`, e.message); }
   }
   if (cont.length) {
-    try { await touchBatch(cont, false); }
-    catch (e) { console.error(`[verify] Failed watermark-touch batch of ${cont.length}:`, e.message); }
+    try { await touchBatch(cont, false, fetchFn); }
+    catch (e) { touchFailures += cont.length; console.error(`[verify] Failed watermark-touch batch of ${cont.length}:`, e.message); }
   }
 }
 
@@ -1264,6 +1305,12 @@ if (IS_MAIN) (async () => {
   }
   // Pinned grammar [EC-11] — committed vs attempted, not just attempted.
   console.log(`[verify] patches committed=${patchesCommitted} attempted=${patchesAttempted}`);
+  if (patchesCommitted < patchesAttempted || touchFailures > 0) {
+    console.error(
+      `\n[verify] FAILED: uncommitted database writes (patches committed=${patchesCommitted}/${patchesAttempted}, touchFailures=${touchFailures})`,
+    );
+    process.exit(1);
+  }
   console.log(`[verify] applied changes and confirmed unchanged.`);
 
   // High-error exit gate: fetch failures over rows actually fetched (done
@@ -1297,7 +1344,30 @@ module.exports = {
   parseAvailabilityMarker,
   extractHtmlOfferState,
   fetchNonShopifyTargets,
-  _test: { flushPatches, queuePatch, pending: () => pendingPatches },
+  _test: {
+    applyPatch,
+    touchBatch,
+    flushPatches,
+    flushTouches,
+    queuePatch: (id, fields, klass, hasContent, outcome) => {
+      pendingPatches.push({ id, fields, klass, hasContent, outcome });
+    },
+    pending: () => pendingPatches,
+    stats: () => ({
+      patchesAttempted,
+      patchesCommitted,
+      uncommittedPatches: patchesAttempted - patchesCommitted,
+      touchFailures,
+    }),
+    resetStats: () => {
+      pendingPatches = [];
+      pendingTouches = [];
+      pendingVerifiedOnly = [];
+      patchesAttempted = 0;
+      patchesCommitted = 0;
+      touchFailures = 0;
+    },
+  },
 };
 
 // ── tiny .env.local loader ─────────────────────────────────────────────────────

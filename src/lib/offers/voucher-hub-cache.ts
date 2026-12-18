@@ -4,16 +4,55 @@ import {
   getPromotionsForMerchantResult,
   type MerchantPromotion,
 } from '@/lib/db/promotions.repo';
-import { distinctShopsResult } from '@/lib/db/deals.repo';
+import { distinctShopsResult, queryDeals } from '@/lib/db/deals.repo';
 import { supabaseConfigured } from '@/lib/db/supabase';
-import { isPublisherInternalNotice, isShopperOfferPromotion } from '@/lib/offers/voucher-hub';
+import type { NormalizedDeal } from '@/lib/providers/types';
+import {
+  isPublisherInternalNotice,
+  isShopperOfferPromotion,
+  partitionMerchantVoucherPromotions,
+} from '@/lib/offers/voucher-hub';
+import { slugify } from '@/lib/utils/slug';
 
 export const VOUCHER_HUB_PROMOS_REVALIDATE_SECONDS = 180;
 export const VOUCHER_HUB_SHOPS_REVALIDATE_SECONDS = 300;
+export const PDP_PROMOS_REVALIDATE_SECONDS = 900;
 export const MAX_VOUCHER_HUB_SNAPSHOT_AGE_MS = VOUCHER_HUB_PROMOS_REVALIDATE_SECONDS * 1000;
 export const MAX_DISTINCT_SHOPS_SNAPSHOT_AGE_MS = VOUCHER_HUB_SHOPS_REVALIDATE_SECONDS * 1000;
+export const MAX_PDP_PROMO_SNAPSHOT_AGE_MS = PDP_PROMOS_REVALIDATE_SECONDS * 1000;
+const MAX_SAFE_INCREMENTAL_CACHE_BYTES = 1_800_000;
 
-export interface CachedPromotionsSnapshot {
+/**
+ * Distinct directory summary DTO intentionally omitting `terms`, `description`, and `deeplink`
+ * so stripped compact summaries can NEVER be passed to `resolveVerifiedOffer`, `isPromotionApplicableToDeal`,
+ * or `computeVoucherSavings` as full `MerchantPromotion` records.
+ */
+export interface CompactHubPromotionSummary {
+  readonly kind: 'compact_hub_summary';
+  promotionId: string;
+  advertiserId: string;
+  advertiserName: string | null;
+  code: string | null;
+  title: string;
+  discountType: string | null;
+  discountValue: number | null;
+  minSpend: number | null;
+  currency: string;
+  attributable: boolean;
+  startsAt: string | null;
+  endsAt: string | null;
+  status: string;
+  source: string;
+}
+
+export interface CachedCompactPromotionsSnapshot {
+  snapshotId: number;
+  fetchedAtMs: number;
+  promotions: CompactHubPromotionSummary[];
+  allAdvertiserIds?: string[];
+}
+
+export interface CachedMerchantPromotionsSnapshot {
   snapshotId: number;
   fetchedAtMs: number;
   promotions: MerchantPromotion[];
@@ -25,9 +64,37 @@ export interface CachedDistinctShopsSnapshot {
   shops: string[];
 }
 
+export interface CachedMerchantDealsSnapshot {
+  snapshotId: number;
+  fetchedAtMs: number;
+  deals: NormalizedDeal[];
+}
+
+class OversizedIncrementalCacheBypassError extends Error {
+  readonly snapshot: CachedMerchantPromotionsSnapshot;
+  constructor(snapshot: CachedMerchantPromotionsSnapshot) {
+    super('merchant promotions snapshot exceeds incremental cache safety budget');
+    this.snapshot = snapshot;
+  }
+}
+
 let nextSnapshotSeq = 1;
-let latestPromoRefreshTask: { id: number; promise: Promise<CachedPromotionsSnapshot> } | null = null;
+let latestPromoRefreshTask: { id: number; promise: Promise<CachedCompactPromotionsSnapshot> } | null = null;
 let latestShopsRefreshTask: { id: number; promise: Promise<CachedDistinctShopsSnapshot> } | null = null;
+const MAX_TRACKED_TASK_KEYS = 512;
+const latestHubMerchantPromoTasks = new Map<string, { id: number; promise: Promise<CachedMerchantPromotionsSnapshot> }>();
+const latestPdpMerchantPromoTasks = new Map<string, { id: number; promise: Promise<CachedMerchantPromotionsSnapshot> }>();
+const latestHubMerchantDealTasks = new Map<string, { id: number; promise: Promise<CachedMerchantDealsSnapshot> }>();
+
+function setBoundedTask<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= MAX_TRACKED_TASK_KEYS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
 
 function clampCompactTitle(raw: string): string {
   const trimmed = (raw || '').trim();
@@ -42,8 +109,8 @@ function clampCompactTitle(raw: string): string {
  * Omitting multi-kilobyte `terms`, `description`, and `deeplink` strings from the shared directory
  * cache keeps serialized snapshots orders of magnitude under Next.js's 2 MiB incremental-cache ceiling.
  */
-export function projectCompactHubPromotions(rows: readonly MerchantPromotion[]): MerchantPromotion[] {
-  const out: MerchantPromotion[] = [];
+export function projectCompactHubPromotions(rows: readonly MerchantPromotion[]): CompactHubPromotionSummary[] {
+  const out: CompactHubPromotionSummary[] = [];
   for (const p of rows) {
     if (isPublisherInternalNotice(p)) continue;
     if (p.status === 'active') {
@@ -53,19 +120,17 @@ export function projectCompactHubPromotions(rows: readonly MerchantPromotion[]):
       continue;
     }
     out.push({
+      kind: 'compact_hub_summary',
       promotionId: p.promotionId,
       advertiserId: p.advertiserId,
       advertiserName: p.advertiserName,
       code: p.code,
       title: clampCompactTitle(p.title),
-      description: null,
       discountType: p.discountType,
       discountValue: p.discountValue,
       minSpend: p.minSpend,
       currency: (p.currency || 'EUR').trim().toUpperCase(),
       attributable: p.attributable,
-      deeplink: null,
-      terms: null,
       startsAt: p.startsAt,
       endsAt: p.endsAt,
       status: p.status,
@@ -75,7 +140,51 @@ export function projectCompactHubPromotions(rows: readonly MerchantPromotion[]):
   return out;
 }
 
-async function readCompactPromotionsSnapshotDirect(assignedId = nextSnapshotSeq++): Promise<CachedPromotionsSnapshot> {
+export function partitionCompactHubPromotions(
+  rows: readonly CompactHubPromotionSummary[],
+  nowMs: number,
+): {
+  active: CompactHubPromotionSummary[];
+  revoked: CompactHubPromotionSummary[];
+  revokedCodes: Set<string>;
+} {
+  const revokedCodes = new Set<string>();
+  const revokedByKey = new Map<string, CompactHubPromotionSummary>();
+  for (const p of rows) {
+    if (p.status !== 'revoked') continue;
+    const codeUpper = p.code?.trim().toUpperCase() || '';
+    if (codeUpper) {
+      const key = `${p.advertiserId || ''}:${codeUpper}`;
+      revokedCodes.add(key);
+      const prev = revokedByKey.get(key);
+      const isTombstone = p.source === 'revocation_tombstone' || /^code\s+.+\s+cancelled$/i.test(p.title || '');
+      const prevIsTombstone =
+        prev != null &&
+        (prev.source === 'revocation_tombstone' || /^code\s+.+\s+cancelled$/i.test(prev.title || ''));
+      if (!prev || (prevIsTombstone && !isTombstone)) {
+        const sanitized = isTombstone ? { ...p, title: codeUpper } : p;
+        revokedByKey.set(key, sanitized);
+      }
+    } else {
+      revokedByKey.set(`id:${p.promotionId}`, p);
+    }
+  }
+  const revoked = [...revokedByKey.values()];
+  const active = rows.filter(
+    (p) =>
+      p.status === 'active' &&
+      (p.currency || 'EUR').trim().toUpperCase() === 'EUR' &&
+      (!p.code || !revokedCodes.has(`${p.advertiserId || ''}:${p.code.trim().toUpperCase()}`)) &&
+      (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
+      (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs),
+  );
+  active.sort((a, b) => Number(Boolean(b.code?.trim())) - Number(Boolean(a.code?.trim())));
+  return { active, revoked, revokedCodes };
+}
+
+async function readCompactPromotionsSnapshotDirect(
+  assignedId = nextSnapshotSeq++,
+): Promise<CachedCompactPromotionsSnapshot> {
   const res = await getAllActiveAndRevokedPromotionsResult();
   if (!res.ok) {
     throw new Error('[vouchers-hub] promotions query failed');
@@ -84,6 +193,7 @@ async function readCompactPromotionsSnapshotDirect(assignedId = nextSnapshotSeq+
     snapshotId: assignedId,
     fetchedAtMs: Date.now(),
     promotions: projectCompactHubPromotions(res.promotions),
+    allAdvertiserIds: [...new Set(res.promotions.map((p) => p.advertiserId.trim()).filter(Boolean))],
   };
 }
 
@@ -99,6 +209,43 @@ async function readDistinctShopsSnapshotDirect(assignedId = nextSnapshotSeq++): 
   };
 }
 
+async function readMerchantPromotionsSnapshotDirect(
+  advertiserId: string,
+  assignedId = nextSnapshotSeq++,
+  guardIncrementalSize = false,
+): Promise<CachedMerchantPromotionsSnapshot> {
+  const res = await getPromotionsForMerchantResult(advertiserId);
+  if (!res.ok) {
+    throw new Error(`[merchant-promotions-cache] merchant promotions query failed for ${advertiserId}`);
+  }
+  const snap: CachedMerchantPromotionsSnapshot = {
+    snapshotId: assignedId,
+    fetchedAtMs: Date.now(),
+    promotions: res.promotions,
+  };
+  if (guardIncrementalSize && Buffer.byteLength(JSON.stringify(snap), 'utf8') > MAX_SAFE_INCREMENTAL_CACHE_BYTES) {
+    throw new OversizedIncrementalCacheBypassError(snap);
+  }
+  return snap;
+}
+
+async function readMerchantDealsSnapshotDirect(
+  mode: 'aid' | 'shop',
+  value: string,
+  assignedId = nextSnapshotSeq++,
+): Promise<CachedMerchantDealsSnapshot> {
+  const list =
+    mode === 'aid'
+      ? await queryDeals({ country: 'DE', merchantId: value, limit: 24, sort: 'discount' })
+      : await queryDeals({ country: 'DE', shop: value, limit: 24, sort: 'discount' });
+  const filtered = mode === 'aid' ? list.filter((d) => d.merchantId === value) : list;
+  return {
+    snapshotId: assignedId,
+    fetchedAtMs: Date.now(),
+    deals: filtered,
+  };
+}
+
 const getCachedCompactPromotionsSnapshot = unstable_cache(
   () => {
     const id = nextSnapshotSeq++;
@@ -106,7 +253,7 @@ const getCachedCompactPromotionsSnapshot = unstable_cache(
     latestPromoRefreshTask = { id, promise };
     return promise;
   },
-  ['vouchers-hub-compact-promotions-v2'],
+  ['vouchers-hub-compact-promotions-v3'],
   { revalidate: VOUCHER_HUB_PROMOS_REVALIDATE_SECONDS, tags: ['promotions'] },
 );
 
@@ -121,35 +268,78 @@ const getCachedDistinctShopsSnapshot = unstable_cache(
   { revalidate: VOUCHER_HUB_SHOPS_REVALIDATE_SECONDS, tags: ['deals'] },
 );
 
+const getCachedHubMerchantPromotionsSnapshot = unstable_cache(
+  (advertiserId: string) => {
+    const id = nextSnapshotSeq++;
+    const promise = readMerchantPromotionsSnapshotDirect(advertiserId, id, true);
+    setBoundedTask(latestHubMerchantPromoTasks, advertiserId, { id, promise });
+    return promise;
+  },
+  ['vouchers-hub-merchant-promotions-v2'],
+  { revalidate: VOUCHER_HUB_PROMOS_REVALIDATE_SECONDS, tags: ['promotions'] },
+);
+
+const getCachedPdpMerchantPromotionsSnapshot = unstable_cache(
+  (advertiserId: string) => {
+    const id = nextSnapshotSeq++;
+    const promise = readMerchantPromotionsSnapshotDirect(advertiserId, id, true);
+    setBoundedTask(latestPdpMerchantPromoTasks, advertiserId, { id, promise });
+    return promise;
+  },
+  ['pdp-merchant-promotions-v2'],
+  { revalidate: PDP_PROMOS_REVALIDATE_SECONDS, tags: ['promotions'] },
+);
+
+const getCachedHubMerchantDealsSnapshot = unstable_cache(
+  (mode: 'aid' | 'shop', value: string) => {
+    const id = nextSnapshotSeq++;
+    const promise = readMerchantDealsSnapshotDirect(mode, value, id);
+    setBoundedTask(latestHubMerchantDealTasks, `${mode}:${value}`, { id, promise });
+    return promise;
+  },
+  ['vouchers-hub-merchant-deals-v2'],
+  { revalidate: VOUCHER_HUB_PROMOS_REVALIDATE_SECONDS, tags: ['deals'] },
+);
+
 function tryRevalidateTag(tag: string): void {
   try {
     revalidateTag(tag);
   } catch {
-    // Ignore when invoked outside a Next.js request/action store in isolated unit tests.
+    // Ignore when invoked during a Server Component render or outside a Next.js request/action store.
   }
 }
 
 /**
- * Loads compact hub promotions with a strict maximum snapshot age (`180s`).
+ * Loads compact hub promotion summaries with a strict maximum snapshot age (`180s`).
  *
  * Next.js 14 `unstable_cache` normally serves stale entries during background SWR and swallows
  * background refresh errors. By tracking whether a background refresh task was spawned during
  * `getCachedCompactPromotionsSnapshot()` AND enforcing `nowMs - fetchedAtMs <= MAX_VOUCHER_HUB_SNAPSHOT_AGE_MS`,
  * expired snapshots never mask database failures or serve revoked codes beyond the freshness window.
  */
-export async function loadFreshHubPromotions(nowMs = Date.now()): Promise<MerchantPromotion[]> {
+export async function loadFreshHubPromotionSnapshot(nowMs = Date.now()): Promise<{
+  promotions: CompactHubPromotionSummary[];
+  allAdvertiserIds: string[];
+}> {
   if (!supabaseConfigured()) {
     const res = await getAllActiveAndRevokedPromotionsResult();
-    return projectCompactHubPromotions(res.promotions);
+    return {
+      promotions: projectCompactHubPromotions(res.promotions),
+      allAdvertiserIds: [...new Set(res.promotions.map((p) => p.advertiserId.trim()).filter(Boolean))],
+    };
   }
 
   const prevTaskId = latestPromoRefreshTask?.id ?? 0;
-  let snap: CachedPromotionsSnapshot;
+  let snap: CachedCompactPromotionsSnapshot;
   try {
     snap = await getCachedCompactPromotionsSnapshot();
   } catch (err) {
     if (err instanceof Error && err.message.includes('incrementalCache missing')) {
-      return (await readCompactPromotionsSnapshotDirect()).promotions;
+      const direct = await readCompactPromotionsSnapshotDirect();
+      return {
+        promotions: direct.promotions,
+        allAdvertiserIds: direct.allAdvertiserIds ?? [],
+      };
     }
     throw err;
   }
@@ -157,26 +347,36 @@ export async function loadFreshHubPromotions(nowMs = Date.now()): Promise<Mercha
   const spawnedBackgroundRefresh =
     latestPromoRefreshTask !== null &&
     latestPromoRefreshTask.id !== prevTaskId &&
-    // When `getCachedCompactPromotionsSnapshot()` missed cold, `snap` IS the awaited result of `latestPromoRefreshTask.promise`.
-    // When `isStale` triggered background SWR, `snap` is an older snapshot (`fetchedAtMs` / `snapshotId` predates the new task).
     snap.snapshotId < latestPromoRefreshTask.id;
 
   if (spawnedBackgroundRefresh && latestPromoRefreshTask) {
     const fresh = await latestPromoRefreshTask.promise;
-    // Allow Next.js's `.then(cacheNewResult)` microtask chain to commit the refreshed entry to `incrementalCache`
-    // before returning so an immediately following request hits the updated cache entry cleanly.
     await Promise.resolve();
     await Promise.resolve();
-    return fresh.promotions;
+    return {
+      promotions: fresh.promotions,
+      allAdvertiserIds: fresh.allAdvertiserIds ?? [],
+    };
   }
 
   if (!Number.isFinite(snap.fetchedAtMs) || nowMs - snap.fetchedAtMs > MAX_VOUCHER_HUB_SNAPSHOT_AGE_MS) {
     const fresh = await readCompactPromotionsSnapshotDirect();
     tryRevalidateTag('promotions');
-    return fresh.promotions;
+    return {
+      promotions: fresh.promotions,
+      allAdvertiserIds: fresh.allAdvertiserIds ?? [],
+    };
   }
 
-  return snap.promotions;
+  return {
+    promotions: snap.promotions,
+    allAdvertiserIds:
+      snap.allAdvertiserIds ?? [...new Set(snap.promotions.map((p) => p.advertiserId.trim()).filter(Boolean))],
+  };
+}
+
+export async function loadFreshHubPromotions(nowMs = Date.now()): Promise<CompactHubPromotionSummary[]> {
+  return (await loadFreshHubPromotionSnapshot(nowMs)).promotions;
 }
 
 export async function loadFreshDistinctShops(nowMs = Date.now()): Promise<string[]> {
@@ -216,17 +416,300 @@ export async function loadFreshDistinctShops(nowMs = Date.now()): Promise<string
   return snap.shops;
 }
 
-export async function loadFullPromotionsForAdvertisers(advertiserIds: readonly string[]): Promise<MerchantPromotion[]> {
+async function loadFreshScopedMerchantPromotions(
+  advertiserId: string,
+  cacheGetter: (aid: string) => Promise<CachedMerchantPromotionsSnapshot>,
+  taskMap: Map<string, { id: number; promise: Promise<CachedMerchantPromotionsSnapshot> }>,
+  maxAgeMs: number,
+  nowMs: number,
+): Promise<MerchantPromotion[]> {
+  const cleanId = advertiserId.trim();
+  if (!cleanId) return [];
+  if (!supabaseConfigured()) {
+    return (await getPromotionsForMerchantResult(cleanId)).promotions;
+  }
+
+  const prevTaskId = taskMap.get(cleanId)?.id ?? 0;
+  let snap: CachedMerchantPromotionsSnapshot;
+  try {
+    snap = await cacheGetter(cleanId);
+  } catch (err) {
+    if (err instanceof OversizedIncrementalCacheBypassError) {
+      return err.snapshot.promotions;
+    }
+    if (err instanceof Error && err.message.includes('incrementalCache missing')) {
+      return (await readMerchantPromotionsSnapshotDirect(cleanId)).promotions;
+    }
+    throw err;
+  }
+
+  const currentTask = taskMap.get(cleanId) ?? null;
+  const spawnedBackgroundRefresh =
+    currentTask !== null && currentTask.id !== prevTaskId && snap.snapshotId < currentTask.id;
+
+  if (spawnedBackgroundRefresh && currentTask) {
+    try {
+      const fresh = await currentTask.promise;
+      await Promise.resolve();
+      await Promise.resolve();
+      return fresh.promotions;
+    } catch (err) {
+      if (err instanceof OversizedIncrementalCacheBypassError) {
+        return err.snapshot.promotions;
+      }
+      throw err;
+    }
+  }
+
+  if (!Number.isFinite(snap.fetchedAtMs) || nowMs - snap.fetchedAtMs > maxAgeMs) {
+    const fresh = await readMerchantPromotionsSnapshotDirect(cleanId);
+    tryRevalidateTag('promotions');
+    return fresh.promotions;
+  }
+
+  return snap.promotions;
+}
+
+export async function loadFreshMerchantPromotionsForHub(
+  advertiserId: string,
+  nowMs = Date.now(),
+): Promise<MerchantPromotion[]> {
+  return loadFreshScopedMerchantPromotions(
+    advertiserId,
+    getCachedHubMerchantPromotionsSnapshot,
+    latestHubMerchantPromoTasks,
+    MAX_VOUCHER_HUB_SNAPSHOT_AGE_MS,
+    nowMs,
+  );
+}
+
+export async function loadFreshMerchantPromotionsForPdp(
+  advertiserId: string,
+  nowMs = Date.now(),
+): Promise<MerchantPromotion[]> {
+  return loadFreshScopedMerchantPromotions(
+    advertiserId,
+    getCachedPdpMerchantPromotionsSnapshot,
+    latestPdpMerchantPromoTasks,
+    MAX_PDP_PROMO_SNAPSHOT_AGE_MS,
+    nowMs,
+  );
+}
+
+export async function loadFullPromotionsForAdvertisers(
+  advertiserIds: readonly string[],
+  nowMs = Date.now(),
+): Promise<MerchantPromotion[]> {
   const uniqueIds = [...new Set(advertiserIds.map((s) => s.trim()).filter(Boolean))];
   if (uniqueIds.length === 0) return [];
-  const lists = await Promise.all(
-    uniqueIds.map(async (aid) => {
-      const res = await getPromotionsForMerchantResult(aid);
-      if (supabaseConfigured() && !res.ok) {
-        throw new Error(`[merchant-voucher-hub] merchant promotions query failed for ${aid}`);
-      }
-      return res.promotions;
-    }),
-  );
+  const lists = await Promise.all(uniqueIds.map((aid) => loadFreshMerchantPromotionsForHub(aid, nowMs)));
   return lists.flat();
+}
+
+export async function loadFreshMerchantHubDeals(
+  opts: { advertiserId?: string; shop?: string },
+  nowMs = Date.now(),
+): Promise<NormalizedDeal[]> {
+  const mode = opts.advertiserId ? 'aid' : 'shop';
+  const value = (opts.advertiserId ?? opts.shop ?? '').trim();
+  if (!value) return [];
+  if (!supabaseConfigured()) {
+    return readMerchantDealsSnapshotDirect(mode, value)
+      .then((r) => r.deals)
+      .catch(() => []);
+  }
+
+  const taskKey = `${mode}:${value}`;
+  const prevTaskId = latestHubMerchantDealTasks.get(taskKey)?.id ?? 0;
+  let snap: CachedMerchantDealsSnapshot;
+  try {
+    snap = await getCachedHubMerchantDealsSnapshot(mode, value);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('incrementalCache missing')) {
+      return (await readMerchantDealsSnapshotDirect(mode, value)).deals;
+    }
+    throw err;
+  }
+
+  const currentTask = latestHubMerchantDealTasks.get(taskKey) ?? null;
+  const spawnedBackgroundRefresh =
+    currentTask !== null && currentTask.id !== prevTaskId && snap.snapshotId < currentTask.id;
+
+  if (spawnedBackgroundRefresh && currentTask) {
+    const fresh = await currentTask.promise;
+    await Promise.resolve();
+    await Promise.resolve();
+    return fresh.deals;
+  }
+
+  if (!Number.isFinite(snap.fetchedAtMs) || nowMs - snap.fetchedAtMs > MAX_VOUCHER_HUB_SNAPSHOT_AGE_MS) {
+    const fresh = await readMerchantDealsSnapshotDirect(mode, value);
+    tryRevalidateTag('deals');
+    return fresh.deals;
+  }
+
+  return snap.deals;
+}
+
+const VALID_NUMERIC_ADVERTISER_ID_RE = /^[1-9]\d{0,9}$/;
+
+export function matchCompactMerchantPromos(
+  promos: readonly CompactHubPromotionSummary[],
+  merchantSlug: string,
+): CompactHubPromotionSummary[] {
+  const direct = promos.filter((p) => {
+    const candidate = slugify(p.advertiserName || p.advertiserId);
+    return candidate === merchantSlug || slugify(p.advertiserId) === merchantSlug;
+  });
+  const advIds = new Set(direct.map((p) => p.advertiserId).filter(Boolean));
+  if (advIds.size === 0) return direct;
+  return promos.filter((p) => advIds.has(p.advertiserId));
+}
+
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+export interface ResolvedMerchantVoucherHubData {
+  notFound: boolean;
+  merchantName: string;
+  advertiserIds: string[];
+  activePromos: MerchantPromotion[];
+  revokedPromos: MerchantPromotion[];
+  pricingPool: MerchantPromotion[];
+  dealsByAdvertiser: Map<string, NormalizedDeal[]>;
+  scopedDeals: NormalizedDeal[];
+}
+
+export async function resolveMerchantVoucherHubData(input: {
+  merchantSlug: string;
+  compactPromos: readonly CompactHubPromotionSummary[];
+  shops: readonly string[];
+  knownAdvertiserIds?: ReadonlySet<string> | null;
+  nowMs?: number;
+  horizonMs?: number;
+  loadFullPromosFn?: (advertiserIds: readonly string[], nowMs: number) => Promise<MerchantPromotion[]>;
+  loadDealsFn?: (opts: { advertiserId?: string; shop?: string }, nowMs: number) => Promise<NormalizedDeal[]>;
+}): Promise<ResolvedMerchantVoucherHubData> {
+  const {
+    merchantSlug,
+    compactPromos,
+    shops,
+    knownAdvertiserIds = null,
+    nowMs = Date.now(),
+    horizonMs = MAX_VOUCHER_HUB_SNAPSHOT_AGE_MS,
+    loadFullPromosFn = loadFullPromotionsForAdvertisers,
+    loadDealsFn = loadFreshMerchantHubDeals,
+  } = input;
+
+  const emptyResult: ResolvedMerchantVoucherHubData = {
+    notFound: true,
+    merchantName: '',
+    advertiserIds: [],
+    activePromos: [],
+    revokedPromos: [],
+    pricingPool: [],
+    dealsByAdvertiser: new Map(),
+    scopedDeals: [],
+  };
+
+  if (/^\d+$/.test(merchantSlug) && !VALID_NUMERIC_ADVERTISER_ID_RE.test(merchantSlug)) {
+    return emptyResult;
+  }
+
+  const compactMatched = matchCompactMerchantPromos(compactPromos, merchantSlug);
+  const matchedShopName = shops.find((s) => slugify(s) === merchantSlug) ?? null;
+  const compactAdvIds = [...new Set(compactMatched.map((p) => p.advertiserId).filter(Boolean))];
+  const canResolveNumericAdvertiserId =
+    VALID_NUMERIC_ADVERTISER_ID_RE.test(merchantSlug) &&
+    (knownAdvertiserIds == null || knownAdvertiserIds.has(merchantSlug));
+  const advertiserIds =
+    compactAdvIds.length > 0
+      ? compactAdvIds
+      : canResolveNumericAdvertiserId
+        ? [merchantSlug]
+        : [];
+
+  if (compactMatched.length === 0 && !matchedShopName && advertiserIds.length === 0) {
+    return emptyResult;
+  }
+
+  // Treat the full merchant-scoped promotions result (including authoritative `[]` when a promotion has expired)
+  // as the sole source of truth for commercial pricing. Never fall back to stripped compact summaries.
+  const matched: MerchantPromotion[] = advertiserIds.length > 0 ? await loadFullPromosFn(advertiserIds, nowMs) : [];
+  const namedPromo = matched.find((p) => p.advertiserName) ?? compactMatched.find((p) => p.advertiserName);
+
+  const dealsByAdvertiser = new Map<string, NormalizedDeal[]>();
+  let scopedDeals: NormalizedDeal[] = [];
+  if (advertiserIds.length > 0) {
+    const dealEntries = await mapConcurrent(advertiserIds, 6, async (aid) => {
+      const list = supabaseConfigured()
+        ? await loadDealsFn({ advertiserId: aid }, nowMs)
+        : await loadDealsFn({ advertiserId: aid }, nowMs).catch(() => []);
+      return [aid, list.filter((d) => d.merchantId === aid)] as const;
+    });
+    for (const [aid, list] of dealEntries) {
+      dealsByAdvertiser.set(aid, list);
+    }
+    const seenDealIds = new Set<string>();
+    const maxLen = Math.max(0, ...dealEntries.map(([, l]) => l.length));
+    for (let idx = 0; idx < maxLen && scopedDeals.length < 24; idx++) {
+      for (const [, list] of dealEntries) {
+        if (idx >= list.length) continue;
+        const d = list[idx];
+        if (!seenDealIds.has(d.productId)) {
+          seenDealIds.add(d.productId);
+          scopedDeals.push(d);
+          if (scopedDeals.length >= 24) break;
+        }
+      }
+    }
+  } else {
+    const shopLabel = namedPromo?.advertiserName || matchedShopName || '';
+    scopedDeals = shopLabel
+      ? supabaseConfigured()
+        ? await loadDealsFn({ shop: shopLabel }, nowMs)
+        : await loadDealsFn({ shop: shopLabel }, nowMs).catch(() => [])
+      : [];
+  }
+
+  if (matched.length === 0 && scopedDeals.length === 0) {
+    return emptyResult;
+  }
+
+  const merchantName =
+    namedPromo?.advertiserName || matchedShopName || scopedDeals[0]?.shopName || merchantSlug.replace(/-/g, ' ');
+  const horizonFiltered = matched.filter((p) => {
+    if (p.status !== 'active') return true;
+    if (p.endsAt && Number.isFinite(Date.parse(p.endsAt)) && Date.parse(p.endsAt) - nowMs <= horizonMs) {
+      return false;
+    }
+    return true;
+  });
+  const { active: activePromos, revoked: revokedPromos } = partitionMerchantVoucherPromotions(horizonFiltered, nowMs);
+  const pricingPool = [...activePromos, ...revokedPromos];
+
+  return {
+    notFound: false,
+    merchantName,
+    advertiserIds,
+    activePromos,
+    revokedPromos,
+    pricingPool,
+    dealsByAdvertiser,
+    scopedDeals,
+  };
 }

@@ -14,6 +14,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { isValidPostgrestPrintableId, quotePostgrestInValue } = require('./lib/product-id.cjs');
 
 const IS_MAIN = require.main === module;
 
@@ -343,11 +344,11 @@ async function awinFetch(url, token, attempt = 0) {
 }
 
 async function upsertTransactionsResilient(supaUrl, pgHeaders, transactions, fetchFn = fetch) {
-  const candidatePids = [...new Set(transactions.map((t) => t.product_id).filter(Boolean))];
+  const candidatePids = [...new Set(transactions.map((t) => t.product_id).filter(isValidPostgrestPrintableId))];
   const existingPids = new Set();
   let pidLookupOk = true;
   for (let i = 0; i < candidatePids.length; i += 80) {
-    const chunk = candidatePids.slice(i, i + 80).map((id) => `"${id}"`).join(',');
+    const chunk = candidatePids.slice(i, i + 80).map((id) => quotePostgrestInValue(id, 'awin-reconcile')).join(',');
     const res = await fetchFn(
       `${supaUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})&select=product_id`,
       { headers: pgHeaders },

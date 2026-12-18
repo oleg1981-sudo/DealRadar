@@ -140,6 +140,31 @@ describe('POST /api/alerts', () => {
     expect(h.created).toHaveLength(0);
   });
 
+  it('accepts printable merchant productIds containing slashes while rejecting C1 control characters', async () => {
+    const okRes = await POST(createReq({
+      email: 'test@example.com',
+      productId: 'awin:DE:adv19810:X/1',
+      productName: 'Shark Handstaubsauger',
+      price: 100,
+      currency: 'EUR',
+      locale: 'de',
+    }));
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({ ok: true });
+    expect(h.created).toHaveLength(1);
+
+    const c1Res = await POST(createReq({
+      email: 'test@example.com',
+      productId: 'awin:DE:adv19810:X\u00811',
+      productName: 'Bad Control Char',
+      price: 100,
+      currency: 'EUR',
+      locale: 'de',
+    }));
+    expect(c1Res.status).toBe(400);
+    expect(await c1Res.json()).toEqual({ error: 'invalid_product' });
+  });
+
   it.each([
     'junk","awin:DE:adv127459:1',
     'awin:123,awin:456',

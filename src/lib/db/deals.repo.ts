@@ -10,6 +10,7 @@ import { supabase, supabaseConfigured } from './supabase';
 import { fetchDealsAcrossProviders } from '../providers/registry';
 import { queryTokens } from '../utils/search-tokens';
 import { slugify } from '../utils/slug';
+import { isValidStoredDealId } from '../utils/product-id';
 import { randomSeed } from '../utils/rng';
 import type { CategorySlug, CountryCode, DealQuery, NormalizedDeal } from '../providers/types';
 import { ACTIVE_COUNTRIES, isActiveCountry, SITEMAP_ACTIVE_COUNTRIES, SITEMAP_MAX_DEAL_URLS } from '../geo/countries';
@@ -289,7 +290,7 @@ function clampOffset(offset: number, total: number, limit: number, withTotal: bo
  * deals are excluded: we never email about a deal we wouldn't show.
  */
 export async function dealsByIds(productIds: string[]): Promise<NormalizedDeal[]> {
-  const safeIds = [...new Set(productIds.filter((id) => typeof id === 'string' && /^[a-z0-9:._-]{1,160}$/i.test(id)))];
+  const safeIds = [...new Set(productIds.filter((id) => isValidStoredDealId(id)))];
   if (!supabaseConfigured() || safeIds.length === 0) return [];
   const out: NormalizedDeal[] = [];
   for (let i = 0; i < safeIds.length; i += 100) {

@@ -68,12 +68,13 @@ describe('GET /api/price-history', () => {
     expect(body.points).toEqual(h.points);
   });
 
-  it('accepts standard single-colon provider IDs', async () => {
-    const productId = 'awin:12345';
-    const req = new NextRequest(`https://dealradar.me/api/price-history?productId=${encodeURIComponent(productId)}`);
-    const res = await GET(req);
-    expect(res.status).toBe(200);
-    expect(h.queriedId).toBe(productId);
+  it('accepts standard single-colon provider IDs and printable slash merchant IDs', async () => {
+    for (const productId of ['awin:12345', 'awin:DE:adv19810:X/1']) {
+      const req = new NextRequest(`https://dealradar.me/api/price-history?productId=${encodeURIComponent(productId)}`);
+      const res = await GET(req);
+      expect(res.status).toBe(200);
+      expect(h.queriedId).toBe(productId);
+    }
   });
 
   it.each([
@@ -81,6 +82,7 @@ describe('GET /api/price-history', () => {
     'no-colon-id',
     'awin:123;drop-table',
     'awin:../etc/passwd',
+    'awin:DE:adv19810:X\u00811',
     `awin:${'x'.repeat(121)}`,
   ])('rejects invalid productId %j with 400 bad_product_id', async (bad) => {
     const req = new NextRequest(`https://dealradar.me/api/price-history?productId=${encodeURIComponent(bad)}`);

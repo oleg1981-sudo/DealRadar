@@ -2,9 +2,11 @@ import type { Metadata } from 'next';
 import { headers } from 'next/headers';
 import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
-import type { MerchantPromotion } from '@/lib/db/promotions.repo';
-import { partitionMerchantVoucherPromotions } from '@/lib/offers/voucher-hub';
-import { loadFreshHubPromotions } from '@/lib/offers/voucher-hub-cache';
+import {
+  loadFreshHubPromotions,
+  partitionCompactHubPromotions,
+  type CompactHubPromotionSummary,
+} from '@/lib/offers/voucher-hub-cache';
 import { slugify } from '@/lib/utils/slug';
 import { siteUrl } from '@/lib/utils/site-url';
 
@@ -32,7 +34,7 @@ export default async function VouchersDirectoryPage({ params }: Props) {
 
   const groupedPromos = new Map<
     string,
-    { slug: string; name: string; realName: string | null; rows: MerchantPromotion[] }
+    { slug: string; name: string; realName: string | null; rows: CompactHubPromotionSummary[] }
   >();
   for (const p of promos) {
     const key = p.advertiserId || slugify(p.advertiserName || 'merchant');
@@ -60,7 +62,7 @@ export default async function VouchersDirectoryPage({ params }: Props) {
   >();
 
   for (const group of groupedPromos.values()) {
-    const { active, revoked } = partitionMerchantVoucherPromotions(group.rows, nowMs);
+    const { active, revoked } = partitionCompactHubPromotions(group.rows, nowMs);
     if (active.length === 0 && revoked.length === 0) continue;
     const meaningfulRevokedTitle =
       revoked[0]?.title && revoked[0].title.trim().toUpperCase() !== (revoked[0].code || '').trim().toUpperCase()

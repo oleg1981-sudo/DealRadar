@@ -21,6 +21,7 @@
 
 const { normalizeBrand } = require('./brand-normalize.cjs');
 const { isGiftCardProduct, nameOverrideCategory } = require('./awin-category.cjs');
+const { isValidRawMerchantItemId } = require('./product-id.cjs');
 
 const PRICE_RE = /^(\d+(?:[.,]\d+)?) ?([A-Z]{3})$/;
 
@@ -167,7 +168,7 @@ function normalizeEnhancedRow(g, ctx) {
   const advertiserId = g('advertiser_id').trim();
   const id = g('id').trim();
   const deepLink = g('aw_deep_link').trim();
-  if (!advertiserId || !id || !deepLink) return null;
+  if (!advertiserId || !/^\d+$/.test(advertiserId) || !isValidRawMerchantItemId(id) || !deepLink) return null;
 
   // Drop prescription-only medicines (HWG) and store gift cards (non-product, 0% commission).
   if (ctx.isPrescriptionOnly && ctx.isPrescriptionOnly(g('title'), g('description'))) return null;
@@ -235,7 +236,7 @@ function normalizeEnhancedRow(g, ctx) {
     original_price: originalPrice,
     sale_price: salePrice,
     discount_percent: discountPercent,
-    reference_price_basis: genuine ? 'merchant_previous' : null,
+    reference_price_basis: meaningfulDiscount ? 'merchant_previous' : null,
     currency: price.currency,
     category,
     brand: normalizeBrand(g('brand').trim()) || null, // census-seeded alias → canonical (FR-4.3)

@@ -111,9 +111,27 @@ export async function GET(req: Request) {
   ].join('\n');
 
   const isNegotiated = req.headers.get('x-dr-md-negotiated') === '1';
-  const cachePolicy = isNegotiated
-    ? 'private, no-store'
-    : 'public, max-age=600, s-maxage=600, stale-while-revalidate=3600';
+  let minRemainingVerifySec = Infinity;
+  for (const d of topDeals) {
+    const verifiedMs = d.lastVerified ? Date.parse(d.lastVerified) : NaN;
+    const remSec = Number.isFinite(verifiedMs)
+      ? Math.floor((verifiedMs + liveVerifyFreshMs - nowMs) / 1000)
+      : 0;
+    if (remSec < minRemainingVerifySec) {
+      minRemainingVerifySec = remSec;
+    }
+  }
+
+  // Bound combined fresh (`max-age`/`s-maxage`) + `stale-while-revalidate` lifetime strictly within
+  // the earliest 7-day verification expiry among featured offers (disabling public caching within 30s of expiry).
+  const disablePublicCache = isNegotiated || (topDeals.length > 0 && minRemainingVerifySec <= 30);
+  let cachePolicy = 'private, no-store';
+  if (!disablePublicCache) {
+    const budgetSec = Number.isFinite(minRemainingVerifySec) ? minRemainingVerifySec : 4200;
+    const maxAge = Math.min(600, budgetSec);
+    const swr = Math.min(3600, Math.max(0, budgetSec - maxAge));
+    cachePolicy = `public, max-age=${maxAge}, s-maxage=${maxAge}, stale-while-revalidate=${swr}`;
+  }
 
   return new NextResponse(md, {
     status: 200,
@@ -121,7 +139,7 @@ export async function GET(req: Request) {
       'Content-Type': 'text/markdown; charset=utf-8',
       Vary: 'Accept',
       'Cache-Control': cachePolicy,
-      ...(isNegotiated
+      ...(disablePublicCache
         ? { 'CDN-Cache-Control': 'no-store', 'Netlify-CDN-Cache-Control': 'no-store' }
         : {}),
     },

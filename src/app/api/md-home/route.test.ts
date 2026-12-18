@@ -154,4 +154,40 @@ describe('GET /api/md-home', () => {
     expect(rssRes.headers.get('Cache-Control')).toBe('private, no-store');
     expect(rssRes.headers.get('CDN-Cache-Control')).toBe('no-store');
   });
+
+  it('bounds Cache-Control max-age and stale-while-revalidate to the earliest featured verification expiry and disables caching near expiry', async () => {
+    const sevenDaysMs = 7 * 24 * 3600 * 1000;
+
+    // 1. Offer verified 7 days minus 5 seconds ago -> remaining lifetime <= 30s -> private, no-store
+    h.deals = [
+      sampleDeal({
+        lastVerified: new Date(Date.now() - sevenDaysMs + 5_000).toISOString(),
+        lastVerifyOutcome: 'ok-live',
+      }),
+    ];
+    const nearExpiryRes = await GET(new Request('https://dealradar.me/api/md-home'));
+    expect(nearExpiryRes.status).toBe(200);
+    expect(nearExpiryRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(nearExpiryRes.headers.get('CDN-Cache-Control')).toBe('no-store');
+
+    // 2. Offer verified with ~1,000 seconds remaining -> max-age + swr fits strictly within remaining verification window
+    h.deals = [
+      sampleDeal({
+        lastVerified: new Date(Date.now() - sevenDaysMs + 1_000_000).toISOString(),
+        lastVerifyOutcome: 'ok-live',
+      }),
+    ];
+    const boundedRes = await GET(new Request('https://dealradar.me/api/md-home'));
+    expect(boundedRes.status).toBe(200);
+    const cc = boundedRes.headers.get('Cache-Control') || '';
+    const maxAgeMatch = /max-age=(\d+)/.exec(cc);
+    const swrMatch = /stale-while-revalidate=(\d+)/.exec(cc);
+    expect(maxAgeMatch).not.toBeNull();
+    expect(swrMatch).not.toBeNull();
+    const maxAge = Number(maxAgeMatch![1]);
+    const swr = Number(swrMatch![1]);
+    expect(maxAge).toBe(600);
+    expect(swr).toBeGreaterThan(350);
+    expect(maxAge + swr).toBeLessThanOrEqual(1000);
+  });
 });

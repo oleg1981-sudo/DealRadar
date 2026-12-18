@@ -49,6 +49,7 @@
 const fs = require('fs');
 const path = require('path');
 const { isSafePublicUrl, safeFetch } = require('./lib/safe-fetch.cjs');
+const { encodePostgrestEqValue, quotePostgrestInValue } = require('./lib/product-id.cjs');
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
@@ -138,11 +139,9 @@ async function fetchNonShopifyDeals() {
 }
 
 async function hideDeal(productId) {
-  if (!/^[\w:.-]+$/.test(String(productId || ''))) {
-    throw new Error(`Invalid product_id for liveness hide: ${productId}`);
-  }
+  const encodedId = encodePostgrestEqValue(productId, 'verify-liveness');
   const now = new Date().toISOString();
-  const r = await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodeURIComponent(productId)}`, {
+  const r = await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodedId}`, {
     method: 'PATCH',
     headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
     body: JSON.stringify({ hidden: true, last_verify_outcome: 'gone', last_verified: now, last_updated: now }),
@@ -151,12 +150,13 @@ async function hideDeal(productId) {
 }
 
 async function markCircuitBreakerSuppressedBatch(productIds, { baseUrl = BASE, supa = SUPA, fetchFn = fetch } = {}) {
-  const safeIds = (productIds || []).filter((id) => /^[\w:.-]+$/.test(String(id || '')));
-  if (safeIds.length === 0) return 0;
+  const rawList = (productIds || []).filter((id) => id !== null && id !== undefined && String(id) !== '');
+  if (rawList.length === 0) return 0;
+  const quotedIds = rawList.map((id) => quotePostgrestInValue(id, 'verify-liveness'));
   const now = new Date().toISOString();
   let updated = 0;
-  for (let i = 0; i < safeIds.length; i += 80) {
-    const chunk = safeIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
+  for (let i = 0; i < quotedIds.length; i += 80) {
+    const chunk = quotedIds.slice(i, i + 80).join(',');
     const r = await fetchFn(
       `${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})&or=(last_verify_outcome.is.null,last_verify_outcome.not.in.(out-of-stock,gone))`,
       {
@@ -166,7 +166,7 @@ async function markCircuitBreakerSuppressedBatch(productIds, { baseUrl = BASE, s
       },
     );
     if (!r.ok) throw new Error(`circuit-breaker outcome PATCH failed: HTTP ${r.status} ${await r.text()}`);
-    updated += Math.min(80, safeIds.length - i);
+    updated += Math.min(80, quotedIds.length - i);
   }
   return updated;
 }
@@ -269,6 +269,7 @@ module.exports = {
   isShopifyProductUrl,
   evaluateHostLivenessBreaker,
   markCircuitBreakerSuppressedBatch,
+  hideDeal,
 };
 
 // ── tiny .env.local loader ─────────────────────────────────────────────────────

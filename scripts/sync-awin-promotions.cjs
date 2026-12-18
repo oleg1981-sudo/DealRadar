@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { repairMojibake } = require('./lib/text-encoding.cjs');
 const { matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
+const { isValidPostgrestPrintableId, quotePostgrestInValue } = require('./lib/product-id.cjs');
 
 const IS_MAIN = require.main === module;
 
@@ -46,10 +47,26 @@ function parseRevokeArgs(argv) {
   return revoked;
 }
 
-const AMT_TOKEN = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,5}(?:[.,]\\d{1,2})?)(?:,-)?';
+const AMT_TOKEN = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,6}(?:[.,]\\d{1,2})?)(?:,-)?';
 const CUR_TOKEN = '(?:€|(?<![A-Za-zÄÖÜäöüß])(?:EUR|Euro)(?![A-Za-zÄÖÜäöüß]))';
 const FOREIGN_CUR_TOKEN = '(?:£|\\$|(?<![A-Za-zÄÖÜäöüß])(?:GBP|CHF|USD|PLN)(?![A-Za-zÄÖÜäöüß]))';
-const SPEND_NOUN = '(?:Mindestbestellwert|Mindesteinkaufswert|Mindestumsatz|Bestellwert|Warenkorb(?:wert)?|Warenwert|Einkaufswert|MBW)';
+const SPEND_NOUN =
+  '(?:Mindestbestellwert|Mindesteinkaufswert|Mindestumsatz|Mindestwarenwert|Bestellwert|Warenkorb(?:wert)?|Warenwert|Einkaufswert|Umsatz|MBW|MOV|min\\.?\\s*(?:order\\s*(?:value|amount|total)?|basket\\s*(?:value|amount|total)?|purchase\\s*(?:value|amount|total)?|cart\\s*(?:value|amount|total)?|spend(?:ing)?)|minimum\\s*(?:order\\s*(?:value|amount|total)?|basket\\s*(?:value|amount|total)?|purchase\\s*(?:value|amount|total)?|cart\\s*(?:value|amount|total)?|spend(?:ing)?)|(?:order|basket|purchase|cart)\\s+(?:value|amount|total))';
+
+const LOCALIZED_NUMBER_TOKEN_RE =
+  /(?<!\d[.,]|\d)(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+\.\d{1,2})(?!(?:\d|[.,]\d))/g;
+
+function normalizeLocalizedNumericTokens(text) {
+  return String(text || '').replace(LOCALIZED_NUMBER_TOKEN_RE, (tok) => {
+    if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(tok)) {
+      return tok.replace(/\./g, '');
+    }
+    if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(tok)) {
+      return tok.replace(/,/g, '').replace('.', ',');
+    }
+    return tok.replace('.', ',');
+  });
+}
 
 function parseGermanAmount(raw) {
   let s = String(raw || '').trim().replace(/,-$/, '');
@@ -72,17 +89,38 @@ const NEGATIVE_POSTFIX_EXCLUSION_RE =
 const NEGATIVE_NO_DISCOUNT_ON_RE =
   /(?:^|[\n.;!|])\s*(?:auf|f[üu]r)\s+[^\n.;!|:]{2,160}?\s+(?:gibt\s+es\s+keine[nr]?|kein(?:e[nr]?)?)\s+(?:rabatt\w*|nachlass|gutschein\w*|abzug|preisvorteil)/gi;
 const POSITIVE_SPEND_CLAUSE_SPLIT_RE =
-  /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:g[üu]ltig\b|einl[öo]sbar\b|anwendbar\b|nur\s+(?:g[üu]ltig|ab|bei)\b|erst\s+ab\b|mindest(?:bestell|einkaufs|umsatz|waren)\w*|mbw\b|bestellwert\b|warenkorb(?:wert)?\b|einkaufswert\b|warenwert\b|min(?:imum)?\s*(?:spend|order|basket|purchase)\b|(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?(?:\d|€|£|\$|(?:EUR|Euro|CHF|GBP|USD|PLN)\b|mindest|bestell|waren|einkaufs|mbw)))/gi;
+  /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:g[üu]ltig\b|einl[öo]sbar\b|anwendbar\b|nur\s+(?:g[üu]ltig|ab|bei)\b|erst\s+ab\b|mindest(?:bestell|einkaufs|umsatz|waren)\w*|mbw\b|mov\b|bestellwert\b|warenkorb(?:wert)?\b|einkaufswert\b|warenwert\b|min\.?\s*(?:spend|order|basket|purchase|cart)\b|minimum\s*(?:spend|order|basket|purchase|cart)\b|(?:order|basket|purchase|cart)\s+(?:value|amount|total)\b|(?:ab|bei|from)(?:\s+|(?=\d))(?:einem\s+)?(?:\d|€|£|\$|(?:EUR|Euro|CHF|GBP|USD|PLN)\b|mindest|bestell|waren|einkaufs|mbw)))/gi;
 const NEGATIVE_PREFIX_CLAUSE_SPLIT_RE =
-  /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)\b|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)\b|ausgenommen\b|ausgeschlossen\b|au[ßs]er\b|excludes?\b|except(?:\s+for)?\b|excluding\b|not\s+valid\s+(?:on|for)\b))/gi;
+  /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit|in)\b|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit|in)\b|ausgenommen\b|ausgeschlossen\b|au[ßs]er\b|excludes?\b|except(?:\s+(?:for|in))?\b|excluding\b|not\s+(?:valid\s+)?(?:on|for|in)\b))/gi;
+const REGIONAL_CLAUSE_SPLIT_RE =
+  /(?:,(?!\d)|\/|\||\s[-–—]\s)\s*(?=(?:(?:in|f[üu]r|for)\s+)?(?:deutschland|germany|[öo]sterreich|austria|schweiz|switzerland|uk|united\s+kingdom|gro[ßs]britannien|polen|poland|frankreich|france)\b)/gi;
+const REGIONAL_CODE_COLON_SPLIT_RE =
+  /(?:,(?!\d)|\/|\||\s[-–—]\s)\s*(?=(?:DE|AT|CH|UK|GB|PL|FR)\s*:)/g;
 const POSITIVE_SPEND_TRAILING_COMMA_SPLIT_RE =
-  /((?:\b(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?(?:[^\n,;]|(?<=\d),(?=\d)){1,80}?(?:€|(?<![A-Za-zÄÖÜäöüß])(?:EUR|Euro|CHF|GBP|USD|PLN)(?![A-Za-zÄÖÜäöüß])|£|\$|mindest\w*|mbw\b|bestellwert\b|warenkorb\w*|warenwert\b|einkaufswert\b)|\b(?:mindest\w*|mbw|bestellwert|warenkorb\w*|warenwert|einkaufswert)\b(?:[^\n,;]|(?<=\d),(?=\d)){1,60}?\d(?:[^\n,;]|(?<=\d),(?=\d)){0,25}))\s*(?:,(?!\d)|\|)\s*/gi;
+  /((?:\b(?:ab|bei|from)(?:\s+|(?=\d))(?:einem\s+)?(?:[^\n,;]|(?<=\d),(?=\d)){1,80}?(?:€|(?<![A-Za-zÄÖÜäöüß])(?:EUR|Euro|CHF|GBP|USD|PLN)(?![A-Za-zÄÖÜäöüß])|£|\$|mindest\w*|mbw\b|mov\b|bestellwert\b|warenkorb\w*|warenwert\b|einkaufswert\b)|\b(?:mindest\w*|mbw|mov|bestellwert|warenkorb\w*|warenwert|einkaufswert|min(?:imum)?\s*(?:order|spend|basket|purchase|cart)(?:\s+(?:value|amount|total))?)\b(?:[^\n,;]|(?<=\d),(?=\d)){1,60}?\d(?:[^\n,;]|(?<=\d),(?=\d)){0,25}))\s*(?:,(?!\d)|\|)\s*/gi;
+
+const DE_MARKET_EXCLUSION_WORD_RE =
+  /\b(?:nicht(?:\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?|gilt\s+nicht|kein(?:e|en|er)?\s+(?:versand|lieferung|g[üu]ltigkeit|rabatt|gutschein)|ausgenommen|ausgeschlossen|au[ßs]er(?:halb)?(?:\s+von)?|exclud(?:es?|ed|ing)|except(?:\s+(?:for|in))?|not(?:\s+(?:valid|redeemable|applicable|available))?)\b(?:\s*[:,-])?\s*(?:(?:in|f[üu]r|nach|auf|to|for)\s+)?(?:(?:[öo]sterreich|austria|schweiz|switzerland)(?:\s*(?:,|\/|&|\bund\b|\band\b|\boder\b|\bor\b)\s*))*(?:(?:kunden|bestellungen|lieferungen|orders?|customers?)\s+(?:in|aus|nach|from|to)\s+)?(?:deutschland\w*|germany|[\w.-]{1,120}\.de)\b|\b(?:deutschland|germany)\s+(?:ist\s+|wird\s+|bleibt\s+|is\s+)?(?:ausgeschlossen|ausgenommen|excluded)\b/i;
+const DE_MARKET_EXCLUSION_CODE_RE =
+  /\b(?:[Nn]icht(?:\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?|[Gg]ilt\s+nicht|[Aa]usgenommen|[Aa]usgeschlossen|[Aa]u[ßs]er|[Ee]xclud(?:es?|ed|ing)|[Ee]xcept(?:\s+(?:for|in))?|[Nn]ot(?:\s+(?:valid|redeemable|applicable|available))?)\b(?:\s*[:,-])?\s*(?:(?:in|f[üu]r|nach|to|for)\s+)?(?:(?:AT|CH)(?:\s*(?:,|\/|&|\bund\b|\band\b|\boder\b|\bor\b)\s*))*DE\b|\bDE\s+(?:ist\s+|wird\s+|is\s+)?(?:ausgeschlossen|ausgenommen|excluded)\b/;
+
 const NON_DE_ONLY_MARKET_RE =
-  /\b(?:(?:(?:(?:nur|exklusiv|ausschlie[ßs]lich)(?:\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?|(?:g[üu]ltig|gilt|einl[öo]sbar|anwendbar)\s+(?:nur|exklusiv|ausschlie[ßs]lich))\s+(?:in|f[üu]r|bei)|only\s+(?:valid|redeemable|applicable)?\s*(?:in|for)|(?:valid|redeemable|applicable)\s+only\s+(?:in|for))\s+(?:(?:kunden|bestellungen|lieferungen)\s+(?:in|aus|nach)\s+)?(?:(?:der|die|das)\s+)?(?:schweiz|switzerland|[öo]sterreich|austria|uk|united\s+kingdom|gro[ßs]britannien|polen|poland|usa|united\s+states|\bch\b|\bat\b|\bgb\b)|(?:(?:nur|exklusiv|ausschlie[ßs]lich)(?:\s+g[üu]ltig)?|(?:g[üu]ltig|gilt)\s+(?:nur|exklusiv|ausschlie[ßs]lich))\s+auf\s+[\w.-]+\.(?:ch|at|co\.uk)\b)(?![^\n.;!]{0,60}\b(?:deutschland|germany|dach|\bde\b))/i;
+  /\b(?:(?:(?:(?:nur|exklusiv|ausschlie[ßs]lich)(?:\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?|(?:g[üu]ltig|gilt|einl[öo]sbar|anwendbar)\s+(?:nur|exklusiv|ausschlie[ßs]lich))\s+(?:in|f[üu]r|bei)|only\s+(?:valid|redeemable|applicable)?\s*(?:in|for)|(?:valid|redeemable|applicable)\s+only\s+(?:in|for))\s+(?:(?:kunden|bestellungen|lieferungen)\s+(?:in|aus|nach)\s+)?(?:(?:der|die|das)\s+)?(?:schweiz|switzerland|[öo]sterreich|austria|uk|united\s+kingdom|gro[ßs]britannien|polen|poland|usa|united\s+states|\bch\b|\bat\b|\bgb\b)|(?:(?:nur|exklusiv|ausschlie[ßs]lich)(?:\s+g[üu]ltig)?|(?:g[üu]ltig|gilt)\s+(?:nur|exklusiv|ausschlie[ßs]lich))\s+auf\s+[\w.-]+\.(?:ch|at|co\.uk)\b)(?![^\n.;!]{0,60}\b(?:deutschland|germany|dach))/i;
+
+function hasNonDeMarketRestriction(text) {
+  const s = String(text || '');
+  if (!s) return false;
+  if (DE_MARKET_EXCLUSION_WORD_RE.test(s) || DE_MARKET_EXCLUSION_CODE_RE.test(s)) return true;
+  if (!NON_DE_ONLY_MARKET_RE.test(s)) return false;
+  // Cancel foreign-only lock only when an affirmative (non-negated) uppercase `DE` market code appears in the same sentence.
+  if (/\b(?:und|and|oder|or|&|\/|,)\s*DE\b/.test(s)) return false;
+  return true;
+}
+
 const UNVERIFIED_OVERSIZED_TERMS_MARKER = '[UNVERIFIED_OVERSIZED_TERMS]';
 
 function segmentCommercialClauses(...parts) {
-  return parts
+  const joined = parts
     .filter((p) => p !== null && p !== undefined && String(p).trim() !== '')
     .map(String)
     .join('\n')
@@ -93,8 +131,10 @@ function segmentCommercialClauses(...parts) {
     .replace(/\bexkl\./gi, 'exkl')
     .replace(/\bca\./gi, 'ca')
     .replace(/\bnr\./gi, 'nr')
-    .replace(/(?<=\d)\.(?=\d{3}(?!\d))/g, '')
-    .replace(/(?<=\d)\.(?=\d{1,2}(?!\d))/g, ',')
+    .replace(/\bmin\.(?=\s*(?:order|spend|basket|purchase|cart)\b)/gi, 'min');
+  return normalizeLocalizedNumericTokens(joined)
+    .replace(REGIONAL_CODE_COLON_SPLIT_RE, '\n')
+    .replace(REGIONAL_CLAUSE_SPLIT_RE, '\n')
     .replace(POSITIVE_SPEND_CLAUSE_SPLIT_RE, '\n')
     .replace(NEGATIVE_PREFIX_CLAUSE_SPLIT_RE, '\n')
     .replace(POSITIVE_SPEND_TRAILING_COMMA_SPLIT_RE, '$1\n')
@@ -120,6 +160,24 @@ function extractFirstCapturedAmount(m) {
   return null;
 }
 
+function classifyClauseMarketScope(clause) {
+  const hasDe =
+    /\b(?:deutschland\w*|germany|dach)\b/i.test(clause) ||
+    /\bDE\b/.test(clause) ||
+    /(?<=[A-Za-z0-9])\.de\b/i.test(clause);
+  if (hasDe && !DE_MARKET_EXCLUSION_WORD_RE.test(clause) && !DE_MARKET_EXCLUSION_CODE_RE.test(clause)) {
+    return 'de';
+  }
+  const hasForeignCountry =
+    /(?:^|[^A-Za-zÄÖÜäöüß0-9])(?:[öo]sterreich\w*|austria\w*|schweiz\w*|switzerland|polen|poland|frankreich|france|italien|italy|spanien|spain|niederlande|netherlands|belgien|belgium|united\s+kingdom|gro[ßs]britannien|usa|united\s+states)\b/i.test(
+      clause,
+    ) ||
+    /\b(?:AT|CH|UK|GB|PL|FR|IT|ES|NL|BE|US)\b/.test(clause) ||
+    /(?<=[A-Za-z0-9])\.(?:at|ch|co\.uk|pl|fr)\b/i.test(clause);
+  if (hasForeignCountry) return 'foreign';
+  return 'global';
+}
+
 function extractEurAndForeignMinSpend(...parts) {
   const s = stripNegativeSpendClauses(...parts);
   const numEnd = '(?!\\d|[.,]\\d)';
@@ -127,35 +185,55 @@ function extractEurAndForeignMinSpend(...parts) {
   const eurMoneyOptional = `(?:${CUR_TOKEN}\\s*${AMT_TOKEN}${numEnd}|${AMT_TOKEN}${numEnd}(?!\\s*${FOREIGN_CUR_TOKEN})\\s*${CUR_TOKEN}?)`;
   const foreignMoney = `(?:(${FOREIGN_CUR_TOKEN})\\s*${AMT_TOKEN}${numEnd}|${AMT_TOKEN}${numEnd}\\s*(${FOREIGN_CUR_TOKEN}))`;
   const eurPatterns = [
-    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=[\\d€]))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${eurMoney}(?:\\s*${SPEND_NOUN})?`, 'i'),
-    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${eurMoneyOptional}`, 'i'),
-    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${eurMoneyOptional}`, 'i'),
+    new RegExp(`\\b(?:ab|bei|from)(?:\\s+|(?=[\\d€]))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+(?:von|of))?\\s*:?\\s*)?${eurMoney}(?:\\s*${SPEND_NOUN})?`, 'gi'),
+    new RegExp(`\\b(?:(?:on|for|f[üu]r|bei)\\s+)?(?:orders?|purchases?|baskets?|carts?|bestellungen?|eink(?:auf|[äa]ufe)n?)\\s+(?:over|above|from|of|[üu]ber|ab)\\s*:?\\s*${eurMoneyOptional}`, 'gi'),
+    new RegExp(`\\b${SPEND_NOUN}\\b(?:\\s*(?:von|ab|of|from|[üu]ber|over|:|=|[-–]))*\\s*${eurMoneyOptional}`, 'gi'),
+    new RegExp(`${eurMoney}\\s*[-–]?\\s*\\b${SPEND_NOUN}\\b`, 'gi'),
   ];
   const foreignPatterns = [
-    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=[\\d£$]))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${foreignMoney}(?:\\s*${SPEND_NOUN})?`, 'i'),
-    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${foreignMoney}`, 'i'),
-    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${foreignMoney}`, 'i'),
+    new RegExp(`\\b(?:ab|bei|from)(?:\\s+|(?=[\\d£$]))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+(?:von|of))?\\s*:?\\s*)?${foreignMoney}(?:\\s*${SPEND_NOUN})?`, 'gi'),
+    new RegExp(`\\b(?:(?:on|for|f[üu]r|bei)\\s+)?(?:orders?|purchases?|baskets?|carts?|bestellungen?|eink(?:auf|[äa]ufe)n?)\\s+(?:over|above|from|of|[üu]ber|ab)\\s*:?\\s*${foreignMoney}`, 'gi'),
+    new RegExp(`\\b${SPEND_NOUN}\\b(?:\\s*(?:von|ab|of|from|[üu]ber|over|:|=|[-–]))*\\s*${foreignMoney}`, 'gi'),
+    new RegExp(`${foreignMoney}\\s*[-–]?\\s*\\b${SPEND_NOUN}\\b`, 'gi'),
   ];
+
+  const deFloors = [];
+  const globalFloors = [];
+  const foreignEurFloors = [];
+  const clauses = s.split(/[\n.;!]+/);
+  for (const clause of clauses) {
+    if (!clause.trim()) continue;
+    const scope = classifyClauseMarketScope(clause);
+    for (const re of eurPatterns) {
+      for (const m of clause.matchAll(re)) {
+        const val = extractFirstCapturedAmount(m);
+        if (val != null) {
+          if (scope === 'de') deFloors.push(val);
+          else if (scope === 'foreign') foreignEurFloors.push(val);
+          else globalFloors.push(val);
+        }
+      }
+    }
+  }
+
   let eurMin = null;
-  for (const re of eurPatterns) {
-    const val = extractFirstCapturedAmount(s.match(re));
-    if (val != null) {
-      eurMin = val;
-      break;
-    }
+  const applicableDeOrGlobal = [...deFloors, ...globalFloors];
+  if (applicableDeOrGlobal.length > 0) {
+    eurMin = Math.max(...applicableDeOrGlobal);
+  } else if (foreignEurFloors.length > 0) {
+    eurMin = Math.max(...foreignEurFloors);
   }
-  let foreignMin = null;
+
+  const foreignMins = [];
   for (const re of foreignPatterns) {
-    const m = s.match(re);
-    if (!m) continue;
-    const hasForeignToken = m.slice(1).some((g) => g && /^(?:£|\$|GBP|CHF|USD|PLN)$/i.test(g.trim()));
-    if (!hasForeignToken) continue;
-    const val = extractFirstCapturedAmount(m);
-    if (val != null) {
-      foreignMin = val;
-      break;
+    for (const m of s.matchAll(re)) {
+      const hasForeignToken = m.slice(1).some((g) => g && /^(?:£|\$|GBP|CHF|USD|PLN)$/i.test(g.trim()));
+      if (!hasForeignToken) continue;
+      const val = extractFirstCapturedAmount(m);
+      if (val != null) foreignMins.push(val);
     }
   }
+  const foreignMin = foreignMins.length > 0 ? Math.max(...foreignMins) : null;
   return { eurMin, foreignMin };
 }
 
@@ -184,30 +262,63 @@ function inferDiscount(...parts) {
   }
 
   // Strip hero-banner "bis (zu) -?50%" ceilings, comparison/sale prices ("Jetzt nur 1.299 € statt 1.499 €"),
-  // and BOTH currency-after ("150 €") AND currency-first ("€150", "EUR150") min-spend thresholds before inferring savings.
-  const anyCurMoney = `(?:(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN})\\s*${AMT_TOKEN}|${AMT_TOKEN}\\s*(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN}))`;
-  const anyOptionalCurMoney = `(?:(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN})\\s*${AMT_TOKEN}|${AMT_TOKEN}\\s*(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN})?)`;
-  const cleaned = withoutRanges
+  // negative exclusions, max-savings caps, and ALL spend-threshold spans (irrespective of currency position or noun order)
+  // before inferring savings.
+  const normalizedForDiscount = normalizeLocalizedNumericTokens(
+    withoutRanges.replace(/\bmin\.(?=\s*(?:order|spend|basket|purchase|cart)\b)/gi, 'min'),
+  );
+  const numEnd = '(?!\\d|[.,]\\d)';
+  const anyCurMoney = `(?:(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN})\\s*${AMT_TOKEN}${numEnd}|${AMT_TOKEN}${numEnd}\\s*(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN}))`;
+  const anyOptionalCurMoney = `(?:(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN})\\s*${AMT_TOKEN}${numEnd}|${AMT_TOKEN}${numEnd}\\s*(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN})?)`;
+  const eurMoney = `(?:${CUR_TOKEN}\\s*${AMT_TOKEN}${numEnd}|${AMT_TOKEN}${numEnd}\\s*${CUR_TOKEN})`;
+  const cleaned = normalizedForDiscount
+    .replace(NEGATIVE_PREFIX_EXCLUSION_RE, ' ')
+    .replace(NEGATIVE_POSTFIX_EXCLUSION_RE, ' ')
+    .replace(NEGATIVE_NO_DISCOUNT_ON_RE, ' ')
+    .replace(
+      new RegExp(
+        `(?:\\b(?:bis\\s+zu\\s+)?(?:maximal|max\\.?)\\s*(?:rabatt|ersparnis)?(?:\\s+(?:von|of))?\\s*:?\\s*|\\b(?:maximaler?\\s+(?:rabatt|nachlass|abzug|ersparnis)|h(?:[öo]|oe)chstrabatt|max(?:imum)?\\s+(?:discount|savings?)|capped\\s+at)(?:\\s+(?:von|of))?\\s*:?\\s*)${anyCurMoney}`,
+        'gi',
+      ),
+      ' ',
+    )
+    .replace(
+      new RegExp(
+        `${anyCurMoney}\\s*(?:maximal(?:er)?\\s*(?:rabatt|ersparnis|abzug)?|max\\.?\\s*(?:rabatt|ersparnis|discount)|h(?:[öo]|oe)chstrabatt)\\b`,
+        'gi',
+      ),
+      ' ',
+    )
     .replace(new RegExp(`\\b(?:bis(?:\\s+zu)?|up\\s+to)\\s*-?\\s*(?:${anyCurMoney}|${AMT_TOKEN}\\s*%)`, 'gi'), ' ')
     .replace(new RegExp(`\\b(?:jetzt\\s+nur|f(?:[üu]|ue)r\\s+nur|nur|for\\s+only)\\s*${anyCurMoney}`, 'gi'), ' ')
     .replace(new RegExp(`\\b(?:statt|uvp|was)\\s*${anyOptionalCurMoney}`, 'gi'), ' ')
     .replace(
       new RegExp(
-        `\\b(?:ab|bei)(?:\\s+|(?=[\\d€£$]))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${anyCurMoney}(?:\\s*${SPEND_NOUN})?`,
+        `\\b(?:ab|bei|from)(?:\\s+|(?=[\\d€£$]))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+(?:von|of))?\\s*:?\\s*)?${anyCurMoney}(?:\\s*${SPEND_NOUN})?`,
         'gi',
       ),
       ' ',
     )
-    .replace(new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${anyOptionalCurMoney}`, 'gi'), ' ')
-    .replace(new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${anyOptionalCurMoney}`, 'gi'), ' ');
+    .replace(
+      new RegExp(
+        `\\b(?:(?:on|for|f[üu]r|bei)\\s+)?(?:orders?|purchases?|baskets?|carts?|bestellungen?|eink(?:auf|[äa]ufe)n?)\\s+(?:over|above|from|of|[üu]ber|ab)\\s*:?\\s*${anyOptionalCurMoney}`,
+        'gi',
+      ),
+      ' ',
+    )
+    .replace(
+      new RegExp(`\\b${SPEND_NOUN}\\b(?:\\s*(?:von|ab|of|from|[üu]ber|over|:|=|[-–]))*\\s*${anyOptionalCurMoney}`, 'gi'),
+      ' ',
+    )
+    .replace(new RegExp(`${anyCurMoney}\\s*[-–]?\\s*\\b${SPEND_NOUN}\\b`, 'gi'), ' ');
 
-  // 1. Explicit negative code amounts ("Exklusiver -15 € Code") after stripping "Bis zu -50%" ceilings.
+  // 1. Explicit negative code amounts ("Exklusiver -15 € Code", "- €15") after stripping "Bis zu -50%" ceilings.
   const explicitNeg = cleaned.match(
-    new RegExp(`(?:exklusiv\\w*\\s*|code\\s*:?\\s*)?(?<![0-9A-Za-z-])-\\s*${AMT_TOKEN}\\s*${CUR_TOKEN}`, 'i'),
+    new RegExp(`(?:exklusiv\\w*\\s*|code\\s*:?\\s*)?(?<![0-9A-Za-z-])-\\s*${eurMoney}`, 'i'),
   );
   if (explicitNeg) {
-    const v = parseGermanAmount(explicitNeg[1]);
-    if (Number.isFinite(v) && v > 0) return { type: 'fixed', value: v };
+    const v = extractFirstCapturedAmount(explicitNeg);
+    if (v != null && v > 0) return { type: 'fixed', value: v };
   }
 
   // 2. Percentage discount (reject implausible > 70% claims and require leading boundary so "150%" never matches "50%").
@@ -220,20 +331,37 @@ function inferDiscount(...parts) {
 
   const isFreeShipping = /\b(?:gratisversand|versandkostenfrei|kostenlose[nr]?\s+(?:versand|lieferung)|free\s+(?:shipping|delivery))\b/i.test(cleaned);
   const hasMonetaryDiscountCue =
-    /\b(?:rabatt\w*|gutschein\w*|sparen|spare\b|ersparnis|abzug|preisvorteil|nachlass|coupon\b|voucher\b|discount\b|off\b|save\b|extra\b)\b/i.test(cleaned);
+    /\b(?:rabatt\w*|gutschein\w*|sparen|spare\b|ersparnis|abzug|preisvorteil|nachlass|coupon\b|voucher\b|discount\b|off\b|save\b|extra\b|code\b)\b/i.test(cleaned);
 
   if (isFreeShipping && !hasMonetaryDiscountCue) {
     return { type: 'free_shipping', value: 0 };
   }
 
-  // 3. Fixed EUR discount requires an explicit discount cue so order-value or product-price mentions never fabricate savings.
+  // 3. Fixed EUR discount requires locally associated affirmative discount language around the EUR amount
+  // so generic "Gutschein:" / "Voucher:" prefixes before non-discount amounts can never fabricate savings.
   if (hasMonetaryDiscountCue) {
-    const eur =
-      cleaned.match(new RegExp(`${AMT_TOKEN}\\s*${CUR_TOKEN}`, 'i')) ||
-      cleaned.match(new RegExp(`${CUR_TOKEN}\\s*${AMT_TOKEN}`, 'i'));
-    if (eur) {
-      const v = parseGermanAmount(eur[1]);
-      if (Number.isFinite(v) && v > 0) return { type: 'fixed', value: v };
+    const localFixedPatterns = [
+      new RegExp(
+        `${eurMoney}\\s*(?:extra[-\\s]*)?[-–]?\\s*(?:rabatt\\w*|sofortrabatt\\w*|gutschein\\w*|vorteilsgutschein\\w*|coupon\\w*|voucher\\b|sparen|ersparnis|abzug|preisvorteil|nachlass|geschenkt|g[üu]nstiger|reduziert|discount\\b|off\\b|savings?\\b|bonus\\b|(?:auf|f[üu]r|on)\\b)`,
+        'i',
+      ),
+      new RegExp(
+        `\\b(?:spare(?:n(?:\\s+sie)?)?|save|sichere\\s+dir|erhalte(?:n(?:\\s+sie)?)?|get)\\s+(?:jetzt\\s+|sofort\\s+|extra\\s+)*${eurMoney}`,
+        'i',
+      ),
+      new RegExp(
+        `\\b(?:rabatt\\w*|sofortrabatt\\w*|ersparnis|preisvorteil|nachlass|abzug|discount|savings?)\\s*(?:von|of|[üu]ber|im\\s+wert\\s+von)?\\s*:?\\s*${eurMoney}`,
+        'i',
+      ),
+      new RegExp(
+        `\\b(?:gutschein\\w*|voucher|coupon)\\s+(?:[üu]ber|im\\s+wert\\s+von|von|worth|of)\\s*${eurMoney}`,
+        'i',
+      ),
+    ];
+    for (const re of localFixedPatterns) {
+      const m = cleaned.match(re);
+      const v = extractFirstCapturedAmount(m);
+      if (v != null && v > 0) return { type: 'fixed', value: v };
     }
   }
 
@@ -249,6 +377,18 @@ function boundPromoTextPreservingTail(s) {
   const tailBudget = 3900;
   const headBudget = MAX_STORED_PROMO_TEXT_CHARS - tailBudget - suffix.length - 1;
   return `${s.slice(0, headBudget)}\n${s.slice(-tailBudget)}${suffix}`;
+}
+
+function stampOversizedTermsMarker(cleanedTerms) {
+  if (!cleanedTerms) return UNVERIFIED_OVERSIZED_TERMS_MARKER;
+  if (cleanedTerms.includes(UNVERIFIED_OVERSIZED_TERMS_MARKER)) return cleanedTerms;
+  const suffix = `\n${UNVERIFIED_OVERSIZED_TERMS_MARKER}`;
+  if (cleanedTerms.length + suffix.length <= MAX_STORED_PROMO_TEXT_CHARS) {
+    return `${cleanedTerms}${suffix}`;
+  }
+  const tailBudget = Math.min(3900, Math.floor(cleanedTerms.length / 2));
+  const headBudget = MAX_STORED_PROMO_TEXT_CHARS - tailBudget - suffix.length - 1;
+  return `${cleanedTerms.slice(0, headBudget)}\n${cleanedTerms.slice(-tailBudget)}${suffix}`;
 }
 
 function cleanTerms(rawTerms) {
@@ -284,9 +424,18 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   const parsedEnd = parseValidTimestamp(raw.endDate ?? raw.endsAt ?? null);
   if (!parsedStart.ok || !parsedEnd.ok) return null;
 
-  const repairedDesc = raw.description ? repairMojibake(String(raw.description)) : null;
-  const repairedRawTerms = raw.terms ? repairMojibake(String(raw.terms)) : null;
-  const terms = cleanTerms(repairedRawTerms);
+  const rawDescStr = raw.description != null ? String(raw.description) : '';
+  const rawTermsStr = raw.terms != null ? String(raw.terms) : '';
+  const repairedDesc = rawDescStr ? repairMojibake(rawDescStr) : null;
+  const repairedRawTerms = rawTermsStr ? repairMojibake(rawTermsStr) : null;
+  // Evaluate oversized status from raw untrimmed strings before `.trim()` or placeholder stripping.
+  const hasOversizedText =
+    rawTermsStr.length > MAX_STORED_PROMO_TEXT_CHARS ||
+    rawDescStr.length > MAX_STORED_PROMO_TEXT_CHARS ||
+    Boolean(repairedRawTerms && repairedRawTerms.length > MAX_STORED_PROMO_TEXT_CHARS) ||
+    Boolean(repairedDesc && repairedDesc.length > MAX_STORED_PROMO_TEXT_CHARS);
+  const cleanedTerms = cleanTerms(repairedRawTerms);
+  const terms = hasOversizedText ? stampOversizedTermsMarker(cleanedTerms) : cleanedTerms;
   const fullText = [title, repairedDesc || ''].filter(Boolean).join('\n');
   const inferred = inferDiscount(fullText);
   const { eurMin, foreignMin } = extractEurAndForeignMinSpend(title, repairedDesc, repairedRawTerms);
@@ -317,10 +466,6 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     discountValue = null;
   }
 
-  const hasOversizedText =
-    (repairedRawTerms && repairedRawTerms.trim().length > MAX_STORED_PROMO_TEXT_CHARS) ||
-    (repairedDesc && repairedDesc.trim().length > MAX_STORED_PROMO_TEXT_CHARS);
-
   const structuredMin = raw.minSpend != null ? Number(raw.minSpend) : NaN;
   const validStructuredMin = Number.isFinite(structuredMin) && structuredMin > 0 ? structuredMin : null;
   let minSpend = null;
@@ -342,7 +487,7 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   else if (/(?<![A-Za-zÄÖÜäöüß])PLN(?![A-Za-zÄÖÜäöüß])/i.test(combinedCurrencyText)) detectedForeignCur = 'PLN';
 
   const hasExplicitEurText = /(?:€|(?<![A-Za-zÄÖÜäöüß])(?:EUR|Euro)(?![A-Za-zÄÖÜäöüß]))/i.test(combinedCurrencyText);
-  const hasNonDeMarketLock = NON_DE_ONLY_MARKET_RE.test(combinedCurrencyText);
+  const hasNonDeMarketLock = hasNonDeMarketRestriction(combinedCurrencyText);
   const hasUnpairedForeignMinSpend = foreignMin != null && eurMin == null;
   if (!currency) {
     currency = detectedForeignCur || (hasNonDeMarketLock ? 'NON_DE' : 'EUR');
@@ -547,6 +692,9 @@ async function fetchPagedRest(supaUrl, pgHeaders, pathAndQuery) {
   return [...byId.values()];
 }
 
+const PROMO_PAGE_SIZE = 200;
+const MAX_PROMO_PAGES = 21;
+
 async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT', 'CH'], fullRegionScope = true) {
   const all = [];
   const seenPromoIds = new Set();
@@ -554,7 +702,7 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
   let hasDuplicateIds = false;
   let invalidPaginationSeen = false;
   let complete = false;
-  for (let page = 1; page <= 20; page++) {
+  for (let page = 1; page <= MAX_PROMO_PAGES; page++) {
     const res = await fetch(`https://api.awin.com/publisher/${publisherId}/promotions`, {
       method: 'POST',
       headers: {
@@ -568,7 +716,7 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
           status: 'active',
           type: 'all',
         },
-        pagination: { page, pageSize: 200 },
+        pagination: { page, pageSize: PROMO_PAGE_SIZE },
       }),
     });
     if (!res.ok) {
@@ -605,23 +753,20 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
     if (Number.isFinite(total) && total >= 0) {
       observedTotals.add(total);
       if (observedTotals.size > 1 || total < seenPromoIds.size || total < all.length || (total === 0 && list.length > 0)) {
-        // Conflicting or understated integer totals permanently disable retirement while continuing to fetch remaining pages.
+        // Conflicting or understated integer totals permanently disable retirement while continuing bounded retrieval.
         invalidPaginationSeen = true;
         complete = false;
       }
-      if (!invalidPaginationSeen && seenPromoIds.size >= total) {
-        complete = !hasDuplicateIds && all.length === total;
-        break;
-      }
-      if (list.length === 0 || list.length < 200 || (!invalidPaginationSeen && all.length >= total)) {
-        complete = false;
+      if (list.length < PROMO_PAGE_SIZE) {
+        // Only a short or empty lookahead page confirms end-of-stream; never stop on a full page even when seen === total.
+        complete = !invalidPaginationSeen && !hasDuplicateIds && seenPromoIds.size === total && all.length === total;
         break;
       }
     } else {
       // Without an authoritative integer pagination.total on EVERY page, permanently disable retirement for this snapshot.
       invalidPaginationSeen = true;
       complete = false;
-      if (list.length < 200) {
+      if (list.length < PROMO_PAGE_SIZE) {
         break;
       }
     }
@@ -657,7 +802,7 @@ function selectPromotionsToRetire({ snapshotComplete, dachIds, raw, merged, exis
   if (scopedExisting.length === 0) return { staleIds: [], skippedReason: 'no_scoped_existing' };
 
   const staleIds = scopedExisting.filter(
-    (id) => !seenPromoIds.has(id) && !rawUpstreamIds.has(id) && /^[\w:.-]+$/.test(id),
+    (id) => !seenPromoIds.has(id) && !rawUpstreamIds.has(id) && isValidPostgrestPrintableId(id),
   );
   // Guard ALL non-empty active sets (including singleton length === 1, where 1/1 = 100% >= 50%) against mass wipeout.
   if (staleIds.length >= scopedExisting.length * 0.5) {
@@ -715,6 +860,37 @@ async function persistMergedPromotionsSafely(merged, upsertBatchFn, batchSize = 
   }
 }
 
+async function revalidatePromotionCaches({
+  siteBase,
+  cronSecret,
+  requireAuth = false,
+  tags = ['promotions', 'deals'],
+  fetchFn = fetch,
+} = {}) {
+  const secret = String(cronSecret || '').trim();
+  const base = String(siteBase || '').trim().replace(/\/+$/, '');
+  if (!secret || !base) {
+    if (requireAuth) {
+      throw new Error('CRON_SECRET and APP_URL/NEXT_PUBLIC_SITE_URL are required to revalidate live promotion caches');
+    }
+    return { skipped: true, revalidatedTags: [] };
+  }
+  const res = await fetchFn(`${base}/api/refresh`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ revalidateOnly: true, tags }),
+  });
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => '');
+    throw new Error(`cache revalidation POST ${base}/api/refresh failed: HTTP ${res.status} ${bodyText.slice(0, 200)}`);
+  }
+  const payload = await res.json().catch(() => null);
+  const revalidatedTags = Array.isArray(payload?.revalidatedTags) ? payload.revalidatedTags : [];
+  if (payload?.ok !== true || !tags.every((t) => revalidatedTags.includes(t))) {
+    throw new Error(`cache revalidation response missing expected tags (${JSON.stringify(payload)})`);
+  }
+  return { skipped: false, revalidatedTags };
+}
 async function main() {
   loadEnvLocal();
   const argv = process.argv.slice(2);
@@ -791,7 +967,7 @@ async function main() {
     for (let i = 0; i < staleIds.length; i += 80) {
       const chunk = staleIds
         .slice(i, i + 80)
-        .map((id) => `"${String(id).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`)
+        .map((id) => quotePostgrestInValue(id, 'sync-awin-promotions'))
         .join(',');
       const expRes = await fetch(`${supaUrl}/rest/v1/merchant_promotions?promotion_id=in.(${encodeURIComponent(chunk)})&status=eq.active`, {
         method: 'PATCH',
@@ -805,22 +981,28 @@ async function main() {
     console.log(`[promotions] retired ${staleIds.length} withdrawn promotions absent from feed`);
   }
 
+  // Sample the live clock inside `matchAndUnlockAllowlistDeals` AFTER fetching promotions and deals
+  // rather than reusing the pre-sync `nowIso` captured before upstream and database network I/O.
   const pm = await matchAndUnlockAllowlistDeals({
     supabaseUrl: supaUrl,
     serviceRoleKey: srk,
-    now: new Date(nowIso),
     dryRun: false,
   });
   console.log(`[promotions] promo-match: checked=${pm.checked} matched=${pm.matched} unlocked=${pm.unlocked} skippedStale=${pm.skippedStale} rehidden=${pm.rehidden}`);
 
   const cronSecret = (process.env.CRON_SECRET || '').trim();
-  const siteBase = (process.env.NEXT_PUBLIC_SITE_URL || 'https://dealradar.me').trim().replace(/\/+$/, '');
-  if (cronSecret && siteBase) {
-    await fetch(`${siteBase}/api/refresh`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${cronSecret}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ revalidateOnly: true, tags: ['promotions', 'deals'] }),
-    }).catch((e) => console.warn('[promotions] cache revalidation webhook skipped:', e?.message || e));
+  const siteBase = (process.env.APP_URL || process.env.NEXT_PUBLIC_SITE_URL || 'https://dealradar.me')
+    .trim()
+    .replace(/\/+$/, '');
+  const requireRevalidateAuth = process.env.GITHUB_ACTIONS === 'true';
+  const reval = await revalidatePromotionCaches({
+    siteBase,
+    cronSecret,
+    requireAuth: requireRevalidateAuth,
+    tags: ['promotions', 'deals'],
+  });
+  if (!reval.skipped) {
+    console.log(`[promotions] revalidated cache tags: ${reval.revalidatedTags.join(',')}`);
   }
 }
 
@@ -833,6 +1015,8 @@ if (IS_MAIN) {
 
 module.exports = {
   normalizePromotion,
+  normalizeLocalizedNumericTokens,
+  hasNonDeMarketRestriction,
   parseGermanAmount,
   inferDiscount,
   inferMinSpend,
@@ -842,4 +1026,5 @@ module.exports = {
   fetchAwinPromotions,
   preparePromotionsSyncSnapshot,
   selectPromotionsToRetire,
+  revalidatePromotionCaches,
 };

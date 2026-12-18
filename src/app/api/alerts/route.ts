@@ -8,12 +8,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createPriceAlert, countActiveAlerts, MAX_ALERTS_PER_EMAIL } from '@/lib/db/alerts.repo';
 import { rateLimitAlerts } from '@/lib/cache/redis';
 import { clientIp } from '@/lib/utils/request-ip';
+import { isValidCanonicalProductId } from '@/lib/utils/product-id';
 import { LOCALES, type Locale } from '@/i18n/routing';
 
 export const runtime = 'nodejs';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const PRODUCT_ID_RE = /^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i;
 
 export async function POST(req: NextRequest) {
   const { success } = await rateLimitAlerts(clientIp(req));
@@ -40,7 +40,7 @@ export async function POST(req: NextRequest) {
   if (!EMAIL_RE.test(email) || email.length > 254) {
     return NextResponse.json({ error: 'invalid_email' }, { status: 400 });
   }
-  if (!PRODUCT_ID_RE.test(productId) || !Number.isFinite(price) || price <= 0) {
+  if (!isValidCanonicalProductId(productId) || !Number.isFinite(price) || price <= 0) {
     return NextResponse.json({ error: 'invalid_product' }, { status: 400 });
   }
 

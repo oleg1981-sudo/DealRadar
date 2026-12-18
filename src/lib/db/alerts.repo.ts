@@ -18,6 +18,7 @@ import { generateConfirmToken, generateUnsubscribeToken } from '../utils/crypto'
 import { decorateAffiliateUrl } from '../utils/affiliate';
 import { siteUrl } from '../utils/site-url';
 import { escapeHtml } from '../utils/escape-html';
+import { isValidStoredDealId } from '../utils/product-id';
 import { LOCALES, DEFAULT_LOCALE, type Locale } from '../i18n/config';
 import type { NormalizedDeal } from '../providers/types';
 
@@ -83,8 +84,6 @@ export async function countActiveAlerts(email: string): Promise<number> {
   return count ?? 0;
 }
 
-const PRODUCT_ID_RE = /^[a-z0-9:._-]{1,160}$/i;
-
 export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
   if (!supabaseConfigured()) {
     if (process.env.NODE_ENV === 'production') {
@@ -94,7 +93,7 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
     return;
   }
   const cleanPid = typeof a.productId === 'string' ? a.productId.trim() : '';
-  if (!PRODUCT_ID_RE.test(cleanPid)) {
+  if (!isValidStoredDealId(cleanPid)) {
     throw new Error('invalid_product');
   }
   const normalizedEmail = a.email.toLowerCase().trim();
@@ -230,7 +229,7 @@ export async function confirmPriceAlert(email: string, productId: string): Promi
     return true;
   }
   const cleanPid = typeof productId === 'string' ? productId.trim() : '';
-  if (!PRODUCT_ID_RE.test(cleanPid)) return false;
+  if (!isValidStoredDealId(cleanPid)) return false;
   const q = supabase()
     .from(TABLE)
     .update({ confirmed: true, confirmed_at: new Date().toISOString() })

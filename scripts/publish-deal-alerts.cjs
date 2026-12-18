@@ -59,6 +59,11 @@ function parseRecipientList(raw) {
   )];
 }
 
+function parseSecretList(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  return [...new Set(raw.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean))];
+}
+
 function resolveBestApplicablePromo(deal, promoEntry, now = new Date()) {
   if (!promoEntry) return null;
   const list = Array.isArray(promoEntry) ? promoEntry : [promoEntry];
@@ -481,21 +486,25 @@ async function runBroadcastCycle({
     }
   }
 
-  // Reconcile any unmigrated legacy `whatsapp:h_<16hex>` records while preserving all `whatsapp:v2_*` digests verbatim:
-  // - If `pid` was already fully completed (`prevIds.includes(pid)`), mark current `whatsapp:v2_*` recipients completed.
-  // - Otherwise isolate ambiguous partial WhatsApp targets in `abandoned` so no already-messaged recipient is double-sent.
+  // Reconcile unmigrated legacy `whatsapp:h_<16hex>` records WITHOUT ever deleting unresolved `whatsapp:h_*` hashes:
+  // - Absent recipients (`[A, B] -> [A] -> [A, B]`) retain their `whatsapp:h_*` digest in `byChannel` and migrate
+  //   automatically to `whatsapp:v2_*` when restored to the active roster.
+  // - Only when NO `whatsapp:v2_*` digest matched on `pid` (e.g. an unprovided rotated historical token), protect
+  //   active recipients against duplicate delivery while keeping all historical `whatsapp:h_*` digests intact.
   const activeWaDestKeys = activeDestKeys.filter((k) => k.startsWith('whatsapp:v2_'));
   if (activeWaDestKeys.length > 0) {
     for (const [pid, list] of Object.entries(byChannel)) {
       const hasUnmigratedLegacyHash = list.some((k) => /^whatsapp:h_[0-9a-f]{16}$/i.test(k));
       if (!hasUnmigratedLegacyHash) continue;
-      const filtered = list.filter((k) => !/^whatsapp:h_[0-9a-f]{16}$/i.test(k));
+      const hasAnyProvenV2Wa = list.some((k) => /^whatsapp:v2_[0-9a-f]{16}$/i.test(k));
+      if (hasAnyProvenV2Wa) continue;
+      const unresolvedActiveWa = activeWaDestKeys.filter((k) => !list.includes(k));
+      if (unresolvedActiveWa.length === 0) continue;
       sanitizedLegacyKeys = true;
       if (prevIds.includes(pid)) {
-        byChannel[pid] = [...new Set([...filtered, ...activeWaDestKeys])];
+        byChannel[pid] = [...new Set([...list, ...unresolvedActiveWa])];
       } else {
-        byChannel[pid] = filtered;
-        abandoned[pid] = [...new Set([...(abandoned[pid] || []), ...activeWaDestKeys])];
+        abandoned[pid] = [...new Set([...(abandoned[pid] || []), ...unresolvedActiveWa])];
       }
     }
   }
@@ -724,6 +733,8 @@ async function main(opts = {}) {
     waPhoneId,
     waRecipients,
     broadcastKeySalt: env.BROADCAST_KEY_SALT || '',
+    previousBroadcastKeySalts: parseSecretList(env.PREVIOUS_BROADCAST_KEY_SALTS || ''),
+    legacyWaTokens: parseSecretList(env.WHATSAPP_PREVIOUS_ACCESS_TOKENS || env.LEGACY_WHATSAPP_TOKENS || ''),
     serviceRoleKey: srk,
     distributionWebhookUrl,
   };
