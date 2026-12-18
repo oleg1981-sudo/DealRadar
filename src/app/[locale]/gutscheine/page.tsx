@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import { headers } from 'next/headers';
-import { unstable_noStore as noStore } from 'next/cache';
+import { unstable_cache } from 'next/cache';
 import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getAllActiveAndRevokedPromotionsResult, type MerchantPromotion } from '@/lib/db/promotions.repo';
@@ -10,6 +10,36 @@ import { slugify } from '@/lib/utils/slug';
 import { siteUrl } from '@/lib/utils/site-url';
 
 export const dynamic = 'force-dynamic';
+
+// Cache ONLY healthy (`ok: true`) raw promotion reads for 180s to prevent per-request full-table amplification,
+// while throwing on `!ok` (never caching failures) and keeping `Date.now()` expiry filtering dynamic per request.
+async function readHealthyAllPromotions(): Promise<MerchantPromotion[]> {
+  const res = await getAllActiveAndRevokedPromotionsResult();
+  if (!res.ok) {
+    throw new Error('[vouchers-hub] promotions query failed');
+  }
+  return res.promotions;
+}
+
+const getCachedHealthyAllPromotions = unstable_cache(
+  readHealthyAllPromotions,
+  ['vouchers-hub-all-promotions'],
+  { revalidate: 180, tags: ['promotions'] },
+);
+
+async function loadAllPromotionsForHub(): Promise<MerchantPromotion[]> {
+  if (!supabaseConfigured()) {
+    return (await getAllActiveAndRevokedPromotionsResult()).promotions;
+  }
+  try {
+    return await getCachedHealthyAllPromotions();
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('incrementalCache missing')) {
+      return readHealthyAllPromotions();
+    }
+    throw err;
+  }
+}
 
 interface Props {
   params: { locale: string };
@@ -25,15 +55,10 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 
 export default async function VouchersDirectoryPage({ params }: Props) {
-  noStore();
   headers();
   setRequestLocale(params.locale);
   const t = await getTranslations({ locale: params.locale, namespace: 'vouchersHub' });
-  const promoRes = await getAllActiveAndRevokedPromotionsResult();
-  if (supabaseConfigured() && !promoRes.ok) {
-    throw new Error('[vouchers-hub] promotions query failed');
-  }
-  const promos = promoRes.promotions;
+  const promos = await loadAllPromotionsForHub();
   const nowMs = Date.now();
 
   const groupedPromos = new Map<

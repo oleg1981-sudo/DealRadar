@@ -1,7 +1,7 @@
 import { cache } from 'react';
 import type { Metadata } from 'next';
 import { headers } from 'next/headers';
-import { unstable_noStore as noStore } from 'next/cache';
+import { unstable_cache } from 'next/cache';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
@@ -19,8 +19,63 @@ import { siteUrl } from '@/lib/utils/site-url';
 
 export const dynamic = 'force-dynamic';
 
-const getAllPromosForRequest = cache(() => getAllActiveAndRevokedPromotionsResult());
-const getDistinctShopsForRequest = cache(() => distinctShopsResult('DE'));
+// Short-TTL (180s–300s) server cache for healthy (`ok: true`) raw promotions and distinct shop names
+// so unauthenticated or nonexistent merchant-slug requests never trigger repeated full-table Supabase scans,
+// while throwing on `!ok` so transient DB errors are never cached and keeping `Date.now()` voucher expiry dynamic.
+async function readHealthyAllPromotions(): Promise<MerchantPromotion[]> {
+  const res = await getAllActiveAndRevokedPromotionsResult();
+  if (!res.ok) {
+    throw new Error('[merchant-voucher-hub] promotions query failed');
+  }
+  return res.promotions;
+}
+
+async function readHealthyDistinctShops(): Promise<string[]> {
+  const res = await distinctShopsResult('DE');
+  if (!res.ok) {
+    throw new Error('[merchant-voucher-hub] distinct_shops query failed');
+  }
+  return res.shops;
+}
+
+const getCachedHealthyAllPromotions = unstable_cache(
+  readHealthyAllPromotions,
+  ['vouchers-hub-all-promotions'],
+  { revalidate: 180, tags: ['promotions'] },
+);
+
+const getCachedHealthyDistinctShops = unstable_cache(
+  readHealthyDistinctShops,
+  ['vouchers-hub-distinct-shops-de'],
+  { revalidate: 300, tags: ['deals'] },
+);
+
+const getAllPromosForRequest = cache(async () => {
+  if (!supabaseConfigured()) {
+    return (await getAllActiveAndRevokedPromotionsResult()).promotions;
+  }
+  try {
+    return await getCachedHealthyAllPromotions();
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('incrementalCache missing')) {
+      return readHealthyAllPromotions();
+    }
+    throw err;
+  }
+});
+const getDistinctShopsForRequest = cache(async () => {
+  if (!supabaseConfigured()) {
+    return (await distinctShopsResult('DE')).shops;
+  }
+  try {
+    return await getCachedHealthyDistinctShops();
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('incrementalCache missing')) {
+      return readHealthyDistinctShops();
+    }
+    throw err;
+  }
+});
 
 async function mapConcurrent<T, R>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
@@ -55,18 +110,12 @@ function splitMerchantPromos(matched: MerchantPromotion[], nowMs: number) {
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  noStore();
   headers();
-  const [t, promoRes, shopsRes] = await Promise.all([
+  const [t, allPromos, shops] = await Promise.all([
     getTranslations({ locale: params.locale, namespace: 'vouchersHub' }),
     getAllPromosForRequest(),
     getDistinctShopsForRequest(),
   ]);
-  if (supabaseConfigured() && (!promoRes.ok || !shopsRes.ok)) {
-    throw new Error('[merchant-voucher-hub] database lookup failed in generateMetadata');
-  }
-  const shops = shopsRes.shops;
-  const allPromos = promoRes.promotions;
   const matched = matchMerchantPromos(allPromos, params.merchant);
   const matchedShopName = shops.find((s) => slugify(s) === params.merchant) ?? null;
   const advertiserId = matched[0]?.advertiserId || (/^\d+$/.test(params.merchant) ? params.merchant : undefined);
@@ -94,19 +143,13 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 
 export default async function MerchantVoucherHubPage({ params }: Props) {
-  noStore();
   headers();
   setRequestLocale(params.locale);
-  const [t, promoRes, shopsRes] = await Promise.all([
+  const [t, allPromos, shops] = await Promise.all([
     getTranslations({ locale: params.locale, namespace: 'vouchersHub' }),
     getAllPromosForRequest(),
     getDistinctShopsForRequest(),
   ]);
-  if (supabaseConfigured() && (!promoRes.ok || !shopsRes.ok)) {
-    throw new Error('[merchant-voucher-hub] database lookup failed');
-  }
-  const shops = shopsRes.shops;
-  const allPromos = promoRes.promotions;
   const base = siteUrl();
   const matched = matchMerchantPromos(allPromos, params.merchant);
   const matchedShopName = shops.find((s) => slugify(s) === params.merchant) ?? null;

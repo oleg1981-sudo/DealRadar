@@ -149,11 +149,44 @@ function parseShopifyPrice(val, inCents = true) {
   return inCents ? n / 100 : n;
 }
 
-/** Pick the variant: strictly by `?variant=<id>` when specified in the deal URL, else price-closest valid variant. */
+/**
+ * Pick the variant:
+ * 1) strictly by `?variant=<id>` when specified in the deal URL;
+ * 2) else by unambiguous `deal.merchant_sku` match against variant ID or `v.sku` (returning `null` on contradictory identity when Shopify populates variant SKUs that do not match);
+ * 3) else price-closest valid variant (breaking ties conservatively toward explicit `available === false`).
+ */
 function pickVariant(variants, deal, variantId, inCents = true) {
   if (!variants || !variants.length) return null;
   if (variantId) {
     return variants.find((v) => String(v?.id) === String(variantId)) || null;
+  }
+  const rawDealSku = deal?.merchant_sku != null ? String(deal.merchant_sku).trim() : '';
+  if (rawDealSku) {
+    const byId = variants.filter((v) => v?.id != null && String(v.id).trim() === rawDealSku);
+    if (byId.length === 1) return byId[0];
+    const variantsWithSku = variants.filter((v) => typeof v?.sku === 'string' && v.sku.trim() !== '');
+    if (variantsWithSku.length > 0) {
+      const dealSkuUpper = rawDealSku.toUpperCase();
+      const skuMatches = variantsWithSku.filter((v) => v.sku.trim().toUpperCase() === dealSkuUpper);
+      if (skuMatches.length === 1) return skuMatches[0];
+      if (skuMatches.length > 1) {
+        const pricedSku = skuMatches.filter((v) => parseShopifyPrice(v?.price, inCents) != null);
+        const pool = pricedSku.length > 0 ? pricedSku : skuMatches;
+        let best = pool[0];
+        let bestDiff = Infinity;
+        for (const v of pool) {
+          const vPrice = parseShopifyPrice(v?.price, inCents);
+          const diff = vPrice != null ? Math.abs(vPrice - Number(deal?.sale_price || 0)) : Infinity;
+          if (diff < bestDiff || (diff === bestDiff && v?.available === false)) {
+            bestDiff = diff;
+            best = v;
+          }
+        }
+        return best;
+      }
+      // Shopify populated explicit variant SKUs, none matching `deal.merchant_sku`: do not certify a sibling SKU by price proximity.
+      return null;
+    }
   }
   if (variants.length === 1) return variants[0];
   const priced = variants.filter((v) => parseShopifyPrice(v?.price, inCents) != null);
@@ -163,7 +196,10 @@ function pickVariant(variants, deal, variantId, inCents = true) {
   for (const v of priced) {
     const vPrice = parseShopifyPrice(v.price, inCents);
     const diff = Math.abs(vPrice - Number(deal?.sale_price || 0));
-    if (diff < bestDiff) { bestDiff = diff; best = v; }
+    if (diff < bestDiff || (diff === bestDiff && v?.available === false)) {
+      bestDiff = diff;
+      best = v;
+    }
   }
   return best;
 }
@@ -186,7 +222,9 @@ function toState(obj, v, hasStock, inCents = true) {
   const explicitAvail = typeof v?.available === 'boolean' ? v.available : null;
   return {
     ok: true,
-    available: hasStock ? explicitAvail : null,
+    // Preserve explicit variant-level `available === false` even on `.json` fallback payloads so an explicitly
+    // unavailable variant is never normalized to `null` and certified `ok-live`.
+    available: hasStock ? explicitAvail : (explicitAvail === false ? false : null),
     price,
     compareAt: parseShopifyPrice(v?.compare_at_price, inCents),
     // The merchant's full rendered product description — the same rich HTML the

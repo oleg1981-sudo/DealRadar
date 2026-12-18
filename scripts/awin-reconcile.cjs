@@ -258,28 +258,47 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function resolveProgrammeEpcEur(details, prog) {
+function resolveProgrammeEpcAssessment(details, prog) {
   const epcField = details?.kpi?.epc;
+  const aovField = details?.kpi?.averageOrderValue;
+  const rawRanges = Array.isArray(details?.commissionRange) ? details.commissionRange : [];
+  // Collect EVERY currency alias independently (never short-circuiting via `??`) across nested EPC/AOV objects,
+  // KPI metadata, programmeInfo, and commissionRange entries.
   const observedCurrencies = new Set(
     [
       typeof epcField === 'object' && epcField !== null ? epcField.currency : null,
+      typeof epcField === 'object' && epcField !== null ? epcField.currencyCode : null,
+      typeof aovField === 'object' && aovField !== null ? aovField.currency : null,
+      typeof aovField === 'object' && aovField !== null ? aovField.currencyCode : null,
       details?.kpi?.currency,
       details?.kpi?.currencyCode,
       details?.programmeInfo?.currencyCode,
       details?.programmeInfo?.currency,
       details?.currencyCode,
       details?.currency,
+      prog?.currency,
       prog?.currencyCode,
+      ...rawRanges.flatMap((r) => [r?.currency, r?.currencyCode]),
     ]
       .filter((v) => v != null && String(v).trim() !== '')
       .map((v) => String(v).trim().toUpperCase()),
   );
-  if (observedCurrencies.size !== 1 || !observedCurrencies.has('EUR')) return null;
+  if (observedCurrencies.size === 0) {
+    return { epcEur: null, invalidateStoredEpc: false };
+  }
+  if (observedCurrencies.size !== 1 || !observedCurrencies.has('EUR')) {
+    // Confirmed non-EUR or conflicting currency metadata: invalidate any previously stored `epc_eur` on update.
+    return { epcEur: null, invalidateStoredEpc: true };
+  }
   const rawVal =
     typeof epcField === 'object' && epcField !== null
       ? (epcField.amount ?? epcField.value ?? null)
       : epcField;
-  return finiteOrNull(rawVal);
+  return { epcEur: finiteOrNull(rawVal), invalidateStoredEpc: false };
+}
+
+function resolveProgrammeEpcEur(details, prog) {
+  return resolveProgrammeEpcAssessment(details, prog).epcEur;
 }
 
 function extractCommissionBounds(details, groups) {
@@ -486,13 +505,15 @@ async function main() {
         bounds = extractCommissionBounds(details, groups);
       }
       const kpi = details?.kpi || {};
+      const epcAssessment = resolveProgrammeEpcAssessment(details, prog);
       programmeMetrics.push({
         programme_id: prog.id,
         commission_min_pct: bounds.minPct,
         commission_max_pct: bounds.maxPct,
         validation_days: finiteOrNull(kpi.validationDays),
         approval_rate: finiteOrNull(kpi.approvalPercentage),
-        epc_eur: resolveProgrammeEpcEur(details, prog),
+        epc_eur: epcAssessment.epcEur,
+        invalidate_epc_eur: epcAssessment.invalidateStoredEpc,
       });
     } catch (e) {
       console.warn(`[reconcile] skipped programmedetails for ${prog.id}: ${e.message}`);
@@ -537,7 +558,8 @@ async function main() {
         if (m.commission_max_pct != null) patchPayload.commission_max_pct = m.commission_max_pct;
         if (m.validation_days != null) patchPayload.validation_days = m.validation_days;
         if (m.approval_rate != null) patchPayload.approval_rate = m.approval_rate;
-        if (m.epc_eur != null) patchPayload.epc_eur = m.epc_eur;
+        if (m.invalidate_epc_eur) patchPayload.epc_eur = null;
+        else if (m.epc_eur != null) patchPayload.epc_eur = m.epc_eur;
         if (Object.keys(patchPayload).length === 0) continue;
 
         const patchRes = await fetch(`${supaUrl}/rest/v1/affiliate_programmes?programme_id=eq.${m.programme_id}`, {
@@ -580,6 +602,7 @@ module.exports = {
   mapStatus,
   normalizeAwinTransaction,
   summarizeLedger,
+  resolveProgrammeEpcAssessment,
   resolveProgrammeEpcEur,
   extractCommissionBounds,
   upsertTransactionsResilient,

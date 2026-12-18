@@ -21,9 +21,14 @@ export interface ProgrammeKpis {
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const REST_PAGE = 900;
 
+export interface ProgrammeKpisReadResult {
+  kpis: Map<string, ProgrammeKpis>;
+  ok: boolean;
+}
+
 let cachedKpis: Map<string, ProgrammeKpis> | null = null;
 let cachedAtMs = 0;
-let inflight: Promise<Map<string, ProgrammeKpis>> | null = null;
+let inflight: Promise<ProgrammeKpisReadResult> | null = null;
 
 function readSupabaseEnv(): { url: string; key: string } | null {
   const rawUrl = (process.env.SUPABASE_URL ?? '').trim().replace(/\/+$/, '');
@@ -58,7 +63,7 @@ export function resetProgrammeKpisCache(): void {
   inflight = null;
 }
 
-async function fetchJoinedProgrammeKpis(url: string, key: string): Promise<Map<string, ProgrammeKpis>> {
+async function fetchJoinedProgrammeKpis(url: string, key: string): Promise<ProgrammeKpisReadResult> {
   const map = new Map<string, ProgrammeKpis>();
   try {
     const client = createClient(url, key, { auth: { persistSession: false } });
@@ -72,7 +77,7 @@ async function fetchJoinedProgrammeKpis(url: string, key: string): Promise<Map<s
 
       if (error) {
         console.warn('[programmes.repo] KPI query warning:', error.message);
-        return cachedKpis ?? new Map();
+        return { kpis: cachedKpis ?? new Map(), ok: false };
       }
 
       const rows = (data ?? []) as Record<string, unknown>[];
@@ -86,22 +91,22 @@ async function fetchJoinedProgrammeKpis(url: string, key: string): Promise<Map<s
 
     cachedKpis = map;
     cachedAtMs = Date.now();
-    return map;
+    return { kpis: map, ok: true };
   } catch (err) {
     console.warn(
       '[programmes.repo] KPI query failed:',
       err instanceof Error ? err.message : String(err),
     );
-    return cachedKpis ?? new Map();
+    return { kpis: cachedKpis ?? new Map(), ok: false };
   }
 }
 
-export async function getJoinedProgrammeKpis(): Promise<Map<string, ProgrammeKpis>> {
+export async function getJoinedProgrammeKpisResult(): Promise<ProgrammeKpisReadResult> {
   const env = readSupabaseEnv();
-  if (!env) return new Map();
+  if (!env) return { kpis: new Map(), ok: process.env.NODE_ENV !== 'production' };
 
   if (cachedKpis && Date.now() - cachedAtMs < CACHE_TTL_MS) {
-    return cachedKpis;
+    return { kpis: cachedKpis, ok: true };
   }
 
   if (!inflight) {
@@ -111,4 +116,8 @@ export async function getJoinedProgrammeKpis(): Promise<Map<string, ProgrammeKpi
   }
 
   return inflight;
+}
+
+export async function getJoinedProgrammeKpis(): Promise<Map<string, ProgrammeKpis>> {
+  return (await getJoinedProgrammeKpisResult()).kpis;
 }

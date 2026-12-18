@@ -82,6 +82,13 @@ describe('13-locale pages, metadata & message parity', () => {
 
     const calcCode = fs.readFileSync(path.join(ROOT, 'src/components/tools/ChairFitCalculator.tsx'), 'utf8');
     expect(calcCode).toContain("useTranslations('chairFit')");
+
+    const hubDirCode = fs.readFileSync(path.join(ROOT, 'src/app/[locale]/gutscheine/page.tsx'), 'utf8');
+    const hubMerchCode = fs.readFileSync(path.join(ROOT, 'src/app/[locale]/gutscheine/[merchant]/page.tsx'), 'utf8');
+    expect(hubDirCode).toContain('unstable_cache');
+    expect(hubDirCode).toContain('if (!res.ok)');
+    expect(hubMerchCode).toContain('unstable_cache');
+    expect(hubMerchCode).toContain('if (!res.ok)');
   });
 
   it('resolves distinct localized metadata and dynamic setup/chair keys across all 13 locales via createTranslator', () => {

@@ -24,11 +24,11 @@ export async function GET(_req: Request, { params }: { params: { file: string } 
           }),
         );
         const populated = new Set(checks.filter((slug): slug is string => Boolean(slug)));
-        // Never cache an amputated static.xml that drops all /setups/* during a transient DB outage.
-        if (!setupProbeFailed && populated.size > 0) {
+        // Preserve a healthy empty `Set` (so `noindex` setup pages are omitted from `static.xml`),
+        // falling back to `undefined` + `no-store` strictly when an actual database lookup failed.
+        if (!setupProbeFailed) {
           activeSetupSlugs = populated;
-        } else if (populated.size === 0) {
-          setupProbeFailed = true;
+        } else {
           activeSetupSlugs = undefined;
         }
       } catch {

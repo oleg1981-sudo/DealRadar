@@ -1095,3 +1095,39 @@ $$;
 
 revoke all on function public.purge_orphan_price_history(int, int) from public, anon, authenticated;
 grant execute on function public.purge_orphan_price_history(int, int) to service_role;
+
+-- Atomic monotonic revision guard on public.ops_metrics checkpoints (`meta.revision`):
+-- prevents a delayed out-of-order PostgREST upsert from ever overwriting a newer committed delivery snapshot.
+create or replace function public.ops_metrics_guard_monotonic_revision()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+declare
+  old_rev bigint;
+  new_rev bigint;
+begin
+  if old.meta is not null
+     and jsonb_typeof(old.meta) = 'object'
+     and (old.meta->>'revision') ~ '^[0-9]+$' then
+    old_rev := (old.meta->>'revision')::bigint;
+  end if;
+
+  if new.meta is not null
+     and jsonb_typeof(new.meta) = 'object'
+     and (new.meta->>'revision') ~ '^[0-9]+$' then
+    new_rev := (new.meta->>'revision')::bigint;
+  end if;
+
+  if old_rev is not null and (new_rev is null or new_rev <= old_rev) then
+    return old;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trigger_ops_metrics_monotonic_revision on public.ops_metrics;
+create trigger trigger_ops_metrics_monotonic_revision
+  before update on public.ops_metrics
+  for each row execute function public.ops_metrics_guard_monotonic_revision();

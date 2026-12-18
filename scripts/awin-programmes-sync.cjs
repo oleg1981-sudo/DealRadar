@@ -191,6 +191,8 @@ function evaluateInvitation(inv, details = null) {
   );
   const epcField = details?.kpi?.epc;
   const aovField = details?.kpi?.averageOrderValue;
+  // Collect EVERY currency alias independently (never short-circuiting with `??`) so conflicting nested fields
+  // such as `{ currency: "EUR", currencyCode: "GBP" }` are always detected as a metadataConflict.
   const observedCurrencies = new Set(
     [
       inv.currency,
@@ -201,8 +203,10 @@ function evaluateInvitation(inv, details = null) {
       details?.currency,
       details?.kpi?.currency,
       details?.kpi?.currencyCode,
-      typeof epcField === 'object' && epcField !== null ? (epcField.currency ?? epcField.currencyCode) : null,
-      typeof aovField === 'object' && aovField !== null ? (aovField.currency ?? aovField.currencyCode) : null,
+      typeof epcField === 'object' && epcField !== null ? epcField.currency : null,
+      typeof epcField === 'object' && epcField !== null ? epcField.currencyCode : null,
+      typeof aovField === 'object' && aovField !== null ? aovField.currency : null,
+      typeof aovField === 'object' && aovField !== null ? aovField.currencyCode : null,
       ...rawRanges.flatMap((r) => [r?.currency, r?.currencyCode]),
     ]
       .filter((v) => v != null && String(v).trim() !== '')

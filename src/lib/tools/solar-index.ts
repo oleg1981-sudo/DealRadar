@@ -48,14 +48,23 @@ function extractNominalVoltage(text: string): number | null {
   return Number.isFinite(v) && v >= 6 && v <= 96 ? v : null;
 }
 
+// Strip trailing "+ 2 Stück Solarpanel" / "inkl. 2 Stück Solarmodul" / "mit 2 Stück Tragetasche" accessory tails
+// whenever the tail does NOT carry the storage unit's own Wh/kWh/Ah capacity or an explicit battery/storage noun
+// (keeping "Plus" out of the alternation so "Explorer 1000 Plus 1264Wh 2er Set" retains its 2x pack multiplier).
 const ACCESSORY_PACK_TAIL_CLAUSE_RE =
-  /(?:(?:\b(?:inkl(?:usive|\.)?|including)\b|\+)\s*(?![^/;\n]{0,40}\b(?:speicher\w*|batterie\w*|akku\w*|powerstation\w*|lifepo4|lfp|solarbank\w*)\b)[^/;\n]*$)/i;
+  /(?:(?:\b(?:inkl(?:usive|\.)?|mit|including)\b|\+)\s*(?![^/;\n]*\b(?:speicher\w*|batterie\w*|akku\w*|powerstation\w*|lifepo4|lfp|solarbank\w*|\d{1,5}(?:[.,]\d{1,3})?\s*k?wh|\d{2,4}(?:[.,]\d)?\s*ah)\b)[^/;\n]*$)/i;
 
 const NON_BATTERY_SPEC_QUALIFIERS =
-  '(?:\\d{2,4}\\s*w(?:p|att)?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
+  '(?:\\b(?:je(?:weils)?|[aà]|ca\\.?|inkl\\.?|mit)\\b|\\d{2,4}[-\\s]*w(?:p|att)?(?:[-\\s]+|\\b)|[a-z]{1,6}\\d{2,4}[a-z]?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
 
 const NON_BATTERY_ACCESSORY_NOUNS =
-  '(?:solarmodul\\w*|solarpanel\\w*|pv[-\\s]*modul\\w*|modul\\w*|panel\\w*|solarkabel\\w*|anschlusskabel\\w*|verl[äa]ngerungskabel\\w*|kabel\\w*|montageset\\w*|montage\\w*|halterung\\w*|wandhalterung\\w*|solarhalterung\\w*|stecker\\w*|mc4\\b|schraub\\w*|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b|laderegler\\w*|(?:mikro|micro)[-\\s]*(?:wechselrichter|inverter)\\w*)';
+  '(?:solarmodul\\w*|solarpanel\\w*|pv[-\\s]*modul\\w*|solarsaga\\w*|modul\\w*|panel\\w*|solarkabel\\w*|anschlusskabel\\w*|verl[äa]ngerungskabel\\w*|ladekabel\\w*|netzkabel\\w*|kabel\\w*|tragetasche\\w*|tasche\\w*|schutzh[üu]lle\\w*|adapter\\w*|montageset\\w*|montage\\w*|halterung\\w*|wandhalterung\\w*|solarhalterung\\w*|stecker\\w*|mc4\\b|schraub\\w*|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b|laderegler\\w*|(?:mikro|micro)[-\\s]*(?:wechselrichter|inverter)\\w*)';
+
+const STORAGE_COUNT_TARGET_NOUN_RE =
+  /^\s*[-\s,/]*\b(?:speicher\w*|balkonspeicher\w*|solarspeicher\w*|stromspeicher\w*|batterie\w*|akku\w*|zusatzakku\w*|erweiterungsakku\w*|powerstation\w*|solarbank\w*|lifepo4|lfp)\b/i;
+
+const NON_STORAGE_IMMEDIATE_NOUN_RE =
+  /^\s*[-\s,]*[A-ZÄÖÜ][a-zäöüß]{3,}\b/;
 
 const NON_BATTERY_COUNT_FOLLOW_RE = new RegExp(
   `^\\s*${NON_BATTERY_SPEC_QUALIFIERS}${NON_BATTERY_ACCESSORY_NOUNS}`,
@@ -94,9 +103,21 @@ function extractPackCountMultiplier(text: string): number | null {
   for (const re of patterns) {
     let m: RegExpExecArray | null;
     while ((m = re.exec(primaryClause)) !== null) {
-      const after = primaryClause.slice(m.index + m[0].length, m.index + m[0].length + 80);
-      const before = primaryClause.slice(Math.max(0, m.index - 55), m.index);
+      const after = primaryClause.slice(m.index + m[0].length, m.index + m[0].length + 95);
+      const before = primaryClause.slice(Math.max(0, m.index - 65), m.index);
       if (NON_BATTERY_COUNT_FOLLOW_RE.test(after) || NON_BATTERY_COUNT_PRECEDE_RE.test(before)) continue;
+      // When a bare `N Stück` follows an already-stated Wh/kWh capacity and immediately precedes a capitalized
+      // German noun that is NOT a battery/storage noun (e.g. "1024Wh, 2 Stück Tragetasche"), do not multiply storage.
+      const isBarePieceCount = !/er[-\s]*(?:set|pack|paket|bundle|packung)/i.test(m[0]) && !m[0].trim().startsWith('(');
+      const capacityAlreadyPrecedes = /\d\s*(?:kwh|wh|ah)\b/i.test(before);
+      if (
+        isBarePieceCount &&
+        capacityAlreadyPrecedes &&
+        NON_STORAGE_IMMEDIATE_NOUN_RE.test(after) &&
+        !STORAGE_COUNT_TARGET_NOUN_RE.test(after)
+      ) {
+        continue;
+      }
       const n = Number(m[1]);
       if (Number.isInteger(n) && n >= 2 && n <= 16) return n;
     }

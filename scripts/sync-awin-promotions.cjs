@@ -72,12 +72,16 @@ const NEGATIVE_POSTFIX_EXCLUSION_RE =
 const NEGATIVE_NO_DISCOUNT_ON_RE =
   /(?:^|[\n.;!|])\s*(?:auf|f[üu]r)\s+[^\n.;!|:]{2,160}?\s+(?:gibt\s+es\s+keine[nr]?|kein(?:e[nr]?)?)\s+(?:rabatt\w*|nachlass|gutschein\w*|abzug|preisvorteil)/gi;
 const POSITIVE_SPEND_CLAUSE_SPLIT_RE =
-  /(?:[,|]|\s[-–—]\s)\s*(?=(?:g[üu]ltig\b|einl[öo]sbar\b|anwendbar\b|nur\s+(?:g[üu]ltig|ab|bei)\b|erst\s+ab\b|mindest(?:bestell|einkaufs|umsatz|waren)\w*|mbw\b|bestellwert\b|warenkorb(?:wert)?\b|einkaufswert\b|warenwert\b|min(?:imum)?\s*(?:spend|order|basket|purchase)\b|(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?(?:\d|mindest|bestell|waren|einkaufs|mbw)))/gi;
+  /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:g[üu]ltig\b|einl[öo]sbar\b|anwendbar\b|nur\s+(?:g[üu]ltig|ab|bei)\b|erst\s+ab\b|mindest(?:bestell|einkaufs|umsatz|waren)\w*|mbw\b|bestellwert\b|warenkorb(?:wert)?\b|einkaufswert\b|warenwert\b|min(?:imum)?\s*(?:spend|order|basket|purchase)\b|(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?(?:\d|mindest|bestell|waren|einkaufs|mbw)))/gi;
+const NEGATIVE_PREFIX_CLAUSE_SPLIT_RE =
+  /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)\b|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)\b|ausgenommen\b|ausgeschlossen\b|au[ßs]er\b|excludes?\b|except(?:\s+for)?\b|excluding\b|not\s+valid\s+(?:on|for)\b))/gi;
+const POSITIVE_SPEND_TRAILING_COMMA_SPLIT_RE =
+  /((?:\b(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?(?:[^\n,;]|(?<=\d),(?=\d)){1,80}?(?:€|(?<![A-Za-zÄÖÜäöüß])(?:EUR|Euro|CHF|GBP|USD|PLN)(?![A-Za-zÄÖÜäöüß])|£|\$|mindest\w*|mbw\b|bestellwert\b|warenkorb\w*|warenwert\b|einkaufswert\b)|\b(?:mindest\w*|mbw|bestellwert|warenkorb\w*|warenwert|einkaufswert)\b(?:[^\n,;]|(?<=\d),(?=\d)){1,60}?\d(?:[^\n,;]|(?<=\d),(?=\d)){0,25}))\s*(?:,(?!\d)|\|)\s*/gi;
+const NON_DE_ONLY_MARKET_RE =
+  /\b(?:(?:(?:nur|g[üu]ltig\s+nur|gilt\s+nur|exklusiv|ausschlie[ßs]lich)\s+(?:in|f[üu]r)|only\s+(?:valid\s+)?(?:in|for)|valid\s+only\s+(?:in|for))\s+(?:(?:kunden|bestellungen|lieferungen)\s+(?:in|aus|nach)\s+)?(?:(?:der|die|das)\s+)?(?:schweiz|switzerland|[öo]sterreich|austria|uk|united\s+kingdom|gro[ßs]britannien|polen|poland|usa|united\s+states|\bch\b|\bat\b|\bgb\b)|(?:nur|g[üu]ltig\s+nur|gilt\s+nur)\s+auf\s+[\w.-]+\.(?:ch|at|co\.uk)\b)(?![^\n.;!]{0,50}\b(?:deutschland|germany|dach|de)\b)/i;
 
-function inferMinSpend(...parts) {
-  // Join distinct fields with '\n' and split comma-separated positive spend clauses so a negative
-  // exclusion in `description` or earlier in the same line never swallows a positive minimum spend.
-  const raw = parts
+function segmentCommercialClauses(...parts) {
+  return parts
     .filter((p) => p !== null && p !== undefined && String(p).trim() !== '')
     .map(String)
     .join('\n')
@@ -88,29 +92,63 @@ function inferMinSpend(...parts) {
     .replace(/\bexkl\./gi, 'exkl')
     .replace(/\bca\./gi, 'ca')
     .replace(/\bnr\./gi, 'nr')
-    .replace(POSITIVE_SPEND_CLAUSE_SPLIT_RE, '\n');
-  const s = raw
+    .replace(POSITIVE_SPEND_CLAUSE_SPLIT_RE, '\n')
+    .replace(NEGATIVE_PREFIX_CLAUSE_SPLIT_RE, '\n')
+    .replace(POSITIVE_SPEND_TRAILING_COMMA_SPLIT_RE, '$1\n')
+    .replace(/(?<!\d)\s+[-–—]\s+(?!\d)/g, '\n');
+}
+
+function stripNegativeSpendClauses(...parts) {
+  return segmentCommercialClauses(...parts)
     .replace(NEGATIVE_PREFIX_EXCLUSION_RE, ' ')
     .replace(NEGATIVE_POSTFIX_EXCLUSION_RE, ' ')
     .replace(NEGATIVE_NO_DISCOUNT_ON_RE, ' ');
+}
+
+function extractEurAndForeignMinSpend(...parts) {
+  const s = stripNegativeSpendClauses(...parts);
+  const numEnd = '(?!\\d|[.,]\\d)';
   const eurPatterns = [
-    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}(?![\\d.,])\\s*${CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`, 'i'),
-    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${AMT_TOKEN}(?![\\d.,])(?!\\s*${FOREIGN_CUR_TOKEN})\\s*${CUR_TOKEN}?`, 'i'),
-    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${CUR_TOKEN}?\\s*${AMT_TOKEN}(?![\\d.,])(?!\\s*${FOREIGN_CUR_TOKEN})\\s*${CUR_TOKEN}?`, 'i'),
+    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}${numEnd}\\s*${CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`, 'i'),
+    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${AMT_TOKEN}${numEnd}(?!\\s*${FOREIGN_CUR_TOKEN})\\s*${CUR_TOKEN}?`, 'i'),
+    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${CUR_TOKEN}?\\s*${AMT_TOKEN}${numEnd}(?!\\s*${FOREIGN_CUR_TOKEN})\\s*${CUR_TOKEN}?`, 'i'),
   ];
   const foreignPatterns = [
-    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}(?![\\d.,])\\s*${FOREIGN_CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`, 'i'),
-    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${AMT_TOKEN}(?![\\d.,])\\s*${FOREIGN_CUR_TOKEN}`, 'i'),
-    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${FOREIGN_CUR_TOKEN}?\\s*${AMT_TOKEN}(?![\\d.,])\\s*${FOREIGN_CUR_TOKEN}?`, 'i'),
+    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}${numEnd}\\s*(${FOREIGN_CUR_TOKEN})(?:\\s*${SPEND_NOUN})?`, 'i'),
+    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${AMT_TOKEN}${numEnd}\\s*(${FOREIGN_CUR_TOKEN})`, 'i'),
+    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*(${FOREIGN_CUR_TOKEN})?\\s*${AMT_TOKEN}${numEnd}\\s*(${FOREIGN_CUR_TOKEN})?`, 'i'),
   ];
-  for (const re of [...eurPatterns, ...foreignPatterns]) {
+  let eurMin = null;
+  for (const re of eurPatterns) {
     const m = s.match(re);
     if (m) {
       const val = parseGermanAmount(m[1]);
-      if (Number.isFinite(val) && val > 0) return val;
+      if (Number.isFinite(val) && val > 0 && val <= 50000) {
+        eurMin = val;
+        break;
+      }
     }
   }
-  return null;
+  let foreignMin = null;
+  for (const re of foreignPatterns) {
+    const m = s.match(re);
+    if (m) {
+      const amtRaw = m.length === 4 ? m[2] : m[1];
+      const curToken = m.length === 4 ? (m[1] || m[3] || '') : (m[2] || '');
+      if (!curToken) continue;
+      const val = parseGermanAmount(amtRaw);
+      if (Number.isFinite(val) && val > 0 && val <= 50000) {
+        foreignMin = val;
+        break;
+      }
+    }
+  }
+  return { eurMin, foreignMin };
+}
+
+function inferMinSpend(...parts) {
+  const { eurMin, foreignMin } = extractEurAndForeignMinSpend(...parts);
+  return eurMin != null ? eurMin : foreignMin;
 }
 
 function inferDiscount(...parts) {
@@ -186,11 +224,20 @@ function inferDiscount(...parts) {
   return { type: null, value: null };
 }
 
+const MAX_STORED_PROMO_TEXT_CHARS = 32000;
+
+function boundPromoTextPreservingTail(s) {
+  if (s.length <= MAX_STORED_PROMO_TEXT_CHARS) return s;
+  return `${s.slice(0, MAX_STORED_PROMO_TEXT_CHARS - 4001)}\n${s.slice(-4000)}`;
+}
+
 function cleanTerms(rawTerms) {
   if (!rawTerms) return null;
   const s = String(rawTerms).trim();
   if (s.length < 3 || /^[-x.]+$/i.test(s)) return null;
-  return s.slice(0, 2000);
+  // Retain complete machine-readable commercial terms (up to 32 KB, preserving tail clauses if longer)
+  // so newsletter gates, multi-buy conditions, exclusions, and savings caps past 2,000 chars are never lost.
+  return boundPromoTextPreservingTail(s);
 }
 
 function parseValidTimestamp(rawTs) {
@@ -222,8 +269,8 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   const terms = cleanTerms(repairedRawTerms);
   const fullText = [title, repairedDesc || ''].filter(Boolean).join('\n');
   const inferred = inferDiscount(fullText);
-  // Inspect the complete, pre-truncation repaired terms so restrictions past character 2,000 are never lost.
-  const inferredMinSpend = inferMinSpend(title, repairedDesc, repairedRawTerms);
+  const { eurMin, foreignMin } = extractEurAndForeignMinSpend(title, repairedDesc, repairedRawTerms);
+  const inferredMinSpend = eurMin != null ? eurMin : foreignMin;
   const startsAt = parsedStart.iso;
   const endsAt = parsedEnd.iso;
   const isExpired = endsAt ? Date.parse(endsAt) < Date.parse(nowIso) : false;
@@ -263,11 +310,18 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   else if (/(?<![A-Za-zÄÖÜäöüß])PLN(?![A-Za-zÄÖÜäöüß])/i.test(combinedCurrencyText)) detectedForeignCur = 'PLN';
 
   const hasExplicitEurText = /(?:€|(?<![A-Za-zÄÖÜäöüß])(?:EUR|Euro)(?![A-Za-zÄÖÜäöüß]))/i.test(combinedCurrencyText);
+  const hasNonDeMarketLock = NON_DE_ONLY_MARKET_RE.test(combinedCurrencyText);
+  const hasUnpairedForeignMinSpend = foreignMin != null && eurMin == null;
   if (!currency) {
-    currency = detectedForeignCur || 'EUR';
-  } else if (currency === 'EUR' && detectedForeignCur && !hasExplicitEurText) {
-    // Reject mislabelled EUR rows whose actual monetary text is in a foreign currency (e.g. "ab150CHF", "£20 off", or after char 2,000).
-    currency = detectedForeignCur;
+    currency = detectedForeignCur || (hasNonDeMarketLock ? 'NON_DE' : 'EUR');
+  } else if (
+    currency === 'EUR' &&
+    ((detectedForeignCur && (!hasExplicitEurText || hasUnpairedForeignMinSpend || hasNonDeMarketLock)) ||
+      (!detectedForeignCur && hasNonDeMarketLock))
+  ) {
+    // Reject mislabelled EUR rows whose actual monetary text or eligibility is foreign-only
+    // (e.g. "10 € Rabatt" + "Nur für die Schweiz ab150CHF", "ab150CHF", or "Nur gültig in Österreich").
+    currency = detectedForeignCur || 'NON_DE';
   }
 
   if (currency !== 'EUR' && discountType === 'fixed') {
@@ -281,7 +335,7 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     advertiser_name: advertiserName,
     code,
     title,
-    description: repairedDesc ? repairedDesc.slice(0, 2000) : null,
+    description: repairedDesc ? boundPromoTextPreservingTail(repairedDesc.trim()) : null,
     discount_type: discountType,
     discount_value: discountValue,
     min_spend: minSpend,
@@ -518,15 +572,16 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
     const total = hasExplicitTotal ? Number(rawTotal) : NaN;
     if (Number.isFinite(total) && total >= 0) {
       observedTotals.add(total);
-      if (observedTotals.size > 1 || invalidPaginationSeen) {
+      if (observedTotals.size > 1) {
+        // Conflicting totals permanently disable retirement while continuing to fetch remaining pages for upserts.
+        invalidPaginationSeen = true;
         complete = false;
+      }
+      if (!invalidPaginationSeen && seenPromoIds.size >= total) {
+        complete = !hasDuplicateIds && all.length === total;
         break;
       }
-      if (seenPromoIds.size >= total) {
-        complete = !hasDuplicateIds && !invalidPaginationSeen && all.length === total;
-        break;
-      }
-      if (list.length === 0 || all.length >= total) {
+      if (list.length === 0 || list.length < 200 || (!invalidPaginationSeen && all.length >= total)) {
         complete = false;
         break;
       }

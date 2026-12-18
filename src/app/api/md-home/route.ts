@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { queryDeals } from '@/lib/db/deals.repo';
-import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
+import * as programmesRepo from '@/lib/db/programmes.repo';
 import { supabaseConfigured } from '@/lib/db/supabase';
 import { isJunkOffer, rankDealsByYield } from '@/lib/utils/deal-yield';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
@@ -12,6 +12,22 @@ export const dynamic = 'force-dynamic';
 export async function GET(req: Request) {
   const base = siteUrl();
   let dealQueryFailed = false;
+  let kpiQueryFailed = false;
+  const loadKpis = async () => {
+    if (typeof programmesRepo.getJoinedProgrammeKpisResult === 'function') {
+      const res = await programmesRepo.getJoinedProgrammeKpisResult().catch(() => ({
+        kpis: new Map(),
+        ok: false,
+      }));
+      if (!res.ok) kpiQueryFailed = true;
+      return res.kpis;
+    }
+    return programmesRepo.getJoinedProgrammeKpis().catch(() => {
+      kpiQueryFailed = true;
+      return new Map();
+    });
+  };
+
   const [highTicket, topDiscount, kpis] = await Promise.all([
     queryDeals({ country: 'DE', minPrice: 40, sort: 'price-desc', limit: 60, excludeHomepageHidden: true }).catch(() => {
       dealQueryFailed = true;
@@ -21,9 +37,9 @@ export async function GET(req: Request) {
       dealQueryFailed = true;
       return [];
     }),
-    getJoinedProgrammeKpis().catch(() => new Map()),
+    loadKpis(),
   ]);
-  if (supabaseConfigured() && dealQueryFailed) {
+  if (supabaseConfigured() && (dealQueryFailed || kpiQueryFailed)) {
     return new NextResponse('# Service temporarily unavailable\n', {
       status: 503,
       headers: {

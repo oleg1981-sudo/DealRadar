@@ -1,7 +1,6 @@
 import type { MerchantPromotion } from '@/lib/db/promotions.repo';
 import {
-  EUR_CURRENCY_MARKER_RE,
-  FOREIGN_CURRENCY_MARKER_RE,
+  isForeignRestrictedEurPromo,
   MULTI_BUY_BUNDLE_RE,
   NEW_CUSTOMER_ONLY_RE,
 } from '@/lib/offers/resolve-verified-offer';
@@ -24,7 +23,7 @@ export function isShopperOfferPromotion(p: MerchantPromotion): boolean {
   if (isPublisherInternalNotice(p)) return false;
 
   const fullText = [p.title, p.description || '', p.terms || ''].filter(Boolean).join('\n');
-  if (FOREIGN_CURRENCY_MARKER_RE.test(fullText) && !EUR_CURRENCY_MARKER_RE.test(fullText)) {
+  if (isForeignRestrictedEurPromo(p, fullText)) {
     return false;
   }
   // Apply shared newsletter / new-customer / multi-buy exclusions to BOTH coded and codeless promotions

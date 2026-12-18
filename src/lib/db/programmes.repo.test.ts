@@ -33,7 +33,7 @@ vi.mock('@supabase/supabase-js', () => ({
   })),
 }));
 
-import { getJoinedProgrammeKpis, resetProgrammeKpisCache } from './programmes.repo';
+import { getJoinedProgrammeKpis, getJoinedProgrammeKpisResult, resetProgrammeKpisCache } from './programmes.repo';
 
 const origUrl = process.env.SUPABASE_URL;
 const origKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -114,10 +114,13 @@ describe('programmes.repo', () => {
     expect(h.fromCalls).toBe(1);
   });
 
-  it('returns empty Map gracefully on query error when cache is cold', async () => {
+  it('returns empty Map gracefully on query error when cache is cold and reports ok: false via getJoinedProgrammeKpisResult', async () => {
     process.env.SUPABASE_URL = 'supa.example.co';
     process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
     h.error = { message: 'timeout' };
+    const statusRes = await getJoinedProgrammeKpisResult();
+    expect(statusRes.ok).toBe(false);
+    expect(statusRes.kpis.size).toBe(0);
     const map = await getJoinedProgrammeKpis();
     expect(map.size).toBe(0);
   });

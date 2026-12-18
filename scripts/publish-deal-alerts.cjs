@@ -178,6 +178,7 @@ function buildLegacyWhatsappKeyMigrationMap(channels) {
         channels?.waToken,
         process.env.WHATSAPP_ACCESS_TOKEN,
         ...(Array.isArray(channels?.legacyWaTokens) ? channels.legacyWaTokens : []),
+        ...(Array.isArray(channels?.previousBroadcastKeySalts) ? channels.previousBroadcastKeySalts : []),
         channels?.broadcastKeySalt,
         process.env.BROADCAST_KEY_SALT,
         channels?.serviceRoleKey,
@@ -195,6 +196,9 @@ function buildLegacyWhatsappKeyMigrationMap(channels) {
     for (const legacySalt of candidateLegacySalts) {
       const legacyDigest = crypto.createHmac('sha256', legacySalt).update(clean).digest('hex').slice(0, 16);
       map.set(`whatsapp:h_${legacyDigest}`.toLowerCase(), v2Key);
+      // Also map `whatsapp:v2_<prevSaltDigest>` -> `v2Key` so introducing or rotating `BROADCAST_KEY_SALT`
+      // after `SUPABASE_SERVICE_ROLE_KEY`-salted v2 checkpoints exist migrates without replaying alerts.
+      map.set(`whatsapp:v2_${legacyDigest}`.toLowerCase(), v2Key);
     }
   }
   return map;
@@ -204,7 +208,16 @@ function sanitizeDestinationKey(rawKey, channels, legacyMap = null) {
   const s = String(rawKey || '').trim();
   if (!s.startsWith('whatsapp:')) return s;
   const rest = s.slice('whatsapp:'.length);
-  if (/^v2_[0-9a-f]{16}$/i.test(rest)) return `whatsapp:${rest.toLowerCase()}`;
+  if (/^v2_[0-9a-f]{16}$/i.test(rest)) {
+    const lower = `whatsapp:${rest.toLowerCase()}`;
+    const lookup = legacyMap || buildLegacyWhatsappKeyMigrationMap(channels);
+    if (lookup.has(lower)) return lookup.get(lower);
+    const recipients = Array.isArray(channels?.waRecipients) ? channels.waRecipients : [];
+    if (recipients.length === 1) {
+      return whatsappDestinationKey(recipients[0], channels);
+    }
+    return lower;
+  }
   if (/^h_[0-9a-f]{16}$/i.test(rest)) {
     const lookup = legacyMap || buildLegacyWhatsappKeyMigrationMap(channels);
     const lower = `whatsapp:${rest.toLowerCase()}`;
@@ -217,6 +230,17 @@ function sanitizeDestinationKey(rawKey, channels, legacyMap = null) {
     return lower;
   }
   return whatsappDestinationKey(rest, channels);
+}
+
+function applyMonotonicCheckpoint(existingMeta, incomingMeta) {
+  if (!incomingMeta || typeof incomingMeta !== 'object') return existingMeta;
+  if (!existingMeta || typeof existingMeta !== 'object') return incomingMeta;
+  const oldRev = Number.isInteger(existingMeta.revision) ? existingMeta.revision : Number(existingMeta.revision);
+  const newRev = Number.isInteger(incomingMeta.revision) ? incomingMeta.revision : Number(incomingMeta.revision);
+  if (Number.isFinite(oldRev) && oldRev > 0 && (!Number.isFinite(newRev) || newRev < oldRev)) {
+    return existingMeta;
+  }
+  return incomingMeta;
 }
 
 function configuredDestinationKeys(channels) {
@@ -392,14 +416,18 @@ async function runBroadcastCycle({
   const checkpointTimeoutMs =
     Number(channels?.checkpointTimeoutMs) > 0 ? Number(channels.checkpointTimeoutMs) : DEFAULT_DESTINATION_TIMEOUT_MS;
 
+  let nextRevision = Math.max(0, Math.floor(Number(prevMeta?.revision) || 0));
+
   const persistWithTimeout = (snap, count) => {
+    const ctrl = new AbortController();
     let timer = null;
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
+        ctrl.abort();
         reject(new Error(`checkpoint persistence timed out after ${checkpointTimeoutMs}ms`));
       }, checkpointTimeoutMs);
     });
-    return Promise.race([Promise.resolve().then(() => persistProgressFn(snap, count)), timeoutPromise]).finally(() => {
+    return Promise.race([Promise.resolve().then(() => persistProgressFn(snap, count, ctrl.signal)), timeoutPromise]).finally(() => {
       if (timer) clearTimeout(timer);
     });
   };
@@ -450,15 +478,23 @@ async function runBroadcastCycle({
     }
   }
 
-  // Reconcile any multi-recipient unrecognized legacy `whatsapp:h_<16hex>` records:
+  // Reconcile any multi-recipient unrecognized legacy `whatsapp:h_<16hex>` or rotated-salt `whatsapp:v2_<16hex>` records:
   // - If `pid` was already fully completed (`prevIds.includes(pid)`), mark current `whatsapp:v2_*` recipients completed.
-  // - Otherwise isolate ambiguous partial `whatsapp:v2_*` targets in `abandoned` so no already-messaged recipient is double-sent.
+  // - Otherwise isolate ambiguous partial WhatsApp targets in `abandoned` so no already-messaged recipient is double-sent.
   const activeWaDestKeys = activeDestKeys.filter((k) => k.startsWith('whatsapp:v2_'));
+  const activeWaSet = new Set(activeWaDestKeys);
   if (activeWaDestKeys.length > 0) {
     for (const [pid, list] of Object.entries(byChannel)) {
       const hasUnmigratedLegacyHash = list.some((k) => /^whatsapp:h_[0-9a-f]{16}$/i.test(k));
-      if (!hasUnmigratedLegacyHash) continue;
-      const filtered = list.filter((k) => !/^whatsapp:h_[0-9a-f]{16}$/i.test(k));
+      const storedWaV2 = list.filter((k) => /^whatsapp:v2_[0-9a-f]{16}$/i.test(k));
+      const hasUnrecognizedRotatedSaltSet =
+        storedWaV2.length > 0 && !storedWaV2.some((k) => activeWaSet.has(k));
+      if (!hasUnmigratedLegacyHash && !hasUnrecognizedRotatedSaltSet) continue;
+      const filtered = list.filter((k) => {
+        if (/^whatsapp:h_[0-9a-f]{16}$/i.test(k)) return false;
+        if (hasUnrecognizedRotatedSaltSet && /^whatsapp:v2_[0-9a-f]{16}$/i.test(k)) return false;
+        return true;
+      });
       sanitizedLegacyKeys = true;
       if (prevIds.includes(pid)) {
         byChannel[pid] = [...new Set([...filtered, ...activeWaDestKeys])];
@@ -471,6 +507,7 @@ async function runBroadcastCycle({
 
   if (activeDestKeys.length === 0) {
     const disabledSnapshot = {
+      revision: ++nextRevision,
       ids: prevIds.slice(-200),
       byChannel,
       attempts,
@@ -551,6 +588,7 @@ async function runBroadcastCycle({
       if (abandoned[k]?.length) trimmedAbandoned[k] = abandoned[k];
     }
     return {
+      revision: ++nextRevision,
       ids: trimmedIds,
       byChannel: trimmedByChannel,
       attempts: trimmedAttempts,
@@ -668,22 +706,83 @@ async function runBroadcastCycle({
   };
 }
 
-async function main() {
-  loadEnvLocal();
-  const tgToken = process.env.TELEGRAM_BOT_TOKEN || '';
-  const tgChat = process.env.TELEGRAM_CHAT_ID || '';
-  const discordUrl = process.env.DISCORD_WEBHOOK_URL || '';
-  const waToken = process.env.WHATSAPP_ACCESS_TOKEN || '';
-  const waPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
-  const waRecipients = parseRecipientList(process.env.WHATSAPP_RECIPIENT_LIST || '');
-  const distributionWebhookUrl = process.env.DISTRIBUTION_WEBHOOK_URL || '';
-  const supaUrl = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
-  const srk = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-  const siteBase = (process.env.NEXT_PUBLIC_SITE_URL || 'https://dealradar.me').replace(/\/+$/, '');
+async function main(opts = {}) {
+  if (!opts.skipEnvLoad) loadEnvLocal();
+  const env = opts.env || process.env;
+  const fetchFn = opts.fetchImpl || fetch;
+  const tgToken = env.TELEGRAM_BOT_TOKEN || '';
+  const tgChat = env.TELEGRAM_CHAT_ID || '';
+  const discordUrl = env.DISCORD_WEBHOOK_URL || '';
+  const waToken = env.WHATSAPP_ACCESS_TOKEN || '';
+  const waPhoneId = env.WHATSAPP_PHONE_NUMBER_ID || '';
+  const waRecipients = parseRecipientList(env.WHATSAPP_RECIPIENT_LIST || '');
+  const distributionWebhookUrl = env.DISTRIBUTION_WEBHOOK_URL || '';
+  const supaUrl = (env.SUPABASE_URL || '').replace(/\/+$/, '');
+  const srk = env.SUPABASE_SERVICE_ROLE_KEY || '';
+  const siteBase = (env.NEXT_PUBLIC_SITE_URL || 'https://dealradar.me').replace(/\/+$/, '');
+
+  const channels = {
+    tgToken,
+    tgChat,
+    discordUrl,
+    waToken,
+    waPhoneId,
+    waRecipients,
+    broadcastKeySalt: env.BROADCAST_KEY_SALT || '',
+    serviceRoleKey: srk,
+    distributionWebhookUrl,
+  };
+
+  const headers = srk ? { apikey: srk, Authorization: `Bearer ${srk}` } : null;
+  const persistProgressFn = async (metaSnapshot, completedCount, signal) => {
+    if (signal?.aborted) {
+      throw new Error('checkpoint persistence aborted before send');
+    }
+    const saveRes = await fetchFn(`${supaUrl}/rest/v1/ops_metrics?on_conflict=key`, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
+      signal,
+      body: JSON.stringify([
+        {
+          key: 'published_alert_ids',
+          value: completedCount,
+          recorded_at: new Date().toISOString(),
+          meta: metaSnapshot,
+        },
+      ]),
+    });
+    if (signal?.aborted) {
+      throw new Error('checkpoint persistence aborted after send');
+    }
+    if (!saveRes.ok) {
+      throw new Error(`Failed to persist published_alert_ids: HTTP ${saveRes.status} ${await saveRes.text()}`);
+    }
+  };
 
   const tgReady = Boolean(tgToken && tgChat);
   const waReady = Boolean(waToken && waPhoneId && waRecipients.length > 0);
   if (!tgReady && !discordUrl && !waReady && !distributionWebhookUrl) {
+    // Even when delivery channels are disabled, sanitize any legacy plaintext destination identifiers in storage.
+    if (supaUrl && srk) {
+      const sentRes = await fetchFn(`${supaUrl}/rest/v1/ops_metrics?key=eq.published_alert_ids&select=meta`, { headers });
+      if (!sentRes.ok) {
+        throw new Error(`Failed to read published_alert_ids history: HTTP ${sentRes.status} ${await sentRes.text()}`);
+      }
+      const sentJson = await sentRes.json();
+      const prevMeta = sentJson?.[0]?.meta && typeof sentJson[0].meta === 'object' ? sentJson[0].meta : null;
+      if (prevMeta) {
+        await runBroadcastCycle({
+          deals: [],
+          promos: [],
+          prevMeta,
+          channels,
+          siteBase,
+          now: new Date(),
+          fetchImpl: fetchFn,
+          persistProgressFn,
+        });
+      }
+    }
     console.log('[publish-alerts] No broadcast channel credentials configured (Telegram/Discord/WhatsApp/Webhook) — clean no-op.');
     return;
   }
@@ -691,10 +790,9 @@ async function main() {
     throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required when broadcast channels are configured.');
   }
 
-  const headers = { apikey: srk, Authorization: `Bearer ${srk}` };
   const [dealsRes, sentRes] = await Promise.all([
-    fetch(`${supaUrl}/rest/v1/deals?country=eq.DE&hidden=eq.false&sale_price=gte.80&order=last_updated.desc&limit=100`, { headers }),
-    fetch(`${supaUrl}/rest/v1/ops_metrics?key=eq.published_alert_ids&select=meta`, { headers }),
+    fetchFn(`${supaUrl}/rest/v1/deals?country=eq.DE&hidden=eq.false&sale_price=gte.80&order=last_updated.desc&limit=100`, { headers }),
+    fetchFn(`${supaUrl}/rest/v1/ops_metrics?key=eq.published_alert_ids&select=meta`, { headers }),
   ]);
   if (!dealsRes.ok) {
     throw new Error(`Failed to read candidate deals: HTTP ${dealsRes.status} ${await dealsRes.text()}`);
@@ -705,7 +803,7 @@ async function main() {
 
   const promos = [];
   for (let from = 0; ; from += 900) {
-    const promosRes = await fetch(
+    const promosRes = await fetchFn(
       `${supaUrl}/rest/v1/merchant_promotions?status=in.(active,revoked)&select=promotion_id,advertiser_id,code,title,description,terms,discount_type,discount_value,min_spend,currency,starts_at,ends_at,status&order=promotion_id.asc`,
       { headers: { ...headers, Range: `${from}-${from + 899}` } },
     );
@@ -721,36 +819,6 @@ async function main() {
   const sentJson = await sentRes.json();
   const prevMeta = sentJson?.[0]?.meta && typeof sentJson[0].meta === 'object' ? sentJson[0].meta : { ids: [] };
 
-  const channels = {
-    tgToken,
-    tgChat,
-    discordUrl,
-    waToken,
-    waPhoneId,
-    waRecipients,
-    broadcastKeySalt: process.env.BROADCAST_KEY_SALT || '',
-    serviceRoleKey: srk,
-    distributionWebhookUrl,
-  };
-
-  const persistProgressFn = async (metaSnapshot, completedCount) => {
-    const saveRes = await fetch(`${supaUrl}/rest/v1/ops_metrics?on_conflict=key`, {
-      method: 'POST',
-      headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify([
-        {
-          key: 'published_alert_ids',
-          value: completedCount,
-          recorded_at: new Date().toISOString(),
-          meta: metaSnapshot,
-        },
-      ]),
-    });
-    if (!saveRes.ok) {
-      throw new Error(`Failed to persist published_alert_ids: HTTP ${saveRes.status} ${await saveRes.text()}`);
-    }
-  };
-
   const cycle = await runBroadcastCycle({
     deals,
     promos,
@@ -758,7 +826,7 @@ async function main() {
     channels,
     siteBase,
     now: new Date(),
-    fetchImpl: fetch,
+    fetchImpl: fetchFn,
     persistProgressFn,
   });
 
@@ -785,10 +853,12 @@ module.exports = {
   MAX_CHANNEL_ATTEMPTS,
   parseRecipientList,
   whatsappDestinationKey,
+  applyMonotonicCheckpoint,
   selectPublishableDeals,
   formatAlertMessage,
   configuredDestinationKeys,
   broadcastItem,
   broadcastItemDetailed,
   runBroadcastCycle,
+  main,
 };

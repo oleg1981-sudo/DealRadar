@@ -94,6 +94,8 @@ describe('supabase/schema.sql sitemap & migration safety invariants', () => {
     expect(counts.get('sitemap_deals')).toBe(1);
     expect(counts.get('purge_stale_orphan_deals')).toBe(1);
     expect(counts.get('purge_orphan_price_history')).toBe(1);
+    expect(counts.get('ops_metrics_guard_monotonic_revision')).toBe(1);
+    expect(counts.get('trigger_ops_metrics_monotonic_revision')).toBe(1);
   });
 
   it('upgrades sitemap_deals with PostgreSQL-safe MHD regex (no \\b/\\s), guarded make_date, KPI join, SKU dedupe, and 150/merchant cap', () => {

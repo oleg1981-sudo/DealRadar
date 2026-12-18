@@ -62,13 +62,16 @@ const {
 const {
   selectPublishableDeals,
   configuredDestinationKeys,
+  applyMonotonicCheckpoint,
   runBroadcastCycle,
+  main: runPublishDealAlertsMain,
 } = req('../../../scripts/publish-deal-alerts.cjs');
 const { acceptInvitations, evaluateInvitation } = req('../../../scripts/awin-programmes-sync.cjs');
 const {
   finiteOrNull,
   normalizeAwinTransaction,
   summarizeLedger,
+  resolveProgrammeEpcAssessment,
   resolveProgrammeEpcEur,
   upsertTransactionsResilient,
 } = req('../../../scripts/awin-reconcile.cjs');
@@ -2412,5 +2415,737 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     expect(afterExpiry.effective_price).toBe(100);
     expect(afterExpiry.voucher_code).toBeNull();
     expect(afterExpiry.go_url).toBe('https://dealradar.me/go/shark-detect-pro?c=web');
+  });
+
+  it('enforces foreign-restricted EUR rejection, unified min-spend vs exclusion clause tokenization, >2KB commercial terms retention, attached-ISO SKU masking, and sub-€80 revoked-voucher rehiding', async () => {
+    const coffee100 = makeDeal({
+      productId: 'awin:DE:adv19810:cm-100',
+      productName: 'Philips Senseo Kaffeemaschine',
+      salePrice: 100,
+      originalPrice: 100,
+      discountPercent: 0,
+      currency: 'EUR',
+      hidden: false,
+    });
+    const coffee200 = makeDeal({
+      ...coffee100,
+      productId: 'awin:DE:adv19810:cm-200',
+      salePrice: 200,
+      originalPrice: 200,
+    });
+    const coffee260 = makeDeal({
+      ...coffee100,
+      productId: 'awin:DE:adv19810:cm-260',
+      salePrice: 260,
+      originalPrice: 260,
+    });
+
+    // 1. Euro-denominated discount text paired with a Swiss-only minimum spend ("Nur für die Schweiz ab150CHF")
+    // is rejected across ingestion, voucher hub, TypeScript/CommonJS matchers, and effective-price resolution,
+    // while legitimate parallel German + Swiss thresholds remain eligible at/above the EUR minimum.
+    const chfLockedNorm = normalizePromotion({
+      id: 'swiss-eur-mix',
+      advertiserId: '19810',
+      currency: 'EUR',
+      voucherCode: 'CH10',
+      title: '10 € Rabatt',
+      terms: 'Nur für die Schweiz ab150CHF',
+    });
+    expect(chfLockedNorm?.code).toBe('CH10');
+    expect(chfLockedNorm?.currency).toBe('CHF');
+    expect(chfLockedNorm?.min_spend).toBe(150);
+    expect(chfLockedNorm?.discount_value).toBeNull();
+
+    const persistedChfLockedPromo = makePromo({
+      promotionId: 'swiss-eur-mix-db',
+      advertiserId: '19810',
+      code: 'CH10',
+      title: '10 € Rabatt',
+      terms: 'Nur für die Schweiz ab150CHF',
+      discountType: 'fixed',
+      discountValue: 10,
+      minSpend: 150,
+      currency: 'EUR',
+      status: 'active',
+    });
+    expect(
+      partitionMerchantVoucherPromotions([persistedChfLockedPromo], Date.parse('2026-12-18T12:00:00Z')).active,
+    ).toHaveLength(0);
+    expect(isPromotionApplicableToDeal(coffee200, persistedChfLockedPromo)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(coffee200, persistedChfLockedPromo)).toBe(false);
+    expect(
+      resolveVerifiedOffer({
+        deal: coffee200,
+        promotions: [persistedChfLockedPromo],
+        baseUrl: 'https://dealradar.me',
+      }).effectivePrice,
+    ).toBe(200);
+
+    const parallelDachPromo = makePromo({
+      promotionId: 'parallel-dach',
+      advertiserId: '19810',
+      code: 'DACH10',
+      title: '10% Rabatt',
+      terms: 'Schweiz: ab 50 CHF. Deutschland: ab 150 EUR',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+      currency: 'EUR',
+      status: 'active',
+    });
+    expect(
+      resolveVerifiedOffer({ deal: coffee100, promotions: [parallelDachPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(100);
+    expect(
+      resolveVerifiedOffer({ deal: coffee200, promotions: [parallelDachPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(180);
+
+    // 2. Unified clause segmentation keeps minimum-spend extraction and exclusion matching consistent end-to-end
+    const giftcardExclThenMin = makePromo({
+      promotionId: 'excl-then-min',
+      advertiserId: '19810',
+      code: 'COFFEE10',
+      title: '10% Rabatt',
+      terms: 'Ausgenommen Geschenkkarten, ab150€',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+    });
+    expect(isPromotionApplicableToDeal(coffee100, giftcardExclThenMin)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(coffee100, giftcardExclThenMin)).toBe(false);
+    expect(isPromotionApplicableToDeal(coffee200, giftcardExclThenMin)).toBe(true);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(coffee200, giftcardExclThenMin)).toBe(true);
+    expect(
+      resolveVerifiedOffer({ deal: coffee200, promotions: [giftcardExclThenMin], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(180);
+
+    const minThenUpperCapExcl = makePromo({
+      promotionId: 'min-then-cap-excl',
+      advertiserId: '19810',
+      code: 'WINDOW10',
+      title: '10% Rabatt',
+      terms: 'ab150€, Produkte ab250€ sind ausgeschlossen',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+    });
+    expect(inferMinSpend('ab150€, Produkte ab250€ sind ausgeschlossen')).toBe(150);
+    expect(
+      resolveVerifiedOffer({ deal: coffee100, promotions: [minThenUpperCapExcl], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(100);
+    expect(
+      resolveVerifiedOffer({ deal: coffee200, promotions: [minThenUpperCapExcl], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(180);
+    expect(
+      resolveVerifiedOffer({ deal: coffee260, promotions: [minThenUpperCapExcl], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(260);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(coffee100, minThenUpperCapExcl)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(coffee200, minThenUpperCapExcl)).toBe(true);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(coffee260, minThenUpperCapExcl)).toBe(false);
+
+    const minSpendClauseCases: Array<[string, number]> = [
+      ['ab 50€ Mindestbestellwert, Sale-Artikel sind ausgeschlossen', 50],
+      ['Gültig ab 100€ Warenkorbwert (ohne Versandkosten) - Bücher sind ausgenommen', 100],
+      ['ab 40€ Bestellwert - Sale-Artikel sind ausgeschlossen', 40],
+      ['Mindestbestellwert 50.', 50],
+      ['MBW 50, nur online', 50],
+      ['ab 149,95€, Produkte ab 250,00€ sind ausgeschlossen', 149.95],
+      ['Mindestbestellwert 1,000€', 1000],
+    ];
+    for (const [termsText, expectedMin] of minSpendClauseCases) {
+      expect(inferMinSpend(termsText), termsText).toBe(expectedMin);
+      expect(extractInlineMinSpend({ title: '10% Rabatt', description: null, terms: termsText }), termsText).toBe(
+        expectedMin,
+      );
+      expect(
+        cjsPromoMatch.extractInlineMinSpend({ title: '10% Rabatt', description: null, terms: termsText }),
+        termsText,
+      ).toBe(expectedMin);
+    }
+
+    // 3. Long terms (>2,020 chars) preserve newsletter gates, multi-buy restrictions, and maximum savings caps
+    const longPad = 'Allgemeine Aktionshinweise für Online-Bestellungen im Aktionszeitraum. '.repeat(32);
+    expect(longPad.length).toBeGreaterThan(2020);
+
+    const normLongNewsletter = normalizePromotion({
+      id: 'long-nl',
+      advertiserId: '19810',
+      voucherCode: 'LONGNL10',
+      title: '10% Rabatt',
+      terms: `${longPad} Gültig nur wenn Sie sich zum Newsletter anmelden.`,
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    const normLongMultiBuy = normalizePromotion({
+      id: 'long-3for2',
+      advertiserId: '19810',
+      voucherCode: 'LONG32',
+      title: '10% Rabatt',
+      terms: `${longPad} Gilt ausschließlich im Rahmen der 3 für 2 Aktion.`,
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    const normLongCap = normalizePromotion({
+      id: 'long-cap5',
+      advertiserId: '19810',
+      voucherCode: 'LONGCAP5',
+      title: '10% Rabatt',
+      terms: `${longPad} Es gilt maximal 5€ Rabatt pro Bestellung.`,
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+
+    const toRuntimePromo = (n: Record<string, unknown>) =>
+      makePromo({
+        promotionId: String(n.promotion_id),
+        advertiserId: String(n.advertiser_id),
+        code: n.code as string,
+        title: String(n.title),
+        description: (n.description as string) ?? null,
+        terms: (n.terms as string) ?? null,
+        discountType: (n.discount_type as string) ?? null,
+        discountValue: (n.discount_value as number) ?? null,
+        minSpend: (n.min_spend as number) ?? null,
+        currency: String(n.currency),
+        status: 'active',
+      });
+
+    const rtNewsletter = toRuntimePromo(normLongNewsletter!);
+    const rtMultiBuy = toRuntimePromo(normLongMultiBuy!);
+    const rtCap5 = toRuntimePromo(normLongCap!);
+    expect(rtNewsletter.code).toBe('LONGNL10');
+    expect(rtMultiBuy.code).toBe('LONG32');
+    expect(rtCap5.code).toBe('LONGCAP5');
+
+    expect(
+      resolveVerifiedOffer({ deal: coffee200, promotions: [rtNewsletter], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(200);
+    expect(
+      resolveVerifiedOffer({ deal: coffee200, promotions: [rtMultiBuy], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(200);
+    expect(
+      resolveVerifiedOffer({ deal: coffee200, promotions: [rtCap5], baseUrl: 'https://dealradar.me' }).effectivePrice,
+    ).toBe(195);
+    expect(cjsPromoMatch.computeVoucherSavings(200, normLongCap, 'EUR')).toBe(5);
+    expect(
+      partitionMerchantVoucherPromotions([rtNewsletter, rtMultiBuy], Date.parse('2026-12-18T12:00:00Z')).active,
+    ).toHaveLength(0);
+    expect(
+      cjsPromoMatch.evaluateAllowlistLifecycle(
+        [
+          {
+            product_id: 'awin:DE:adv19810:hidden-200',
+            product_name: 'Philips Senseo Kaffeemaschine',
+            description: 'Kaffeemaschine',
+            sale_price: 200,
+            discount_percent: 0,
+            currency: 'EUR',
+            hidden: true,
+            merchant_id: '19810',
+            last_updated: '2026-12-18T10:00:00Z',
+            last_verify_outcome: 'no-discount',
+            last_verified: '2026-12-18T10:00:00Z',
+          },
+        ],
+        [normLongNewsletter, normLongMultiBuy],
+        { allowlistIds: new Set(['19810']), now: new Date('2026-12-18T12:00:00Z') },
+      ).unlockIds,
+    ).toEqual([]);
+
+    // 4. Attached ISO currency minimum ("ab150EUR") is never mistaken for a hardware SKU token
+    const attachedEurIsoPromo = makePromo({
+      promotionId: 'iso-ab150eur',
+      advertiserId: '19810',
+      code: 'KAFFEE10',
+      title: '10% Rabatt auf Kaffeemaschine ab150EUR',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+    });
+    expect(cjsPromoMatch.extractExplicitSkuTokens(attachedEurIsoPromo.title, 'KAFFEE10')).toEqual([]);
+    expect(isPromotionApplicableToDeal(coffee200, attachedEurIsoPromo)).toBe(true);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(coffee200, attachedEurIsoPromo)).toBe(true);
+    expect(
+      resolveVerifiedOffer({ deal: coffee200, promotions: [attachedEurIsoPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(180);
+
+    // 5. Legacy tombstone copy is sanitized in resolveVerifiedOffer, and visible 0%-discount allowlist rows
+    // that drop below €80 are still re-hidden when their voucher is revoked
+    const legacyTombstoneResolved = resolveVerifiedOffer({
+      deal: coffee200,
+      promotions: [
+        makePromo({
+          promotionId: 'revoked:19810:TEST10',
+          advertiserId: '19810',
+          code: 'TEST10',
+          title: 'Code TEST10 cancelled',
+          description: 'Cancelled upstream',
+          status: 'revoked',
+          source: 'revocation_tombstone',
+        }),
+      ],
+      baseUrl: 'https://dealradar.me',
+    });
+    expect(legacyTombstoneResolved.revokedPromotions).toHaveLength(1);
+    expect(legacyTombstoneResolved.revokedPromotions[0].title).toBe('TEST10');
+    expect(legacyTombstoneResolved.revokedPromotions[0].description).toBeNull();
+
+    const sub80VisibleLifecycle = cjsPromoMatch.evaluateAllowlistLifecycle(
+      [
+        {
+          product_id: 'awin:DE:adv19810:dropped-70',
+          product_name: 'Shark Handstaubsauger',
+          description: 'Kompakter Sauger',
+          sale_price: 70,
+          original_price: 70,
+          discount_percent: 0,
+          currency: 'EUR',
+          hidden: false,
+          merchant_id: '19810',
+          last_updated: '2026-12-18T10:00:00Z',
+          last_verify_outcome: 'no-discount',
+          last_verified: '2026-12-18T10:00:00Z',
+        },
+        {
+          product_id: 'awin:DE:adv19810:hidden-70',
+          product_name: 'Shark Zubehör',
+          description: 'Zubehörset',
+          sale_price: 70,
+          original_price: 70,
+          discount_percent: 0,
+          currency: 'EUR',
+          hidden: true,
+          merchant_id: '19810',
+          last_updated: '2026-12-18T10:00:00Z',
+          last_verify_outcome: 'no-discount',
+          last_verified: '2026-12-18T10:00:00Z',
+        },
+      ],
+      [
+        {
+          promotion_id: 'revoked-1',
+          advertiser_id: '19810',
+          code: 'SHARK10',
+          title: '10% auf alles',
+          discount_type: 'percentage',
+          discount_value: 10,
+          currency: 'EUR',
+          status: 'revoked',
+        },
+      ],
+      { allowlistIds: new Set(['19810']), now: new Date('2026-12-18T12:00:00Z') },
+    );
+    expect(sub80VisibleLifecycle.checked).toBe(1);
+    expect(sub80VisibleLifecycle.unlockIds).toEqual([]);
+    expect(sub80VisibleLifecycle.rehideIds).toEqual(['awin:DE:adv19810:dropped-70']);
+  });
+
+  it('verifies Shopify merchant_sku identity and .json unavailable fallback, retrieves page 3+ under invalid pagination totals, and guards solar/coffee/KPI/broadcast edge cases', async () => {
+    // 1. Shopify variant verification: exact merchant_sku wins over price proximity, contradictory SKUs fail closed,
+    // and `.json` fallback preserves explicit `available: false`
+    const skuMismatchDeal = {
+      product_id: 'awin:DE:adv1:shopify-sku',
+      merchant_sku: 'AAA',
+      sale_price: 200,
+      country: 'DE',
+      merchant_url: 'https://shop.example.de/products/coffee-maker',
+    };
+    const stateCaseA = await liveState(skuMismatchDeal, async (url: string) => {
+      if (url.includes('.js')) {
+        return {
+          status: 200,
+          url,
+          json: {
+            available: true,
+            variants: [
+              { id: 101, sku: 'BBB', price: 20000, available: true },
+              { id: 102, sku: 'AAA', price: 20900, available: false },
+            ],
+          },
+        };
+      }
+      return { status: 404, url, json: null };
+    });
+    expect(stateCaseA.ok).toBe(true);
+    expect(stateCaseA.available).toBe(false);
+    expect(stateCaseA.price).toBe(209);
+    expect(decide(skuMismatchDeal, stateCaseA)).toEqual({ hide: true, reason: 'out-of-stock' });
+
+    const contradictorySkuState = await liveState(skuMismatchDeal, async (url: string) => ({
+      status: 200,
+      url,
+      json: {
+        available: true,
+        variants: [
+          { id: 101, sku: 'BBB', price: 20000, available: true },
+          { id: 103, sku: 'CCC', price: 20000, available: true },
+        ],
+      },
+    }));
+    expect(contradictorySkuState).toEqual({ error: 'no-variant' });
+
+    const jsonFallbackUnavailable = await liveState(
+      {
+        ...skuMismatchDeal,
+        merchant_url: 'https://shop.example.de/products/coffee-maker?variant=102',
+      },
+      async (url: string) => {
+        if (url.includes('.js?')) return { status: 503, url, json: null };
+        return {
+          status: 200,
+          url,
+          json: {
+            product: {
+              variants: [
+                {
+                  id: 102,
+                  sku: 'AAA',
+                  price: '200.00',
+                  compare_at_price: '250.00',
+                  available: false,
+                },
+              ],
+            },
+          },
+        };
+      },
+    );
+    expect(jsonFallbackUnavailable.ok).toBe(true);
+    expect(jsonFallbackUnavailable.available).toBe(false);
+    const wantB = decide(skuMismatchDeal, jsonFallbackUnavailable);
+    expect(wantB).toEqual({ hide: true, reason: 'out-of-stock' });
+    const actionB = decideVerifyAction({ hidden: false }, wantB);
+    expect(actionB.type).toBe('patch');
+    expect(actionB.fields.hidden).toBe(true);
+    expect(actionB.outcome).toBe('out-of-stock');
+
+    // 2. Sticky pagination invalidity continues fetching page 3 (401 rows total) while keeping `_complete === false`
+    const origFetch = globalThis.fetch;
+    try {
+      for (const badFirstTotal of [true, undefined, 400.5]) {
+        let calls = 0;
+        globalThis.fetch = (async () => {
+          calls++;
+          if (calls === 1) {
+            return new Response(
+              JSON.stringify({
+                data: Array.from({ length: 200 }, (_, i) => ({
+                  id: `p1-${i + 1}`,
+                  advertiser: { id: 19810, name: 'SharkNinja DE' },
+                  title: '10% Rabatt',
+                })),
+                pagination: badFirstTotal === undefined ? {} : { total: badFirstTotal },
+              }),
+              { status: 200 },
+            );
+          }
+          if (calls === 2) {
+            return new Response(
+              JSON.stringify({
+                data: Array.from({ length: 200 }, (_, i) => ({
+                  id: `p2-${i + 1}`,
+                  advertiser: { id: 19810, name: 'SharkNinja DE' },
+                  title: '10% Rabatt',
+                })),
+                pagination: { total: 401 },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: [{ id: 'p3-401', advertiser: { id: 19810, name: 'SharkNinja DE' }, title: '10% Rabatt' }],
+              pagination: { total: 401 },
+            }),
+            { status: 200 },
+          );
+        }) as typeof fetch;
+
+        const rows = await fetchAwinPromotions('2951525', 'tok', ['DE', 'AT', 'CH']);
+        expect(calls).toBe(3);
+        expect(rows).toHaveLength(401);
+        expect(rows._complete).toBe(false);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 3. Solar storage capacity parser ignores accessory quantities with `mit`, `je`, hyphenated wattage, and unlisted bags/cables/models
+    const solarCases: Array<[string, number]> = [
+      ['Balkonspeicher 2 kWh mit 2 Stück je 400W Solarmodule', 2000],
+      ['Balkonspeicher 2 kWh mit 2 Stück 400-Watt-Solarmodulen', 2000],
+      ['EcoFlow Delta 2 1024Wh mit 2 Stück Tragetasche', 1024],
+      ['Powerstation 1024Wh mit 2 Stück Ladekabeln', 1024],
+      ['Bluetti AC200 2048Wh mit 2 Stück PV200 Solarpanels', 2048],
+      ['Jackery Explorer 1000 Plus 1264Wh mit 2 Stück SolarSaga 200W', 1264],
+      ['Jackery Explorer 1000 Plus 1264Wh 2er Set', 2528],
+    ];
+    for (const [title, expectedWh] of solarCases) {
+      expect(parseEnergyWh(title), title).toBe(expectedWh);
+    }
+
+    // 4. Coffee hardware with `für Kaffeepads`/`für Kaffeekapseln` vs multi-brand `/` & `,` compatibility lists, plus Pets precedence
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Philips Senseo Select CSA230/50 für Kaffeepads',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('home-garden');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Nespresso Vertuo Pop für Kaffeekapseln',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('home-garden');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Nespresso Essenza Mini inkl. 14 Kapseln',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('home-garden');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Kaffeekapseln kompatibel mit Nespresso / Senseo Maschinen',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('food-grocery');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Kaffeekapseln kompatibel mit Nespresso, Senseo & Dolce Gusto Maschinen',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('food-grocery');
+    expect(
+      classifyCategory({
+        categoryName: 'Kitchen',
+        productName: 'Lyra Pet Kaffeetasse Napf',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('pets');
+    expect(
+      classifyCategory({
+        categoryName: 'Furniture',
+        productName: 'PawHut Hundesofa mit Kaffeetasse Halter',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('pets');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Hundefutter Nespresso Style Kapseln',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('pets');
+
+    // 5. Nested currency alias conflicts (`currency: 'EUR'` + `currencyCode: 'GBP'`) fail invitation & invalidate stored EPC
+    const nestedEpcConflict = evaluateInvitation(
+      { id: 91235, name: 'Alias Conflict DE', country: 'DE', currency: 'EUR', displayUrl: 'https://example.de' },
+      {
+        programmeInfo: { primaryRegion: { countryCode: 'DE' }, currencyCode: 'EUR', termsAndConditions: 'Standard' },
+        kpi: {
+          epc: { currency: 'EUR', currencyCode: 'GBP', amount: 1.2 },
+          averageOrderValue: 250,
+          approvalPercentage: 85,
+        },
+        commissionRange: [{ type: 'percentage', min: 3, max: 8, currency: 'EUR' }],
+      },
+    );
+    expect(nestedEpcConflict.metadataConflict).toBe(true);
+    expect(nestedEpcConflict.economicOk).toBe(false);
+
+    expect(
+      resolveProgrammeEpcAssessment(
+        {
+          programmeInfo: { currencyCode: 'EUR' },
+          kpi: { epc: { currencyCode: 'GBP', amount: 1.2 } },
+        },
+        { currency: 'EUR' },
+      ),
+    ).toEqual({ epcEur: null, invalidateStoredEpc: true });
+    expect(resolveProgrammeEpcAssessment({ kpi: {} }, {})).toEqual({
+      epcEur: null,
+      invalidateStoredEpc: false,
+    });
+
+    // 6. Broadcast entrypoint sanitizes storage when channels are disabled, migrates service-role v2 keys on salt introduction,
+    // aborts timed-out checkpoint requests, and enforces monotonic checkpoint revisions
+    const mainOpsWrites: Array<Record<string, unknown>> = [];
+    await runPublishDealAlertsMain({
+      skipEnvLoad: true,
+      env: {
+        SUPABASE_URL: 'https://supa.example.co',
+        SUPABASE_SERVICE_ROLE_KEY: 'srk-secret-1',
+        BROADCAST_KEY_SALT: 'dedicated-salt-1',
+      },
+      fetchImpl: async (url: string, init?: RequestInit) => {
+        if (url.includes('/rest/v1/ops_metrics') && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify([
+              {
+                meta: {
+                  revision: 1,
+                  ids: ['awin:DE:adv19810:raw-wa'],
+                  byChannel: { 'awin:DE:adv19810:raw-wa': ['whatsapp:+491601234567'] },
+                },
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/rest/v1/ops_metrics') && init?.method === 'POST') {
+          const parsed = JSON.parse(String(init.body));
+          mainOpsWrites.push(parsed[0]);
+          return new Response('', { status: 201 });
+        }
+        throw new Error(`unexpected fetch in disabled-channel main: ${url}`);
+      },
+    });
+    expect(mainOpsWrites).toHaveLength(1);
+    expect(JSON.stringify(mainOpsWrites[0])).not.toContain('491601234567');
+    expect(JSON.stringify(mainOpsWrites[0])).toContain('whatsapp:v2_');
+
+    // Service-role-derived v2 checkpoint migrates seamlessly when BROADCAST_KEY_SALT is introduced on the next run
+    const saltMigrationDeals = [
+      {
+        product_id: 'awin:DE:adv19810:salt-1',
+        slug: 'salt-deal-1',
+        product_name: 'Shark Stratos Pro',
+        shop_name: 'SharkNinja DE',
+        merchant_id: '19810',
+        sale_price: 249,
+        original_price: 349,
+        discount_percent: 29,
+        currency: 'EUR',
+        hidden: false,
+        last_verified: '2026-12-18T10:00:00Z',
+        last_verify_outcome: 'ok-live',
+      },
+    ];
+    let cycle1Deliveries = 0;
+    const cycle1 = await runBroadcastCycle({
+      deals: saltMigrationDeals,
+      promos: [],
+      prevMeta: null,
+      channels: {
+        waToken: 'wa-tok-1',
+        waPhoneId: 'phone-1',
+        waRecipients: ['4915199988877'],
+        serviceRoleKey: 'srk-initial',
+        broadcastKeySalt: '',
+      },
+      now: new Date('2026-12-18T12:00:00Z'),
+      fetchImpl: async () => {
+        cycle1Deliveries++;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    expect(cycle1Deliveries).toBe(1);
+
+    let cycle2Deliveries = 0;
+    const cycle2 = await runBroadcastCycle({
+      deals: saltMigrationDeals,
+      promos: [],
+      prevMeta: cycle1.meta,
+      channels: {
+        waToken: 'wa-tok-1',
+        waPhoneId: 'phone-1',
+        waRecipients: ['4915199988877'],
+        serviceRoleKey: 'srk-initial',
+        broadcastKeySalt: 'newly-introduced-dedicated-salt',
+      },
+      now: new Date('2026-12-18T12:05:00Z'),
+      fetchImpl: async () => {
+        cycle2Deliveries++;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    expect(cycle2Deliveries).toBe(0);
+    expect(cycle2.totalDelivered).toBe(0);
+
+    // Timed-out first checkpoint receives aborted signal and monotonic revision guard blocks delayed stale writes
+    const twoDeals = [
+      saltMigrationDeals[0],
+      {
+        ...saltMigrationDeals[0],
+        product_id: 'awin:DE:adv44051:salt-2',
+        slug: 'xppen-artist-pro',
+        product_name: 'XPPen Artist Pro 16',
+        shop_name: 'XPPen DE',
+        merchant_id: '44051',
+      },
+    ];
+    let simulatedDbMeta = null as Record<string, unknown> | null;
+    let firstWriteSignal: AbortSignal | undefined;
+    let delayedFirstComplete: Promise<void> | null = null;
+    let writeCall = 0;
+
+    await runBroadcastCycle({
+      deals: twoDeals,
+      promos: [],
+      prevMeta: null,
+      channels: {
+        tgToken: 'tg-tok',
+        tgChat: '555',
+        checkpointTimeoutMs: 25,
+      },
+      now: new Date('2026-12-18T12:10:00Z'),
+      fetchImpl: async () => new Response('ok', { status: 200 }),
+      persistProgressFn: async (snap: Record<string, unknown>, _count: number, signal?: AbortSignal) => {
+        const myWrite = ++writeCall;
+        if (myWrite === 1) {
+          firstWriteSignal = signal;
+          delayedFirstComplete = new Promise<void>((resolve) => {
+            setTimeout(() => {
+              simulatedDbMeta = applyMonotonicCheckpoint(simulatedDbMeta, snap);
+              resolve();
+            }, 70);
+          });
+          await delayedFirstComplete;
+          return;
+        }
+        simulatedDbMeta = applyMonotonicCheckpoint(simulatedDbMeta, snap);
+      },
+    });
+    if (delayedFirstComplete) await delayedFirstComplete;
+    expect(firstWriteSignal?.aborted).toBe(true);
+    const committedIds = (simulatedDbMeta as { ids?: string[] } | null)?.ids;
+    expect(committedIds).toEqual([
+      'awin:DE:adv19810:salt-1',
+      'awin:DE:adv44051:salt-2',
+    ]);
+
+    let nextCycleDeliveries = 0;
+    await runBroadcastCycle({
+      deals: twoDeals,
+      promos: [],
+      prevMeta: simulatedDbMeta,
+      channels: {
+        tgToken: 'tg-tok',
+        tgChat: '555',
+      },
+      now: new Date('2026-12-18T12:15:00Z'),
+      fetchImpl: async () => {
+        nextCycleDeliveries++;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    expect(nextCycleDeliveries).toBe(0);
   });
 });
