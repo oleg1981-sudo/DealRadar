@@ -27,8 +27,37 @@ vi.mock('@/lib/db/deals.repo', () => ({
       city: null,
       isSponsored: true,
       source: 'awin',
-      lastUpdated: '2026-12-17T00:00:00Z',
+      lastUpdated: new Date().toISOString(),
+      lastVerified: new Date().toISOString(),
+      lastVerifyOutcome: 'ok-live',
       slug: 'renogy-200ah',
+      merchantId: '127459',
+      hidden: false,
+    },
+    {
+      productId: 'awin:DE:adv127459:failed-verify',
+      productName: 'Unverified FetchError Inverter 3000W',
+      shopName: 'Renogy DE',
+      shopUrl: 'https://www.awin1.com/cread.php?awinmid=127459',
+      shopLogoUrl: null,
+      originalPrice: 500,
+      salePrice: 300,
+      discountPercent: 40,
+      currency: 'EUR',
+      category: 'electronics',
+      brand: 'Renogy',
+      imageUrl: null,
+      gallery: null,
+      description: 'Inverter with failed verification',
+      merchantUrl: null,
+      country: 'DE',
+      city: null,
+      isSponsored: true,
+      source: 'awin',
+      lastUpdated: new Date().toISOString(),
+      lastVerified: new Date().toISOString(),
+      lastVerifyOutcome: 'fetch-error',
+      slug: 'failed-verify-inverter',
       merchantId: '127459',
       hidden: false,
     },
@@ -61,6 +90,7 @@ describe('RSS feeds, setup widgets, and alert broadcaster', () => {
     expect(xml).toContain('<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">');
     expect(xml).toContain('rel="self" type="application/rss+xml"');
     expect(xml).toContain('Renogy 12V 200Ah LiFePO4');
+    expect(xml).not.toContain('Unverified FetchError Inverter 3000W');
     expect(xml).toContain('https://dealradar.me/go/renogy-200ah?c=rss');
 
     const bad = await getFeed(new Request('https://dealradar.me/feeds/us/top-deals.xml'), {

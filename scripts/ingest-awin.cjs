@@ -32,7 +32,41 @@ const { normalizeBrand } = require('./lib/brand-normalize.cjs');
 const { repairMojibake } = require('./lib/text-encoding.cjs');
 const { classifyCategory, advertiserCategory, nameOverrideCategory, isGiftCardProduct } = require('./lib/awin-category.cjs');
 const { HIGH_EV_ALLOWLIST_CAPS, HIGH_EV_LEGACY_ALLOWLIST, matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
-const { isValidPostgrestPrintableId, isValidRawMerchantItemId, quotePostgrestInValue } = require('./lib/product-id.cjs');
+const crypto = require('node:crypto');
+const {
+  isValidPostgrestPrintableId,
+  isValidRawMerchantItemId,
+  quotePostgrestInValue,
+  buildCollisionSafeDealSlug,
+} = require('./lib/product-id.cjs');
+
+// Identifier & URL columns MUST remain untouched by `repairMojibake` so undefined C1 bytes (e.g. U+0081)
+// or control characters are rejected by `isValidRawMerchantItemId` instead of silently merging with clean IDs.
+const UNTOUCHED_FEED_ID_COLS = new Set([
+  'id',
+  'aw_product_id',
+  'advertiser_id',
+  'merchant_id',
+  'merchant_product_id',
+  'gtin',
+  'ean',
+  'product_GTIN',
+  'mpn',
+  'model_number',
+  'product_model',
+  'aw_deep_link',
+  'link',
+  'merchant_deep_link',
+  'image_link',
+  'additional_image_link',
+  'aw_image_url',
+  'merchant_image_url',
+  'large_image',
+  'alternate_image',
+  'alternate_image_two',
+  'alternate_image_three',
+  'alternate_image_four',
+]);
 const { feedAgeDays } = require('./lib/coverage.cjs');
 
 const IS_MAIN = require.main === module;
@@ -431,7 +465,11 @@ function extractStaleFeeds(selectedFeeds, now = new Date(), staleDays = STALE_FE
 
 // ── normalise one CSV row → a `deals` table row (snake_case), or null to skip ──
 const num = (v) => { v = (v || '').trim(); if (!v) return null; const f = parseFloat(v); return Number.isFinite(f) ? f : null; };
-function normalizeRow(g, collectAttrs, { allowZeroDiscount = false, minZeroDiscountPrice = 80, now = new Date() } = {}) {
+function normalizeRow(
+  g,
+  collectAttrs,
+  { allowZeroDiscount = false, minZeroDiscountPrice = 80, now = new Date(), onInvalidProductId = null } = {},
+) {
   if (g('in_stock').trim() !== '1') return null;            // only buyable items
   const productName = g('product_name').trim();
   if (isExpiredMhd(productName, now)) return null;           // drop expired MHD offers
@@ -456,9 +494,16 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false, minZeroDisco
   const discountPercent = allowZero ? 0 : Math.round(((original - sale) / original) * 100);
   if (!allowZero && discountPercent <= 0) return null;
 
-  const awId = g('aw_product_id').trim();
+  const rawAwId = String(g('aw_product_id') ?? '');
   const deepLink = g('aw_deep_link').trim();
-  if (!isValidRawMerchantItemId(awId) || !deepLink) return null;
+  if (!isValidRawMerchantItemId(rawAwId)) {
+    if (rawAwId && typeof onInvalidProductId === 'function') {
+      onInvalidProductId(rawAwId);
+    }
+    return null;
+  }
+  if (!deepLink) return null;
+  const awId = rawAwId;
 
   // Real gallery: the card image (productserve proxy) + any merchant images the
   // feed ships. Deduped, http(s) only.
@@ -482,8 +527,10 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false, minZeroDisco
     ? { ...(baseAttrs || {}), _category_defaulted: 'true' }
     : baseAttrs;
 
+  const productId = `awin:${awId}`;
   return {
-    product_id: `awin:${awId}`,
+    product_id: productId,
+    slug: buildCollisionSafeDealSlug(productName, productId),
     product_name: productName,
     shop_name: g('merchant_name').trim(),
     shop_url: deepLink,                                      // monetised AWIN tracking link
@@ -699,7 +746,7 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
     let idx2 = null;
     let collect2 = null;
     const advId2 = f['Advertiser ID'];
-    let scanned2 = 0, kept2 = 0;
+    let scanned2 = 0, kept2 = 0, rejectedInvalidIds2 = 0;
     const feedRows2 = [];
     const feedEnhanced2 = [];
     try {
@@ -712,9 +759,18 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
         },
         (cols) => {
           scanned2++;
-          const g = (k) => repairMojibake(idx2[k] !== undefined ? (cols[idx2[k]] ?? '') : '');
+          const g = (k) => {
+            const rawVal = idx2[k] !== undefined ? String(cols[idx2[k]] ?? '') : '';
+            return UNTOUCHED_FEED_ID_COLS.has(k) ? rawVal : repairMojibake(rawVal);
+          };
           if (isGoogle) {
-            const row = normalizeEnhancedRow(g, { ...ctx, collectAttrs: collect2 });
+            const row = normalizeEnhancedRow(g, {
+              ...ctx,
+              collectAttrs: collect2,
+              onInvalidProductId: () => {
+                rejectedInvalidIds2++;
+              },
+            });
             if (!row || isExpiredMhd(row.product_name, now)) return;
             kept2++;
             if (fillRates) fillRates.row(advId2);
@@ -727,6 +783,9 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
               allowZeroDiscount: Boolean(capCfg),
               minZeroDiscountPrice: capCfg ? capCfg.minPrice : 80,
               now,
+              onInvalidProductId: () => {
+                rejectedInvalidIds2++;
+              },
             });
             if (!row) return;
             kept2++;
@@ -748,7 +807,7 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
         }
         for (const r of feedRows2) allLegacyCandidates.push({ row: r, feedId: f['Feed ID'] });
       }
-      perFeed.push({ feed: f['Feed ID'], advertiser: f['Advertiser Name'], format: f['Datafeed Format'], scanned: scanned2, kept: kept2, taken: 0 });
+      perFeed.push({ feed: f['Feed ID'], advertiser: f['Advertiser Name'], format: f['Datafeed Format'], scanned: scanned2, kept: kept2, rejectedInvalidIds: rejectedInvalidIds2, taken: 0 });
     } catch (e) {
       perFeed.push({ feed: f['Feed ID'], advertiser: f['Advertiser Name'], format: f['Datafeed Format'], scanned: scanned2, kept: kept2, error: e.message });
     }
@@ -894,12 +953,13 @@ async function fetchExistingPrices({ supaUrl = SUPABASE_URL, key = KEY, fetchFn 
   const out = new Map();
   const headers = (extra) => ({ apikey: key, Authorization: `Bearer ${key}`, ...extra });
   for (let from = 0; ; from += 1000) {
-    const res = await fetchFn(`${supaUrl}/rest/v1/deals?source=eq.awin&select=product_id,product_name,shop_name,category,currency,sale_price,original_price,discount_percent,reference_price_basis,last_verified,last_verify_outcome,gallery,hidden,first_published_at&order=product_id.asc`,
+    const res = await fetchFn(`${supaUrl}/rest/v1/deals?source=eq.awin&select=product_id,slug,product_name,shop_name,category,currency,sale_price,original_price,discount_percent,reference_price_basis,last_verified,last_verify_outcome,gallery,hidden,first_published_at&order=product_id.asc`,
       { headers: headers({ Range: `${from}-${from + 999}` }) });
     if (!res.ok) throw new Error(`read existing failed: HTTP ${res.status} ${await res.text()}`);
     const rows = await res.json();
     for (const r of rows) {
       out.set(r.product_id, {
+        slug: r.slug || null,
         product_name: r.product_name || '',
         shop_name: r.shop_name || '',
         category: r.category || null,
@@ -928,8 +988,27 @@ function planIngestMerge(retainedAll, existing, { runNow = new Date(), staleAdvI
   const staleDiscountDemoteIds = new Set();
   const resetVerifyIds = new Set();
 
+  const usedSlugs = new Map();
+  if (existing && typeof existing.entries === 'function') {
+    for (const [pid, e] of existing.entries()) {
+      if (e && e.slug) usedSlugs.set(e.slug, pid);
+    }
+  }
+
   for (const d of all) {
     const e = existing && typeof existing.get === 'function' ? existing.get(d.product_id) : null;
+    if (e && e.slug) {
+      d.slug = e.slug;
+    } else {
+      let candidateSlug = d.slug || buildCollisionSafeDealSlug(d.product_name, d.product_id);
+      const owner = usedSlugs.get(candidateSlug);
+      if (owner && owner !== d.product_id) {
+        const digest12 = crypto.createHash('sha256').update(String(d.product_id), 'utf8').digest('hex').slice(0, 12);
+        candidateSlug = `${candidateSlug}-h${digest12}`;
+      }
+      d.slug = candidateSlug;
+      usedSlugs.set(candidateSlug, d.product_id);
+    }
     if (!e) continue;
     const verifiedMs = e.last_verified ? Date.parse(e.last_verified) : NaN;
     const outcomeValid = e.last_verify_outcome === 'ok-live' || e.last_verify_outcome === 'no-discount';
@@ -1024,7 +1103,7 @@ async function main() {
   let idx = null;
   let mainCollect = null;
   const fillRates = new FillRates();
-  let scanned = 0, kept = 0, upserted = 0;
+  let scanned = 0, kept = 0, upserted = 0, rejectedCidInvalidIds = 0;
   const byCategory = new Map(), byMerchant = new Map();
   const legacyScannedById = new Map(); // merchant_id → rows seen in the cid feed (pre-gate)
   const samples = [];
@@ -1053,7 +1132,10 @@ async function main() {
     (cols) => {
       if (capped) return;
       scanned++;
-      const g = (k) => repairMojibake(idx[k] !== undefined ? (cols[idx[k]] ?? '') : '');
+      const g = (k) => {
+        const rawVal = idx[k] !== undefined ? String(cols[idx[k]] ?? '') : '';
+        return UNTOUCHED_FEED_ID_COLS.has(k) ? rawVal : repairMojibake(rawVal);
+      };
       // Per-merchant scan counts (BEFORE the deal gate) — the coverage watchdog
       // uses these to tell "scanned but nothing discounted" (fine, v1 drops
       // non-deals) from "absent from the feed entirely" (a genuine gap).
@@ -1064,6 +1146,9 @@ async function main() {
         allowZeroDiscount: Boolean(capCfg),
         minZeroDiscountPrice: capCfg ? capCfg.minPrice : 80,
         now: runNow,
+        onInvalidProductId: () => {
+          rejectedCidInvalidIds++;
+        },
       });
       if (!deal) return;
       kept++;
@@ -1306,7 +1391,6 @@ async function main() {
         serviceRoleKey: KEY,
         allowlistIds: HIGH_EV_LEGACY_ALLOWLIST,
         staleFeedAdvIds: feedListPass ? feedListPass.staleFeedAdvIds : undefined,
-        now: new Date(),
         dryRun: false,
       });
       console.log(`[awin] promo-match: checked=${pm.checked} matched=${pm.matched} unlocked=${pm.unlocked} skippedStale=${pm.skippedStale} rehidden=${pm.rehidden}`);

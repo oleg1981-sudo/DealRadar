@@ -368,5 +368,37 @@ describe('voucher-hub-cache freshness, fail-closed revocation safety, and <2 MiB
     });
     expect(knownNumeric.notFound).toBe(false);
     expect(knownNumeric.scopedDeals).toHaveLength(1);
+
+    // During programme KPI degradation (`ok: false`), unknown numeric slugs fail closed without uncached scoped DB reads,
+    // while known numeric advertiser IDs from the promotion snapshot still resolve cleanly.
+    const degradedPromoSpy = vi.fn(async () => []);
+    const degradedDealsSpy = vi.fn(async () => []);
+    await expect(
+      resolveMerchantVoucherHubData({
+        merchantSlug: '987654321',
+        compactPromos: [],
+        shops: ['SharkNinja DE'],
+        knownPromoAdvertiserIds: new Set(['19810']),
+        joinedProgrammesResult: { kpis: new Map(), ok: false },
+        nowMs: fakeNowMs,
+        loadFullPromosFn: degradedPromoSpy,
+        loadDealsFn: degradedDealsSpy,
+      }),
+    ).rejects.toThrow('programme KPI read is degraded');
+    expect(degradedPromoSpy).not.toHaveBeenCalled();
+    expect(degradedDealsSpy).not.toHaveBeenCalled();
+
+    const knownFromSnapshotDuringDegradedKpi = await resolveMerchantVoucherHubData({
+      merchantSlug: '19810',
+      compactPromos: [],
+      shops: [],
+      knownPromoAdvertiserIds: new Set(['19810']),
+      joinedProgrammesResult: { kpis: new Map(), ok: false },
+      nowMs: fakeNowMs,
+      loadFullPromosFn: async () => [],
+      loadDealsFn: async () => [deal260],
+    });
+    expect(knownFromSnapshotDuringDegradedKpi.notFound).toBe(false);
+    expect(knownFromSnapshotDuringDegradedKpi.scopedDeals).toHaveLength(1);
   });
 });

@@ -10,6 +10,7 @@ import { supabase, supabaseConfigured } from './supabase';
 import { fetchDealsAcrossProviders } from '../providers/registry';
 import { queryTokens } from '../utils/search-tokens';
 import { slugify } from '../utils/slug';
+import { createHash } from 'node:crypto';
 import { isValidStoredDealId } from '../utils/product-id';
 import { randomSeed } from '../utils/rng';
 import type { CategorySlug, CountryCode, DealQuery, NormalizedDeal } from '../providers/types';
@@ -29,8 +30,26 @@ const REST_PAGE = 900;
  *  provider's thinner (or null) values. Uniform omission also keeps every row
  *  in the bulk upsert on the same key signature (heterogeneous keys are
  *  rejected by PostgREST with PGRST102). */
+function buildDealSlug(productName: string, productId: string): string {
+  const namePart = slugify(productName);
+  const pidPart = productId
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  const base = namePart ? `${namePart}-${pidPart}` : pidPart;
+  const enhancedMatch = /^awin:[A-Z]{2}:adv\d+:(.+)$/su.exec(productId);
+  const simpleMatch = !enhancedMatch ? /^[a-z0-9_-]+:(.+)$/su.exec(productId) : null;
+  const rawSuffix = enhancedMatch ? enhancedMatch[1] : (simpleMatch ? simpleMatch[1] : productId);
+  const isInjectiveCanonicalSuffix =
+    /^(?:awin:[A-Z]{2}:adv\d+|[a-z0-9]+):[a-z0-9]+(?:-[a-z0-9]+)*$/.test(productId) &&
+    !/^h[0-9a-f]{8}$/.test(rawSuffix.split('-').pop() || '');
+  if (isInjectiveCanonicalSuffix) return base;
+  const digest8 = createHash('sha256').update(productId, 'utf8').digest('hex').slice(0, 8);
+  return `${base}-h${digest8}`;
+}
+
 export function toRow(d: NormalizedDeal) {
-  const generatedSlug = d.slug || `${slugify(d.productName)}-${d.productId.replace(/[^a-z0-9]/gi, '-')}`;
+  const generatedSlug = d.slug || buildDealSlug(d.productName, d.productId);
   return {
     product_id: d.productId, product_name: d.productName, shop_name: d.shopName,
     shop_url: d.shopUrl, shop_logo_url: d.shopLogoUrl, original_price: d.originalPrice,

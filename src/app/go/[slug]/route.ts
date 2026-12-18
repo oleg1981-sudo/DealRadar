@@ -87,6 +87,8 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
     req.nextUrl.searchParams.get('subid3') ||
     undefined;
 
+  const clickId = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+
   const target = decorateAffiliateUrl({
     shopUrl: deal.shopUrl,
     source: deal.source,
@@ -95,6 +97,7 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
     productId: deal.productId,
     channel,
     gaSubId,
+    clickId,
   });
 
   try {
@@ -111,7 +114,7 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
     try {
       const insertPromise = Promise.resolve(
         supabase().from('outbound_clicks').insert({
-          click_id: crypto.randomUUID(),
+          click_id: clickId,
           product_id: deal.productId,
           slug: resolvedSlug,
           advertiser_id: deal.merchantId ?? null,

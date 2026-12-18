@@ -599,6 +599,8 @@ export async function resolveMerchantVoucherHubData(input: {
   compactPromos: readonly CompactHubPromotionSummary[];
   shops: readonly string[];
   knownAdvertiserIds?: ReadonlySet<string> | null;
+  knownPromoAdvertiserIds?: ReadonlySet<string> | null;
+  joinedProgrammesResult?: { kpis: ReadonlyMap<string, unknown>; ok: boolean } | null;
   nowMs?: number;
   horizonMs?: number;
   loadFullPromosFn?: (advertiserIds: readonly string[], nowMs: number) => Promise<MerchantPromotion[]>;
@@ -609,8 +611,10 @@ export async function resolveMerchantVoucherHubData(input: {
     compactPromos,
     shops,
     knownAdvertiserIds = null,
+    knownPromoAdvertiserIds = null,
+    joinedProgrammesResult = null,
     nowMs = Date.now(),
-    horizonMs = MAX_VOUCHER_HUB_SNAPSHOT_AGE_MS,
+    horizonMs = 0,
     loadFullPromosFn = loadFullPromotionsForAdvertisers,
     loadDealsFn = loadFreshMerchantHubDeals,
   } = input;
@@ -633,9 +637,26 @@ export async function resolveMerchantVoucherHubData(input: {
   const compactMatched = matchCompactMerchantPromos(compactPromos, merchantSlug);
   const matchedShopName = shops.find((s) => slugify(s) === merchantSlug) ?? null;
   const compactAdvIds = [...new Set(compactMatched.map((p) => p.advertiserId).filter(Boolean))];
-  const canResolveNumericAdvertiserId =
-    VALID_NUMERIC_ADVERTISER_ID_RE.test(merchantSlug) &&
-    (knownAdvertiserIds == null || knownAdvertiserIds.has(merchantSlug));
+
+  let canResolveNumericAdvertiserId = false;
+  if (compactAdvIds.length === 0 && !matchedShopName && VALID_NUMERIC_ADVERTISER_ID_RE.test(merchantSlug)) {
+    const inExplicitSet = knownAdvertiserIds != null && knownAdvertiserIds.has(merchantSlug);
+    const inPromoSnapshot = knownPromoAdvertiserIds != null && knownPromoAdvertiserIds.has(merchantSlug);
+    const inJoinedKpis = joinedProgrammesResult != null && joinedProgrammesResult.kpis.has(merchantSlug);
+
+    if (inExplicitSet || inPromoSnapshot || inJoinedKpis) {
+      canResolveNumericAdvertiserId = true;
+    } else if (joinedProgrammesResult != null && !joinedProgrammesResult.ok) {
+      // Preserve known promotion-snapshot & cached KPI advertiser IDs independently of fresh KPI success,
+      // and fail closed without uncached scoped DB queries when an unresolved numeric ID arrives during KPI degradation.
+      throw new Error(
+        '[merchant-voucher-hub] cannot verify numeric advertiser directory while programme KPI read is degraded',
+      );
+    } else if (knownAdvertiserIds == null && knownPromoAdvertiserIds == null && joinedProgrammesResult == null) {
+      canResolveNumericAdvertiserId = true;
+    }
+  }
+
   const advertiserIds =
     compactAdvIds.length > 0
       ? compactAdvIds

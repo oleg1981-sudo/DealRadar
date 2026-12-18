@@ -1,4 +1,5 @@
 import { cache } from 'react';
+import { headers } from 'next/headers';
 import { unstable_cache } from 'next/cache';
 import { notFound } from 'next/navigation';
 import Link from 'next/link';
@@ -47,11 +48,11 @@ import { HealthDisclaimer } from '@/components/legal/HealthDisclaimer';
 // default static behavior; an explicit revalidate refreshes prices/gallery/
 // hidden-state within the window — the verify job only moves them ~daily, so
 // ≤1h staleness is invisible. Background revalidation keeps them current.
-export const revalidate = 900;
-
-export function generateStaticParams() {
-  return [];
-}
+// Render HTML at request time while keeping every expensive database read (`getDealCached`, `getHistory`,
+// `getRelatedPoolCached`, `loadFreshMerchantPromotionsForPdp`) in Next's tagged `Data Cache` (`unstable_cache`).
+// This eliminates live-DB crawl storms (0 Supabase queries on cache hits) while preventing Next's static
+// `response-cache` or shared HTML caches from retaining expired voucher codes or revoked effective prices.
+export const dynamic = 'force-dynamic';
 
 interface Props {
   readonly params: { readonly locale: string; readonly slug: string };
@@ -83,10 +84,6 @@ const getRelatedPoolCached = unstable_cache(
 const getMerchantPromotionsForPdpRequest = cache((merchantId: string) =>
   loadFreshMerchantPromotionsForPdp(merchantId, Date.now()),
 );
-
-// Must cover ISR revalidate (900s) + CDN stale-while-revalidate (60s in next.config.mjs)
-// so a cached static HTML response never outlives an embedded voucher's expiry timestamp.
-const HTML_VOUCHER_CACHE_HORIZON_MS = (revalidate + 60) * 1000;
 
 /** [FR-SEO-2] JSON-LD `availability` must derive from deal state, never a
  *  constant: hidden (gone/sold-out per the daily live-shop verifier) reports
@@ -152,6 +149,7 @@ export async function generateMetadata({ params }: Props) {
 }
 
 export default async function DealDetailPage({ params }: Props) {
+  headers();
   setRequestLocale(params.locale);
   const deal = await getDeal(params.slug);
   if (!deal) notFound();
@@ -171,21 +169,18 @@ export default async function DealDetailPage({ params }: Props) {
       : Promise.resolve([]),
   ]);
   const renderNowMs = Date.now();
+  const renderNow = new Date(renderNowMs);
   const promotions = rawPromotions.filter((p) => {
     if (p.status !== 'active') return true;
     if (p.startsAt && Number.isFinite(Date.parse(p.startsAt)) && Date.parse(p.startsAt) > renderNowMs) {
       return false;
     }
-    if (
-      p.endsAt &&
-      Number.isFinite(Date.parse(p.endsAt)) &&
-      Date.parse(p.endsAt) - renderNowMs <= HTML_VOUCHER_CACHE_HORIZON_MS
-    ) {
+    if (p.endsAt && Number.isFinite(Date.parse(p.endsAt)) && Date.parse(p.endsAt) <= renderNowMs) {
       return false;
     }
     return true;
   });
-  const offer = resolveVerifiedOffer({ deal, history, promotions, baseUrl: BASE_URL });
+  const offer = resolveVerifiedOffer({ deal, history, promotions, baseUrl: BASE_URL, now: renderNow });
   const relatedDeals = relatedPool.filter((d) => d.productId !== deal.productId).slice(0, 8);
   const recorded = history.map((p) => p.salePrice);
   // "Last deal" context for regular-price rows — from recorded history only.

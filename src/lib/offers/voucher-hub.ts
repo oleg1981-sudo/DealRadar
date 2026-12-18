@@ -4,6 +4,7 @@ import {
   isForeignRestrictedEurPromo,
   MULTI_BUY_BUNDLE_RE,
   NEW_CUSTOMER_ONLY_RE,
+  resolveEffectivePromoCommercials,
 } from '@/lib/offers/resolve-verified-offer';
 
 const PUBLISHER_NOTICE_RE =
@@ -34,13 +35,21 @@ export function isShopperOfferPromotion(p: MerchantPromotion): boolean {
     return false;
   }
 
+  const commercials = resolveEffectivePromoCommercials(p);
+  if (!commercials.eligible) {
+    return false;
+  }
+
   const hasCode = Boolean(p.code && p.code.trim());
   if (hasCode) return true;
 
   const hasQuantifiedDiscount =
-    (p.discountType === 'percentage' && p.discountValue != null && p.discountValue > 0 && p.discountValue <= 70) ||
-    (p.discountType === 'fixed' && p.discountValue != null && p.discountValue > 0) ||
-    p.discountType === 'free_shipping';
+    (commercials.discountType === 'percentage' &&
+      commercials.discountValue != null &&
+      commercials.discountValue > 0 &&
+      commercials.discountValue <= 70) ||
+    (commercials.discountType === 'fixed' && commercials.discountValue != null && commercials.discountValue > 0) ||
+    commercials.discountType === 'free_shipping';
   return hasQuantifiedDiscount;
 }
 

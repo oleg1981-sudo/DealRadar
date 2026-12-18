@@ -14,7 +14,23 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { isValidPostgrestPrintableId, quotePostgrestInValue } = require('./lib/product-id.cjs');
+const {
+  isValidPostgrestPrintableId,
+  quotePostgrestInValue,
+  hashProductId16,
+} = require('./lib/product-id.cjs');
+
+const OPAQUE_CLICKREF2_RE = /^dr1:([0-9a-f]{16})(?::([A-Za-z0-9_-]{1,28}))?$/i;
+
+function parseOpaqueClickRef2(raw) {
+  const s = String(raw || '').trim();
+  const m = OPAQUE_CLICKREF2_RE.exec(s);
+  if (!m) return null;
+  return {
+    pidHash16: m[1].toLowerCase(),
+    clickToken: m[2] ? m[2] : null,
+  };
+}
 
 const IS_MAIN = require.main === module;
 
@@ -75,7 +91,7 @@ function finiteOrNull(val) {
   return Number.isFinite(n) ? n : null;
 }
 
-function normalizeAwinTransaction(tx) {
+function normalizeAwinTransaction(tx, lookup = null) {
   const txId = String(tx.id ?? tx.transactionId ?? '').trim();
   if (!txId) return null;
   const parts = Array.isArray(tx.transactionParts) ? tx.transactionParts : [];
@@ -168,9 +184,30 @@ function normalizeAwinTransaction(tx) {
 
   const status = numericCommission < 0 ? 'declined' : mapStatus(tx.commissionStatus);
 
+  let resolvedProductId = clickref2 && clickref2.startsWith('awin:') ? clickref2 : null;
+  if (!resolvedProductId && clickref2) {
+    const opaque = parseOpaqueClickRef2(clickref2);
+    if (opaque && lookup && typeof lookup === 'object') {
+      if (opaque.clickToken && lookup.productIdByClickId && typeof lookup.productIdByClickId.get === 'function') {
+        resolvedProductId = lookup.productIdByClickId.get(opaque.clickToken) || null;
+      }
+      if (!resolvedProductId && lookup.productIdByHash16 && typeof lookup.productIdByHash16.get === 'function') {
+        resolvedProductId = lookup.productIdByHash16.get(opaque.pidHash16) || null;
+      }
+      if (!resolvedProductId && Array.isArray(lookup.knownProductIds)) {
+        for (const pid of lookup.knownProductIds) {
+          if (pid && hashProductId16(pid) === opaque.pidHash16) {
+            resolvedProductId = String(pid);
+            break;
+          }
+        }
+      }
+    }
+  }
+
   return {
     transaction_id: txId,
-    product_id: clickref2 && clickref2.startsWith('awin:') ? clickref2 : null,
+    product_id: resolvedProductId,
     network: 'awin',
     commission_earned: Number(Math.max(0, Math.abs(numericCommission)).toFixed(2)),
     status,
@@ -343,7 +380,123 @@ async function awinFetch(url, token, attempt = 0) {
   return res.json();
 }
 
-async function upsertTransactionsResilient(supaUrl, pgHeaders, transactions, fetchFn = fetch) {
+async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactions, fetchFn = fetch) {
+  const clickTokens = new Set();
+  const unresolvedHashes = new Set();
+  const unresolvedAdvertiserIds = new Set();
+  const missingProductTxIds = new Set();
+
+  for (const tx of transactions) {
+    if (!tx) continue;
+    if (!tx.product_id && tx.clickref2) {
+      const opaque = parseOpaqueClickRef2(tx.clickref2);
+      if (opaque) {
+        if (opaque.clickToken) clickTokens.add(opaque.clickToken);
+        unresolvedHashes.add(opaque.pidHash16);
+        if (tx.advertiser_id && /^\d+$/.test(String(tx.advertiser_id))) {
+          unresolvedAdvertiserIds.add(String(tx.advertiser_id));
+        }
+      }
+    }
+    if (!tx.product_id && tx.transaction_id && isValidPostgrestPrintableId(String(tx.transaction_id))) {
+      missingProductTxIds.add(String(tx.transaction_id));
+    }
+  }
+
+  const productIdByClickId = new Map();
+  if (clickTokens.size > 0) {
+    const tokenList = [...clickTokens];
+    for (let i = 0; i < tokenList.length; i += 80) {
+      const chunk = tokenList
+        .slice(i, i + 80)
+        .map((id) => quotePostgrestInValue(id, 'awin-reconcile-clicks'))
+        .join(',');
+      const res = await fetchFn(
+        `${supaUrl}/rest/v1/outbound_clicks?click_id=in.(${encodeURIComponent(chunk)})&select=click_id,product_id`,
+        { headers: pgHeaders },
+      );
+      if (!res.ok) break;
+      for (const r of await res.json()) {
+        if (r?.click_id && r?.product_id) {
+          productIdByClickId.set(String(r.click_id), String(r.product_id));
+        }
+      }
+    }
+  }
+
+  const productIdByHash16 = new Map();
+  const stillNeedsHash = transactions.some((tx) => {
+    if (!tx || tx.product_id || !tx.clickref2) return false;
+    const opaque = parseOpaqueClickRef2(tx.clickref2);
+    if (!opaque) return false;
+    return !(opaque.clickToken && productIdByClickId.has(opaque.clickToken));
+  });
+
+  if (stillNeedsHash && unresolvedHashes.size > 0) {
+    const advFilter =
+      unresolvedAdvertiserIds.size > 0 ? `&merchant_id=in.(${[...unresolvedAdvertiserIds].join(',')})` : '';
+    for (let from = 0; ; from += 1000) {
+      const res = await fetchFn(
+        `${supaUrl}/rest/v1/deals?source=eq.awin${advFilter}&select=product_id&order=product_id.asc`,
+        { headers: { ...pgHeaders, Range: `${from}-${from + 999}` } },
+      );
+      if (!res.ok) break;
+      const rows = await res.json();
+      for (const r of rows) {
+        if (r?.product_id) {
+          const h = hashProductId16(r.product_id);
+          if (unresolvedHashes.has(h) && !productIdByHash16.has(h)) {
+            productIdByHash16.set(h, String(r.product_id));
+          }
+        }
+      }
+      if (rows.length < 1000 || productIdByHash16.size >= unresolvedHashes.size) break;
+    }
+  }
+
+  const existingProductByTxId = new Map();
+  if (missingProductTxIds.size > 0) {
+    const txIdList = [...missingProductTxIds];
+    for (let i = 0; i < txIdList.length; i += 80) {
+      const chunk = txIdList
+        .slice(i, i + 80)
+        .map((id) => quotePostgrestInValue(id, 'awin-reconcile-existing-tx'))
+        .join(',');
+      const res = await fetchFn(
+        `${supaUrl}/rest/v1/transactions?transaction_id=in.(${encodeURIComponent(chunk)})&product_id=not.is.null&select=transaction_id,product_id`,
+        { headers: pgHeaders },
+      );
+      if (!res.ok) break;
+      for (const r of await res.json()) {
+        if (r?.transaction_id && r?.product_id) {
+          existingProductByTxId.set(String(r.transaction_id), String(r.product_id));
+        }
+      }
+    }
+  }
+
+  return transactions.map((tx) => {
+    if (!tx || tx.product_id) return tx;
+    let resolved = null;
+    if (tx.clickref2) {
+      const opaque = parseOpaqueClickRef2(tx.clickref2);
+      if (opaque) {
+        if (opaque.clickToken && productIdByClickId.has(opaque.clickToken)) {
+          resolved = productIdByClickId.get(opaque.clickToken);
+        } else if (productIdByHash16.has(opaque.pidHash16)) {
+          resolved = productIdByHash16.get(opaque.pidHash16);
+        }
+      }
+    }
+    if (!resolved && tx.transaction_id && existingProductByTxId.has(String(tx.transaction_id))) {
+      resolved = existingProductByTxId.get(String(tx.transaction_id));
+    }
+    return resolved ? { ...tx, product_id: resolved } : tx;
+  });
+}
+
+async function upsertTransactionsResilient(supaUrl, pgHeaders, rawTransactions, fetchFn = fetch) {
+  const transactions = await resolveOpaqueTransactionReferences(supaUrl, pgHeaders, rawTransactions, fetchFn);
   const candidatePids = [...new Set(transactions.map((t) => t.product_id).filter(isValidPostgrestPrintableId))];
   const existingPids = new Set();
   let pidLookupOk = true;
@@ -601,7 +754,9 @@ module.exports = {
   finiteOrNull,
   splitDateWindows,
   mapStatus,
+  parseOpaqueClickRef2,
   normalizeAwinTransaction,
+  resolveOpaqueTransactionReferences,
   summarizeLedger,
   resolveProgrammeEpcAssessment,
   resolveProgrammeEpcEur,

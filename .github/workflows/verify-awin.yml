@@ -72,6 +72,7 @@ jobs:
       # that works without platform-specific parsing. Conservative: never hides
       # on a block or transient error.
       - name: Liveness-check non-Shopify sellers
+        if: ${{ !cancelled() }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}

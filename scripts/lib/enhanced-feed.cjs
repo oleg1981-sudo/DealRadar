@@ -21,7 +21,7 @@
 
 const { normalizeBrand } = require('./brand-normalize.cjs');
 const { isGiftCardProduct, nameOverrideCategory } = require('./awin-category.cjs');
-const { isValidRawMerchantItemId } = require('./product-id.cjs');
+const { isValidRawMerchantItemId, buildCollisionSafeDealSlug } = require('./product-id.cjs');
 
 const PRICE_RE = /^(\d+(?:[.,]\d+)?) ?([A-Z]{3})$/;
 
@@ -165,10 +165,23 @@ function normalizeEnhancedRow(g, ctx) {
   const condition = g('condition').trim().toLowerCase();
   if (condition && condition !== 'new') return null;
 
-  const advertiserId = g('advertiser_id').trim();
-  const id = g('id').trim();
+  // Validate untouched identifier columns BEFORE any trimming or text repair so distinct corrupted IDs
+  // (e.g. `X\u00811` vs `X1` or `\tX1`) can never silently merge during deduplication.
+  const rawAdvertiserId = String(g('advertiser_id') ?? '');
+  const rawId = String(g('id') ?? '');
   const deepLink = g('aw_deep_link').trim();
-  if (!advertiserId || !/^\d+$/.test(advertiserId) || !isValidRawMerchantItemId(id) || !deepLink) return null;
+  if (!rawAdvertiserId || rawAdvertiserId !== rawAdvertiserId.trim() || !/^\d+$/.test(rawAdvertiserId)) {
+    return null;
+  }
+  if (!isValidRawMerchantItemId(rawId)) {
+    if (rawId && typeof ctx.onInvalidProductId === 'function') {
+      ctx.onInvalidProductId(rawId);
+    }
+    return null;
+  }
+  if (!deepLink) return null;
+  const advertiserId = rawAdvertiserId;
+  const id = rawId;
 
   // Drop prescription-only medicines (HWG) and store gift cards (non-product, 0% commission).
   if (ctx.isPrescriptionOnly && ctx.isPrescriptionOnly(g('title'), g('description'))) return null;
@@ -227,9 +240,13 @@ function normalizeEnhancedRow(g, ctx) {
     ? { ...(baseAttrs || {}), _category_defaulted: 'true' }
     : baseAttrs;
 
+  const productId = `awin:${ctx.country}:adv${advertiserId}:${id}`;
+  const productName = g('title').trim();
+
   return {
-    product_id: `awin:${ctx.country}:adv${advertiserId}:${id}`,
-    product_name: g('title').trim(),
+    product_id: productId,
+    slug: buildCollisionSafeDealSlug(productName, productId),
+    product_name: productName,
     shop_name: g('advertiser_name').trim(),
     shop_url: deepLink,
     shop_logo_url: null,

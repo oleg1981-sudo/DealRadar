@@ -48,7 +48,12 @@ const path = require('path');
 const { reduceMerchantHtml } = require('./lib/description.cjs');
 const { extractPageContent, jsonLdBlocks } = require('./lib/extractors/page-content.cjs');
 const { HIGH_EV_LEGACY_ALLOWLIST, matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
-const { encodePostgrestEqValue, isValidPostgrestPrintableId, quotePostgrestInValue } = require('./lib/product-id.cjs');
+const {
+  encodePostgrestEqValue,
+  isValidPostgrestPrintableId,
+  quotePostgrestInValue,
+  parsePostgrestAffectedResult,
+} = require('./lib/product-id.cjs');
 const { isSafePublicIp, isSafePublicUrl, safeFetch } = require('./lib/safe-fetch.cjs');
 
 const args = process.argv.slice(2);
@@ -168,6 +173,12 @@ function pickVariant(variants, deal, variantId, inCents = true) {
     if (variantsWithSku.length > 0) {
       const dealSkuUpper = rawDealSku.toUpperCase();
       const skuMatches = variantsWithSku.filter((v) => v.sku.trim().toUpperCase() === dealSkuUpper);
+      if (skuMatches.length >= 1) {
+        // Reject contradictory identity whenever `merchant_sku` also collides with a different variant's numeric ID.
+        if (byId.some((idVar) => !skuMatches.includes(idVar))) {
+          return null;
+        }
+      }
       if (skuMatches.length > 1) {
         const hasUnavailable = skuMatches.some((v) => v?.available === false);
         const hasNonUnavailable = skuMatches.some((v) => v?.available !== false);
@@ -190,10 +201,6 @@ function pickVariant(variants, deal, variantId, inCents = true) {
         return best;
       }
       if (skuMatches.length === 1) {
-        // Reject contradictory identity when `merchant_sku` collides with a different variant's numeric ID.
-        if (byId.length === 1 && byId[0] !== skuMatches[0]) {
-          return null;
-        }
         return skuMatches[0];
       }
       if (byId.length === 1) return byId[0];
@@ -506,13 +513,16 @@ function extractHtmlOfferState(html, deal = {}) {
 
   let chosen = null;
   const unpricedSkuUnavailable = unpricedUnavailableCandidates.filter((c) => c.skuMatch);
-  const hasAnySkuCandidate = candidates.some((c) => c.skuMatch) || unpricedSkuUnavailable.length > 0;
-  if (candidates.length > 0) {
+  const allSkuOffers = [...candidates.filter((c) => c.skuMatch), ...unpricedSkuUnavailable];
+  const hasConflictingSkuAvailability =
+    allSkuOffers.some((c) => c.available === false) && allSkuOffers.some((c) => c.available !== false);
+  const hasAnySkuCandidate = allSkuOffers.length > 0;
+  if (hasConflictingSkuAvailability) {
+    // Conflicting duplicate-SKU availability (whether priced or unpriced): refuse to certify live.
+    chosen = null;
+  } else if (candidates.length > 0) {
     const skuMatched = candidates.filter((c) => c.skuMatch && isPlausibleSkuMatchedPrice(c.price, targetPrice));
-    if (skuMatched.length > 0 && unpricedSkuUnavailable.length > 0 && skuMatched.some((c) => c.available !== false)) {
-      // Conflicting duplicate-SKU availability (one priced in-stock, one unpriced out-of-stock): refuse to certify live.
-      chosen = null;
-    } else if (skuMatched.length === 0 && unpricedSkuUnavailable.length > 0) {
+    if (skuMatched.length === 0 && unpricedSkuUnavailable.length > 0) {
       chosen = unpricedSkuUnavailable[0];
     } else {
       const pool = skuMatched.length > 0
@@ -978,12 +988,20 @@ function patchBody(fields, klass, hasContent, outcome) {
 
 async function applyPatch(productId, fields, klass, hasContent, outcome, fetchFn = fetch) {
   const encodedId = encodePostgrestEqValue(productId, 'verify-awin');
-  const r = await fetchFn(`${BASE}/rest/v1/deals?product_id=eq.${encodedId}`, {
+  const r = await fetchFn(`${BASE}/rest/v1/deals?product_id=eq.${encodedId}&select=product_id`, {
     method: 'PATCH',
-    headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+    headers: {
+      ...SUPA,
+      'Content-Type': 'application/json',
+      Prefer: 'return=representation,count=exact',
+    },
     body: JSON.stringify(patchBody(fields, klass, hasContent, outcome)),
   });
   if (!r.ok) throw new Error(`patch ${productId}: HTTP ${r.status} ${await r.text()}`);
+  const affected = await parsePostgrestAffectedResult(r, [productId]);
+  if (affected.count < 1) {
+    throw new Error(`patch ${productId}: matched 0 rows`);
+  }
 }
 
 /** Liveness heartbeat: refresh last_updated (+last_verified) on checked-and-
@@ -1002,13 +1020,26 @@ async function touchBatch(ids, liveness, fetchFn = fetch) {
     : (contentCols ? { last_verified: now } : null);
   if (!body) return; // content-class watermark impossible pre-migration — skip, never bump last_updated
   for (let i = 0; i < safeIds.length; i += 80) {
-    const chunk = safeIds.slice(i, i + 80).map((id) => quotePostgrestInValue(id, 'verify-awin')).join(',');
-    const r = await fetchFn(`${BASE}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})`, {
-      method: 'PATCH',
-      headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-      body: JSON.stringify(body),
-    });
+    const chunkIds = safeIds.slice(i, i + 80);
+    const chunk = chunkIds.map((id) => quotePostgrestInValue(id, 'verify-awin')).join(',');
+    const r = await fetchFn(
+      `${BASE}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})&select=product_id`,
+      {
+        method: 'PATCH',
+        headers: {
+          ...SUPA,
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation,count=exact',
+        },
+        body: JSON.stringify(body),
+      },
+    );
     if (!r.ok) throw new Error(`touch batch: HTTP ${r.status} ${await r.text()}`);
+    const affected = await parsePostgrestAffectedResult(r, chunkIds);
+    if (affected.count < chunkIds.length) {
+      touchFailures += chunkIds.length - affected.count;
+      console.warn(`[verify] touch batch matched ${affected.count}/${chunkIds.length} rows`);
+    }
   }
 }
 
@@ -1296,7 +1327,6 @@ if (IS_MAIN) (async () => {
       serviceRoleKey: KEY,
       allowlistIds: HIGH_EV_LEGACY_ALLOWLIST,
       staleFeedAdvIds,
-      now: new Date(),
       dryRun: false,
     });
     console.log(`[verify] promo-match: checked=${pm.checked} matched=${pm.matched} unlocked=${pm.unlocked} skippedStale=${pm.skippedStale} rehidden=${pm.rehidden}`);

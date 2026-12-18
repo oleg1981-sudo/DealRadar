@@ -87,6 +87,8 @@ const TERTIARY_SUBID_PARAM: Record<string, string> = {
   cj: 'subid3',
 };
 
+import { hashProductId16 } from './product-id';
+
 export interface AffiliateDecorationOptions {
   shopUrl: string;
   source: string;
@@ -95,9 +97,25 @@ export interface AffiliateDecorationOptions {
   productId?: string;
   channel?: string;
   gaSubId?: string;
+  clickId?: string;
 }
 
 export const AWIN_MAX_CLICKREF_LEN = 50;
+export const AWIN_OPAQUE_REF_PREFIX = 'dr1:';
+
+const OPAQUE_CLICKREF2_RE = /^dr1:([0-9a-f]{16})(?::([A-Za-z0-9_-]{1,28}))?$/i;
+
+export function parseOpaqueAwinClickRef2(
+  raw: string | null | undefined,
+): { pidHash16: string; clickToken: string | null } | null {
+  const s = (raw || '').trim();
+  const m = OPAQUE_CLICKREF2_RE.exec(s);
+  if (!m) return null;
+  return {
+    pidHash16: m[1].toLowerCase(),
+    clickToken: m[2] ? m[2] : null,
+  };
+}
 
 /**
  * Recover the productId from a postback's primary sub-id and optional
@@ -109,8 +127,13 @@ export const AWIN_MAX_CLICKREF_LEN = 50;
  * whenever `subid` hits the 50-char boundary or `secondaryId` extends `decoded`.
  */
 export function resolvePostbackProductId(subid: string, secondaryId: string): string | null {
-  const decoded = decodeSubId(subid)?.productId ?? null;
   const fallback = secondaryId.trim();
+  if (parseOpaqueAwinClickRef2(fallback)) {
+    // Opaque long-ID reference (`dr1:<16hex>[:<clickId>]`): caller resolves against `outbound_clicks` / `deals`
+    // rather than accepting a 50-char-truncated primary `clickref` hex decode.
+    return null;
+  }
+  const decoded = decodeSubId(subid)?.productId ?? null;
   if (!fallback) return decoded;
   if (decoded === null) return fallback;
   if (subid.length >= AWIN_MAX_CLICKREF_LEN || (fallback.startsWith(decoded) && fallback.length > decoded.length)) {
@@ -120,7 +143,7 @@ export function resolvePostbackProductId(subid: string, secondaryId: string): st
 }
 
 export function decorateAffiliateUrl(options: AffiliateDecorationOptions): string {
-  const { shopUrl, source, country, category, productId, channel, gaSubId } = options;
+  const { shopUrl, source, country, category, productId, channel, gaSubId, clickId } = options;
   const param = SUBID_PARAM[source];
   if (!param || !shopUrl) return shopUrl;
   try {
@@ -128,9 +151,16 @@ export function decorateAffiliateUrl(options: AffiliateDecorationOptions): strin
     url.searchParams.set(param, buildSubId(country, category, productId));
     // AWIN caps each clickref* parameter at 50 characters, which hex-encoded
     // productIds exceed (~75 chars). Mirror raw productId in clickref2 when it
-    // fits within 50 chars so postback attribution survives truncation.
-    if (source === 'awin' && productId && productId.length <= AWIN_MAX_CLICKREF_LEN) {
-      url.searchParams.set('clickref2', productId);
+    // fits within 50 chars; when >50 chars, emit a bounded <=49-char opaque
+    // reference `dr1:<16hex_pid_digest>[:<click_token>]` backed by `outbound_clicks` and `deals`.
+    if (source === 'awin' && productId) {
+      if (productId.length <= AWIN_MAX_CLICKREF_LEN) {
+        url.searchParams.set('clickref2', productId);
+      } else {
+        const pidHash = hashProductId16(productId);
+        const clickToken = (clickId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 28);
+        url.searchParams.set('clickref2', clickToken ? `dr1:${pidHash}:${clickToken}` : `dr1:${pidHash}`);
+      }
     }
     if (gaSubId) {
       const tertiaryParam = TERTIARY_SUBID_PARAM[source];

@@ -8,6 +8,7 @@ import { isActiveCountry } from '@/lib/geo/countries';
 import {
   computeVoucherSavings,
   isPromotionApplicableToDeal,
+  resolveEffectivePromoCommercials,
   resolveVerifiedOffer,
 } from '@/lib/offers/resolve-verified-offer';
 import { dedupeRevokedPromotions, isShopperOfferPromotion } from '@/lib/offers/voucher-hub';
@@ -379,18 +380,28 @@ async function runTool(name: string, args: Record<string, unknown>) {
     const { revoked, revokedCodes } = dedupeRevokedPromotions(promos);
     const active = deal?.hidden
       ? []
-      : promos.filter(
-          (p) =>
-            p.status === 'active' &&
-            Boolean(p.code && p.code.trim()) &&
-            isShopperOfferPromotion(p) &&
-            !revokedCodes.has(`${p.advertiserId || ''}:${p.code!.trim().toUpperCase()}`) &&
-            (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
-            (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs) &&
-            (deal
-              ? computeVoucherSavings(deal.salePrice, p, deal.currency) > 0 && isPromotionApplicableToDeal(deal, p)
-              : (p.currency || 'EUR').trim().toUpperCase() === 'EUR'),
-        );
+      : promos
+          .filter(
+            (p) =>
+              p.status === 'active' &&
+              Boolean(p.code && p.code.trim()) &&
+              isShopperOfferPromotion(p) &&
+              !revokedCodes.has(`${p.advertiserId || ''}:${p.code!.trim().toUpperCase()}`) &&
+              (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
+              (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs) &&
+              (deal
+                ? computeVoucherSavings(deal.salePrice, p, deal.currency) > 0 && isPromotionApplicableToDeal(deal, p)
+                : (p.currency || 'EUR').trim().toUpperCase() === 'EUR'),
+          )
+          .map((p) => {
+            const commercials = resolveEffectivePromoCommercials(p);
+            return {
+              ...p,
+              discountType: commercials.discountType,
+              discountValue: commercials.discountValue,
+              minSpend: commercials.effectiveMinSpend ?? p.minSpend,
+            };
+          });
     const resolvedMerchantLabel =
       deal?.shopName ||
       active[0]?.advertiserName ||

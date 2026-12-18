@@ -690,4 +690,183 @@ describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
     expect(checkBody.active_count).toBe(0);
     expect(checkBody.active_promotions).toEqual([]);
   });
+
+  it('enforces German regional rates, spending-instruction floors, market-headed exclusions, fixed-discount caps, and strict > cent thresholds across MCP tools', async () => {
+    const { createRequire } = await import('node:module');
+    const cjsReq = createRequire(import.meta.url);
+    const { normalizePromotion } = cjsReq('../../../../scripts/sync-awin-promotions.cjs');
+
+    h.deal = {
+      ...h.deal!,
+      productId: 'awin:DE:adv19810:item-300',
+      slug: 'shark-300-item',
+      productName: 'Shark Staubsauger 300',
+      shopName: 'SharkNinja DE',
+      merchantId: '19810',
+      salePrice: 300,
+      originalPrice: 300,
+      discountPercent: 0,
+      currency: 'EUR',
+      hidden: false,
+    };
+
+    // 1. Regional rate heading: "Österreich: 20% Rabatt. Deutschland: 10% Rabatt" -> €270 (10%) on €300 DE deal
+    const regNorm = normalizePromotion({
+      id: 'reg-de-10',
+      advertiserId: '19810',
+      voucherCode: 'REGDE10',
+      title: 'Österreich: 20% Rabatt. Deutschland: 10% Rabatt',
+      currency: 'EUR',
+    });
+    h.merchantPromos = [
+      {
+        promotionId: regNorm.promotion_id,
+        advertiserId: '19810',
+        advertiserName: 'SharkNinja DE',
+        code: regNorm.code,
+        title: regNorm.title,
+        discountType: regNorm.discount_type,
+        discountValue: regNorm.discount_value,
+        minSpend: regNorm.min_spend,
+        currency: 'EUR',
+        status: 'active',
+      },
+    ];
+    const regOffer = (
+      await (
+        await POST(
+          rpcReq({
+            jsonrpc: '2.0',
+            id: 50,
+            method: 'tools/call',
+            params: { name: 'find_exact_offer', arguments: { slug: 'shark-300-item' } },
+          }),
+        )
+      ).json()
+    ).result.structuredContent;
+    expect(regOffer.effective_price).toBe(270);
+
+    // 2. Spending instructions + market-headed exclusion + contradictory fixed > maxCap all evaluate to €300 / active_count=0 on €300 deal
+    const spendEn = normalizePromotion({
+      id: 'spend-en',
+      advertiserId: '19810',
+      voucherCode: 'SPEND150EN',
+      title: 'Voucher: spend €150 on everything',
+      currency: 'EUR',
+    });
+    const spendDe = normalizePromotion({
+      id: 'spend-de',
+      advertiserId: '19810',
+      voucherCode: 'SPEND150DE',
+      title: 'Gutschein: ab mindestens 150 € auf alles',
+      currency: 'EUR',
+    });
+    const headedExcl = normalizePromotion({
+      id: 'de-excl-250',
+      advertiserId: '19810',
+      voucherCode: 'DEEXCL250',
+      title: '10% Rabatt',
+      terms: 'Deutschland: Produkte ab €250 sind ausgeschlossen',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    const contraCap = normalizePromotion({
+      id: 'contra-cap-20-10',
+      advertiserId: '19810',
+      voucherCode: 'CONTRA20',
+      title: '20 € Rabatt',
+      terms: 'Maximaler Rabatt: €10',
+      discountType: 'fixed',
+      discountValue: 20,
+      currency: 'EUR',
+    });
+    h.merchantPromos = [spendEn, spendDe, headedExcl, contraCap].map((p) => ({
+      promotionId: p.promotion_id,
+      advertiserId: '19810',
+      advertiserName: 'SharkNinja DE',
+      code: p.code,
+      title: p.title,
+      terms: p.terms,
+      discountType: p.discount_type,
+      discountValue: p.discount_value,
+      minSpend: p.min_spend,
+      currency: 'EUR',
+      status: 'active',
+    }));
+
+    const blockedOffer = (
+      await (
+        await POST(
+          rpcReq({
+            jsonrpc: '2.0',
+            id: 51,
+            method: 'tools/call',
+            params: { name: 'find_exact_offer', arguments: { slug: 'shark-300-item' } },
+          }),
+        )
+      ).json()
+    ).result.structuredContent;
+    expect(blockedOffer.effective_price).toBe(300);
+    expect(blockedOffer.best_voucher).toBeNull();
+
+    const blockedCheck = (
+      await (
+        await POST(
+          rpcReq({
+            jsonrpc: '2.0',
+            id: 52,
+            method: 'tools/call',
+            params: { name: 'check_voucher', arguments: { slug: 'shark-300-item' } },
+          }),
+        )
+      ).json()
+    ).result.structuredContent;
+    expect(blockedCheck.active_count).toBe(0);
+
+    // 3. Strict `>` ("10% off orders over €150") rejects exact €150.00 and discounts €150.01
+    h.merchantPromos = [
+      {
+        promotionId: 'strict-over-150',
+        advertiserId: '19810',
+        advertiserName: 'SharkNinja DE',
+        code: 'OVER150',
+        title: '10% off orders over €150',
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        currency: 'EUR',
+        status: 'active',
+      },
+    ];
+    h.deal = { ...h.deal!, salePrice: 150, originalPrice: 150, slug: 'shark-150-exact' };
+    const exact150Offer = (
+      await (
+        await POST(
+          rpcReq({
+            jsonrpc: '2.0',
+            id: 53,
+            method: 'tools/call',
+            params: { name: 'find_exact_offer', arguments: { slug: 'shark-150-exact' } },
+          }),
+        )
+      ).json()
+    ).result.structuredContent;
+    expect(exact150Offer.effective_price).toBe(150);
+
+    h.deal = { ...h.deal!, salePrice: 150.01, originalPrice: 150.01, slug: 'shark-15001' };
+    const over150Offer = (
+      await (
+        await POST(
+          rpcReq({
+            jsonrpc: '2.0',
+            id: 54,
+            method: 'tools/call',
+            params: { name: 'find_exact_offer', arguments: { slug: 'shark-15001' } },
+          }),
+        )
+      ).json()
+    ).result.structuredContent;
+    expect(over150Offer.effective_price).toBe(135.01);
+  });
 });

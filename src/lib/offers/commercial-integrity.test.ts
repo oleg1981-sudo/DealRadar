@@ -3021,7 +3021,7 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     expect(JSON.stringify(mainOpsWrites[0])).not.toContain('491601234567');
     expect(JSON.stringify(mainOpsWrites[0])).toContain('whatsapp:v2_');
 
-    // Service-role-derived v2 checkpoint migrates seamlessly when BROADCAST_KEY_SALT is introduced on the next run
+    // Service-role-derived v2 checkpoint migrates cleanly when BROADCAST_KEY_SALT is introduced on the next run
     const saltMigrationDeals = [
       {
         product_id: 'awin:DE:adv19810:salt-1',
@@ -3794,7 +3794,8 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
       });
       expect(norm?.discount_type, mbwTitle).toBeNull();
       expect(norm?.discount_value, mbwTitle).toBeNull();
-      expect(norm?.min_spend, mbwTitle).toBe(150);
+      const expectedFloor = mbwTitle === 'Coupon: orders over €150' ? 150.01 : 150;
+      expect(norm?.min_spend, mbwTitle).toBe(expectedFloor);
       const runtime = makePromo({
         promotionId: String(norm?.promotion_id),
         advertiserId: '19810',
@@ -4353,5 +4354,672 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
       'utf8',
     );
     expect(pdpSource).toContain('loadFreshMerchantPromotionsForPdp');
+  });
+
+  it('enforces linear-time whitespace semantics, market-headed clauses, strict > cent floors, fixed-discount caps, untouched feed IDs, collision-safe slugs, zero-row PostgREST accounting, per-chunk clock checks, partial-sync revalidation, solar cable compounds, capsule taxonomy, long-ID clickref2 digests, and well-formed Unicode truncation', async () => {
+    const syncModule = req('../../../scripts/sync-awin-promotions.cjs');
+    const ingestModule = req('../../../scripts/ingest-awin.cjs');
+    const verifyModule = req('../../../scripts/verify-awin.cjs');
+    const livenessModule = req('../../../scripts/verify-liveness.cjs');
+    const reconcileModule = req('../../../scripts/awin-reconcile.cjs');
+    const productIdModule = req('../../../scripts/lib/product-id.cjs');
+    const fsNode = req('node:fs');
+    const pathNode = req('node:path');
+    const { decorateAffiliateUrl } = await import('@/lib/utils/affiliate');
+    const { isValidCanonicalProductId: tsIsValidPid } = await import('@/lib/utils/product-id');
+
+    const deal150Exact = makeDeal({
+      productId: 'awin:DE:adv19810:item-15000',
+      merchantId: '19810',
+      salePrice: 150,
+      originalPrice: 150,
+      discountPercent: 0,
+      currency: 'EUR',
+    });
+    const deal15001 = makeDeal({
+      productId: 'awin:DE:adv19810:item-15001',
+      merchantId: '19810',
+      salePrice: 150.01,
+      originalPrice: 150.01,
+      discountPercent: 0,
+      currency: 'EUR',
+    });
+    const deal100 = makeDeal({
+      productId: 'awin:DE:adv19810:item-100',
+      merchantId: '19810',
+      salePrice: 100,
+      originalPrice: 100,
+      discountPercent: 0,
+      currency: 'EUR',
+    });
+    const deal200 = makeDeal({
+      productId: 'awin:DE:adv19810:item-200',
+      merchantId: '19810',
+      salePrice: 200,
+      originalPrice: 200,
+      discountPercent: 0,
+      currency: 'EUR',
+    });
+    const deal260 = makeDeal({
+      productId: 'awin:DE:adv19810:item-260',
+      merchantId: '19810',
+      salePrice: 260,
+      originalPrice: 260,
+      discountPercent: 0,
+      currency: 'EUR',
+    });
+    const deal300 = makeDeal({
+      productId: 'awin:DE:adv19810:item-300',
+      merchantId: '19810',
+      salePrice: 300,
+      originalPrice: 300,
+      discountPercent: 0,
+      currency: 'EUR',
+    });
+
+    // 1. Linear-time O(N) whitespace resilience: 32,000 spaces in promotion terms complete well under 150ms
+    const adversarialSpacesTerms = `Produkte ab 250 EUR${' '.repeat(31_900)}sind nicht ausgeschlossen`;
+    const t0 = Date.now();
+    const wsNorm = normalizePromotion({
+      id: 'ws-32k',
+      advertiserId: '19810',
+      voucherCode: 'WS10',
+      title: '10% Rabatt',
+      terms: adversarialSpacesTerms,
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    const wsPromo = makePromo({
+      promotionId: 'ws-32k',
+      advertiserId: '19810',
+      code: 'WS10',
+      title: '10% Rabatt',
+      terms: adversarialSpacesTerms,
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: (wsNorm?.min_spend as number) ?? null,
+      currency: 'EUR',
+    });
+    resolveVerifiedOffer({ deal: deal300, promotions: [wsPromo], baseUrl: 'https://dealradar.me' });
+    cjsPromoMatch.isPromotionApplicableToDeal(deal300, wsPromo);
+    expect(Date.now() - t0).toBeLessThan(150);
+
+    // 2. Market-scoped headings: shared slashes, mid-sentence conjunctions, uppercase NICHT IN DE, France lock, and DE regional discount rate
+    const sharedSlashNorm = normalizePromotion({
+      id: 'shared-de-at',
+      advertiserId: '19810',
+      voucherCode: 'DEAT150',
+      title: '10% Rabatt',
+      terms: 'Deutschland/Österreich: ab 150 EUR. MBW 50 EUR.',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    expect(sharedSlashNorm?.min_spend).toBe(150);
+
+    const midConjNorm = normalizePromotion({
+      id: 'mid-conj',
+      advertiserId: '19810',
+      voucherCode: 'DE50UND',
+      title: '10% Rabatt',
+      terms: 'Deutschland: ab 50 EUR und Österreich: ab 150 EUR',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    expect(midConjNorm?.min_spend).toBe(50);
+    const midConjPromo = makePromo({
+      promotionId: 'mid-conj',
+      advertiserId: '19810',
+      code: 'DE50UND',
+      title: '10% Rabatt',
+      terms: 'Deutschland: ab 50 EUR und Österreich: ab 150 EUR',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+      currency: 'EUR',
+    });
+    expect(
+      resolveVerifiedOffer({ deal: deal100, promotions: [midConjPromo], baseUrl: 'https://dealradar.me' }).effectivePrice,
+    ).toBe(90);
+
+    for (const ineligibleTerms of ['NICHT IN DE', 'Nur gültig in Frankreich', 'Valid only in France']) {
+      const blockedNorm = normalizePromotion({
+        id: `blk-${ineligibleTerms}`,
+        advertiserId: '19810',
+        voucherCode: 'BLK10',
+        title: '10% Rabatt',
+        terms: ineligibleTerms,
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+      });
+      expect(blockedNorm?.discount_value, ineligibleTerms).toBeNull();
+      const blockedPromo = makePromo({
+        promotionId: `blk-${ineligibleTerms}`,
+        advertiserId: '19810',
+        code: 'BLK10',
+        title: '10% Rabatt',
+        terms: ineligibleTerms,
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+      });
+      expect(
+        resolveVerifiedOffer({ deal: deal300, promotions: [blockedPromo], baseUrl: 'https://dealradar.me' })
+          .effectivePrice,
+        ineligibleTerms,
+      ).toBe(300);
+      expect(cjsPromoMatch.isPromotionApplicableToDeal(deal300, blockedPromo), ineligibleTerms).toBe(false);
+    }
+
+    const regionalRateNorm = normalizePromotion({
+      id: 'reg-rate',
+      advertiserId: '19810',
+      voucherCode: 'REG10',
+      title: 'Österreich: 20% Rabatt. Deutschland: 10% Rabatt',
+      currency: 'EUR',
+    });
+    expect(regionalRateNorm?.discount_type).toBe('percentage');
+    expect(regionalRateNorm?.discount_value).toBe(10);
+    const regionalRateRuntime = makePromo({
+      promotionId: 'reg-rate-raw',
+      advertiserId: '19810',
+      code: 'REG10',
+      title: 'Österreich: 20% Rabatt. Deutschland: 10% Rabatt',
+      discountType: 'percentage',
+      discountValue: 20,
+      currency: 'EUR',
+    });
+    expect(
+      resolveVerifiedOffer({ deal: deal300, promotions: [regionalRateRuntime], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(270);
+    expect(cjsPromoMatch.computeVoucherSavings(300, regionalRateRuntime, 'EUR')).toBe(30);
+
+    // 3. Market heading before postfix exclusion ("Deutschland: Produkte ab €250 sind ausgeschlossen") stays an upper-bound exclusion
+    const deHeadedExclusionNorm = normalizePromotion({
+      id: 'de-headed-excl',
+      advertiserId: '19810',
+      voucherCode: 'DEEXCL',
+      title: '10% Rabatt',
+      terms: 'Deutschland: Produkte ab €250 sind ausgeschlossen',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    expect(deHeadedExclusionNorm?.min_spend).toBeNull();
+    const deHeadedExclusionPromo = makePromo({
+      promotionId: 'de-headed-excl',
+      advertiserId: '19810',
+      code: 'DEEXCL',
+      title: '10% Rabatt',
+      terms: 'Deutschland: Produkte ab €250 sind ausgeschlossen',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: deHeadedExclusionNorm?.min_spend ?? null,
+      currency: 'EUR',
+    });
+    expect(
+      resolveVerifiedOffer({ deal: deal200, promotions: [deHeadedExclusionPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(180);
+    expect(
+      resolveVerifiedOffer({ deal: deal260, promotions: [deHeadedExclusionPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(260);
+    expect(
+      resolveVerifiedOffer({ deal: deal300, promotions: [deHeadedExclusionPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(300);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(deal200, deHeadedExclusionPromo)).toBe(true);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(deal300, deHeadedExclusionPromo)).toBe(false);
+
+    // 4. Spending instructions never manufacture fixed discounts, strict `>` rejects exact €150.00, and contradictory fixed > maxCap fails closed
+    for (const spendInstruction of [
+      'Voucher: spend €150 on everything',
+      'Gutschein: ab mindestens 150 € auf alles',
+    ]) {
+      const spNorm = normalizePromotion({
+        id: `sp-${spendInstruction.slice(0, 10)}`,
+        advertiserId: '19810',
+        voucherCode: 'SPEND150',
+        title: spendInstruction,
+        currency: 'EUR',
+      });
+      expect(spNorm?.discount_type, spendInstruction).toBeNull();
+      expect(spNorm?.discount_value, spendInstruction).toBeNull();
+      expect(spNorm?.min_spend, spendInstruction).toBe(150);
+    }
+
+    const strictOverPromo = makePromo({
+      promotionId: 'strict-over-150',
+      advertiserId: '19810',
+      code: 'OVER150',
+      title: '10% off orders over €150',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+      currency: 'EUR',
+    });
+    expect(
+      resolveVerifiedOffer({ deal: deal150Exact, promotions: [strictOverPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(150);
+    expect(
+      resolveVerifiedOffer({ deal: deal15001, promotions: [strictOverPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(135.01);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(deal150Exact, strictOverPromo)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(deal15001, strictOverPromo)).toBe(true);
+
+    const contradictoryCapNorm = normalizePromotion({
+      id: 'contra-cap',
+      advertiserId: '19810',
+      voucherCode: 'CAP10',
+      title: '20 € Rabatt',
+      terms: 'Maximaler Rabatt: €10',
+      discountType: 'fixed',
+      discountValue: 20,
+      currency: 'EUR',
+    });
+    expect(contradictoryCapNorm?.discount_value).toBeNull();
+    const contradictoryCapPromo = makePromo({
+      promotionId: 'contra-cap',
+      advertiserId: '19810',
+      code: 'CAP10',
+      title: '20 € Rabatt',
+      terms: 'Maximaler Rabatt: €10',
+      discountType: 'fixed',
+      discountValue: 20,
+      currency: 'EUR',
+    });
+    expect(isShopperOfferPromotion(contradictoryCapPromo)).toBe(false);
+    expect(
+      resolveVerifiedOffer({ deal: deal300, promotions: [contradictoryCapPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(300);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(deal300, contradictoryCapPromo)).toBe(false);
+
+    // 5. Untouched feed IDs reject C1 control characters (`X\u00811` at €90 does not overwrite `X1` at €100),
+    // paired astral emoji surrogates pass, lone surrogates fail, and `X/1` vs `X-1` slugs never collide.
+    expect(productIdModule.isValidCanonicalProductId('awin:DE:adv19810:item-💡')).toBe(true);
+    expect(tsIsValidPid('awin:DE:adv19810:item-💡')).toBe(true);
+    expect(productIdModule.isValidCanonicalProductId('awin:DE:adv19810:item-\ud83d')).toBe(false);
+    expect(tsIsValidPid('awin:DE:adv19810:item-\ud83d')).toBe(false);
+
+    const feedListRes = await ingestModule.runFeedListFeeds(
+      { byCategory: new Map(), byMerchant: new Map(), fillRates: null },
+      {
+        feedUrl: 'https://productdata.awin.com/datafeed/download/apikey/deadbeef01/cid/1/',
+        fetchTextFn: async () =>
+          [
+            'Advertiser ID,Advertiser Name,Primary Region,Membership Status,Datafeed Format,Feed ID,Language,URL,Last Imported',
+            '19810,SharkNinja DE,DE,active,Google,F901,German,https://feeds.example/f901.csv,2026-12-18 01:00:00',
+          ].join('\n'),
+        ingestFn: async (_url: string, onHeader: (h: string[]) => void, onRow: (c: string[]) => void) => {
+          onHeader([
+            'id',
+            'advertiser_id',
+            'advertiser_name',
+            'title',
+            'description',
+            'price',
+            'sale_price',
+            'availability',
+            'condition',
+            'aw_deep_link',
+            'google_product_category',
+          ]);
+          onRow([
+            'X\u00811',
+            '19810',
+            'SharkNinja DE',
+            'Corrupted Item',
+            'Desc',
+            '120.00 EUR',
+            '90.00 EUR',
+            'in_stock',
+            'new',
+            'https://www.awin1.com/cread.php?awinmid=19810',
+            'Home & Garden > Household Appliances',
+          ]);
+          onRow([
+            'X1',
+            '19810',
+            'SharkNinja DE',
+            'Clean Item',
+            'Desc',
+            '120.00 EUR',
+            '100.00 EUR',
+            'in_stock',
+            'new',
+            'https://www.awin1.com/cread.php?awinmid=19810',
+            'Home & Garden > Household Appliances',
+          ]);
+          return 512;
+        },
+        now: new Date('2026-12-18T12:00:00Z'),
+      },
+    );
+    expect(feedListRes.enhancedRows).toHaveLength(1);
+    expect(feedListRes.enhancedRows[0].product_id).toBe('awin:DE:adv19810:X1');
+    expect(feedListRes.enhancedRows[0].sale_price).toBe(100);
+    expect(feedListRes.perFeed[0].rejectedInvalidIds).toBe(1);
+
+    const slugLower = productIdModule.buildCollisionSafeDealSlug('Shark Handstaubsauger', 'awin:DE:adv19810:x-1');
+    const slugSlash = productIdModule.buildCollisionSafeDealSlug('Shark Handstaubsauger', 'awin:DE:adv19810:X/1');
+    const slugDash = productIdModule.buildCollisionSafeDealSlug('Shark Handstaubsauger', 'awin:DE:adv19810:X-1');
+    expect(slugLower).toBe('shark-handstaubsauger-awin-de-adv19810-x-1');
+    expect(slugDash).toMatch(/^shark-handstaubsauger-awin-de-adv19810-x-1-h[0-9a-f]{8}$/);
+    expect(slugSlash).toMatch(/^shark-handstaubsauger-awin-de-adv19810-x-1-h[0-9a-f]{8}$/);
+    expect(new Set([slugLower, slugDash, slugSlash]).size).toBe(3);
+
+    const mergedSlugs = ingestModule.planIngestMerge(
+      [
+        {
+          product_id: 'awin:DE:adv19810:X/1',
+          product_name: 'Shark Handstaubsauger',
+          shop_name: 'SharkNinja DE',
+          category: 'home-garden',
+          sale_price: 99,
+          original_price: 129,
+          discount_percent: 23,
+          currency: 'EUR',
+        },
+        {
+          product_id: 'awin:DE:adv19810:X-1',
+          product_name: 'Shark Handstaubsauger',
+          shop_name: 'SharkNinja DE',
+          category: 'home-garden',
+          sale_price: 99,
+          original_price: 129,
+          discount_percent: 23,
+          currency: 'EUR',
+        },
+      ],
+      new Map([
+        [
+          'awin:DE:adv19810:X-1',
+          {
+            slug: 'published-custom-slug',
+            sale_price: 99,
+            original_price: 129,
+            discount_percent: 23,
+            currency: 'EUR',
+            hidden: false,
+          },
+        ],
+      ]),
+    );
+    const outRows = [...mergedSlugs.updates, ...mergedSlugs.hiddenNew];
+    expect(outRows.find((r: { product_id: string }) => r.product_id === 'awin:DE:adv19810:X-1')?.slug).toBe(
+      'published-custom-slug',
+    );
+    expect(outRows.find((r: { product_id: string }) => r.product_id === 'awin:DE:adv19810:X/1')?.slug).toBe(slugSlash);
+
+    // 6. Duplicate SKU selection in pickVariant rejects implicit numeric variant ID collisions,
+    // and extractHtmlOfferState rejects priced conflicting duplicate-SKU JSON-LD offers
+    expect(
+      pickVariant(
+        [
+          { id: 123, sku: 'OTHER', available: false, price: null },
+          { id: 124, sku: '123', available: true, price: 10000 },
+          { id: 125, sku: '123', available: true, price: 11000 },
+        ],
+        { merchant_sku: '123', sale_price: 100 },
+        null,
+        true,
+      ),
+    ).toBeNull();
+
+    const conflictDuplicateJsonLd = `<html><head><script type="application/ld+json">${JSON.stringify({
+      '@context': 'https://schema.org',
+      '@type': 'Product',
+      offers: [
+        {
+          '@type': 'Offer',
+          sku: 'DUP-1',
+          price: '100.00',
+          priceCurrency: 'EUR',
+          availability: 'https://schema.org/InStock',
+        },
+        {
+          '@type': 'Offer',
+          sku: 'DUP-1',
+          price: '120.00',
+          priceCurrency: 'EUR',
+          availability: 'https://schema.org/OutOfStock',
+        },
+      ],
+    })}</script></head><body></body></html>`;
+    expect(
+      extractHtmlOfferState(conflictDuplicateJsonLd, {
+        merchant_sku: 'DUP-1',
+        sale_price: 100,
+        currency: 'EUR',
+      }),
+    ).toEqual({ error: 'no-price' });
+
+    // 7. Zero-row PostgREST writes (`204` + `Content-Range: */0` or `200 []`) count as 0 committed rows
+    verifyModule._test.resetStats();
+    verifyModule._test.queuePatch('awin:DE:adv19810:missing-row', { hidden: true }, 'liveness', false, 'out-of-stock');
+    const warnSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const zeroFlush = await verifyModule._test.flushPatches(
+        async () => new Response(null, { status: 204, headers: { 'content-range': '*/0' } }),
+      );
+      expect(zeroFlush).toEqual({ attempted: 1, committed: 0, failed: 1 });
+      expect(verifyModule._test.stats().uncommittedPatches).toBe(1);
+    } finally {
+      warnSpy.mockRestore();
+      verifyModule._test.resetStats();
+    }
+
+    const zeroSuppressed = await livenessModule.markCircuitBreakerSuppressedBatch(['awin:DE:adv19810:missing-row'], {
+      baseUrl: 'https://supa.example.co',
+      supa: { apikey: 'k', Authorization: 'Bearer k' },
+      fetchFn: async () => new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+    expect(zeroSuppressed).toBe(0);
+
+    // 8. Per-chunk 960s clock check in promo-match stops unlocking chunk 2 (row 81) after chunk 1 advances the clock,
+    // and executePromotionsPersistenceAndInvalidation fires `/api/refresh` in finally on partial persistence failure
+    const baseClockMs = Date.parse('2026-12-18T12:00:00Z');
+    const promoEndsAt = new Date(baseClockMs + 965_000).toISOString();
+    let patchChunks = 0;
+    const twoBatchUnlock = await cjsPromoMatch.matchAndUnlockAllowlistDeals({
+      supabaseUrl: 'https://supa.example.co',
+      serviceRoleKey: 'srk',
+      allowlistIds: new Set(['19810']),
+      staleFeedAdvIds: new Set(),
+      nowFn: () => new Date(patchChunks === 0 ? baseClockMs : baseClockMs + 10_000),
+      fetchFn: async (url: string, init?: RequestInit) => {
+        if (init?.method === 'PATCH') {
+          patchChunks++;
+          return new Response(
+            JSON.stringify(Array.from({ length: 80 }, (_, idx) => ({ product_id: `awin:DE:adv19810:b-${idx}` }))),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/rest/v1/merchant_promotions')) {
+          return new Response(
+            JSON.stringify([
+              {
+                promotion_id: 'chunk-exp',
+                advertiser_id: '19810',
+                code: 'CHUNK10',
+                title: '10% auf alles',
+                discount_type: 'percentage',
+                discount_value: 10,
+                currency: 'EUR',
+                ends_at: promoEndsAt,
+                status: 'active',
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify(
+            Array.from({ length: 81 }, (_, idx) => ({
+              product_id: `awin:DE:adv19810:b-${idx}`,
+              product_name: `Shark Item ${idx}`,
+              description: 'Sauger',
+              sale_price: 150,
+              original_price: 150,
+              discount_percent: 0,
+              currency: 'EUR',
+              hidden: true,
+              merchant_id: '19810',
+              last_updated: '2026-12-18T11:30:00Z',
+              last_verify_outcome: 'no-discount',
+              last_verified: '2026-12-18T11:30:00Z',
+            })),
+          ),
+          { status: 200 },
+        );
+      },
+    });
+    expect(patchChunks).toBe(1);
+    expect(twoBatchUnlock.unlocked).toBe(80);
+
+    let revalidatedAfterPartialFailure = 0;
+    await expect(
+      syncModule.executePromotionsPersistenceAndInvalidation({
+        merged: [
+          { promotion_id: 'revoked:19810:DEAD10', status: 'revoked', source: 'revocation_tombstone' },
+          { promotion_id: 'live-1', status: 'active', source: 'awin_api' },
+        ],
+        retirement: { staleIds: [], skippedReason: null },
+        supaUrl: 'https://supa.example.co',
+        srk: 'srk',
+        nowIso: '2026-12-18T12:00:00Z',
+        siteBase: 'https://dealradar.me',
+        cronSecret: 'sec',
+        fetchFn: async (_url: string, init?: RequestInit) => {
+          const rows = init?.body ? JSON.parse(String(init.body)) : [];
+          if (rows[0]?.source === 'revocation_tombstone') {
+            return new Response(null, { status: 201 });
+          }
+          return new Response('simulated Phase 2 upsert outage', { status: 503 });
+        },
+        revalidateFn: async () => {
+          revalidatedAfterPartialFailure++;
+          return { skipped: false, revalidatedTags: ['promotions', 'deals'] };
+        },
+      }),
+    ).rejects.toThrow('simulated Phase 2 upsert outage');
+    expect(revalidatedAfterPartialFailure).toBe(1);
+
+    // 9. German compound cable nouns, capsule taxonomy, long-ID opaque clickref2 attribution, well-formed Unicode truncation, and workflow env wiring
+    expect(parseEnergyWh('Powerstation 1024Wh, 2 Stück Batterieanschlusskabel')).toBe(1024);
+    expect(parseEnergyWh('Powerstation 1024Wh, 2 Stück Akku-Ladekabel')).toBe(1024);
+
+    for (const [productName, expectedCategory] of [
+      ['Kapseln für Spülmaschinen 100 Stück', 'home-garden'],
+      ['Ariel 3in1 Pods 30 Kapseln Waschmittel', 'home-garden'],
+      ["De'Longhi Dolce Gusto Mini Me + 16 Kapseln", 'home-garden'],
+      ['Krups Nescafe Dolce Gusto Piccolo + 3 Packungen Kapseln', 'home-garden'],
+      ['Lavazza Espresso Maestro 36 Kapseln', 'food-grocery'],
+      ['Illy Iperespresso 21 Kapseln', 'food-grocery'],
+      ['Starbucks House Blend 12 Kapseln', 'food-grocery'],
+      ['Bio Tee Kapseln Kamille 10 Stück', 'food-grocery'],
+      ['Heiße Trinkschokolade Kakao Kapseln 16er', 'food-grocery'],
+    ] as const) {
+      expect(
+        classifyCategory({
+          categoryName: '',
+          productName,
+          advertiserName: 'Generic Marketplace',
+        }),
+        productName,
+      ).toEqual({ slug: expectedCategory, defaulted: false });
+    }
+
+    const longPid = `awin:DE:adv19810:${'LONG-SKU-SEGMENT-'.repeat(4)}99`;
+    expect(longPid.length).toBeGreaterThan(50);
+    const clickToken = 'clk_0123456789abcdef0123';
+    const decorated = decorateAffiliateUrl({
+      shopUrl: 'https://www.awin1.com/cread.php?awinmid=19810',
+      source: 'awin',
+      channel: 'web',
+      country: 'DE',
+      category: 'home-garden',
+      productId: longPid,
+      clickId: clickToken,
+    });
+    const parsedAwinUrl = new URL(decorated);
+    const clickref2 = parsedAwinUrl.searchParams.get('clickref2') || '';
+    expect(clickref2.length).toBeGreaterThan(0);
+    expect(clickref2.length).toBeLessThanOrEqual(50);
+    expect(clickref2.startsWith('dr1:')).toBe(true);
+
+    const normOpaqueTx = reconcileModule.normalizeAwinTransaction({
+      id: 909100,
+      advertiserId: 19810,
+      commissionStatus: 'approved',
+      commissionAmount: { amount: 14.5, currency: 'EUR' },
+      saleAmount: { amount: 290, currency: 'EUR' },
+      clickRefs: { clickRef: 'web_de_home-garden', clickRef2: clickref2 },
+      transactionDate: '2026-12-18T11:00:00Z',
+    });
+    expect(normOpaqueTx.product_id).toBeNull();
+    expect(normOpaqueTx.clickref2).toBe(clickref2);
+
+    const resolvedTxs = await reconcileModule.resolveOpaqueTransactionReferences(
+      'https://supa.example.co',
+      { apikey: 'k', Authorization: 'Bearer k' },
+      [normOpaqueTx],
+      async (url: string) => {
+        if (url.includes('/rest/v1/outbound_clicks')) {
+          return new Response(JSON.stringify([{ click_id: clickToken, product_id: longPid }]), { status: 200 });
+        }
+        return new Response('[]', { status: 200 });
+      },
+    );
+    expect(resolvedTxs[0].product_id).toBe(longPid);
+
+    const astralOversizedTerms = `${'a'.repeat(28_069)}💡${'b'.repeat(4_000)}`;
+    const astralNorm = normalizePromotion({
+      id: 'astral-32k',
+      advertiserId: '19810',
+      voucherCode: 'EMOJI10',
+      title: '10% Rabatt',
+      terms: astralOversizedTerms,
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    const storedTerms = String(astralNorm?.terms || '');
+    expect(storedTerms.length).toBeLessThanOrEqual(32_000);
+    expect(storedTerms.isWellFormed()).toBe(true);
+
+    const publishWf = fsNode.readFileSync(
+      pathNode.join(process.cwd(), '.github/workflows/publish-deals.yml'),
+      'utf8',
+    );
+    expect(publishWf).toContain('PREVIOUS_BROADCAST_KEY_SALTS');
+    expect(publishWf).toContain('WHATSAPP_PREVIOUS_ACCESS_TOKENS');
+
+    const verifyWf = fsNode.readFileSync(
+      pathNode.join(process.cwd(), '.github/workflows/verify-awin.yml'),
+      'utf8',
+    );
+    expect(verifyWf).toMatch(/Liveness-check non-Shopify sellers[\s\S]{0,160}if:\s*\$\{\{\s*!cancelled\(\)\s*\}\}/);
+
+    const nextCfg = fsNode.readFileSync(pathNode.join(process.cwd(), 'next.config.mjs'), 'utf8');
+    expect(nextCfg).toContain("const DEAL_CDN_CACHE = 'no-store'");
+    const pdpPageSource = fsNode.readFileSync(
+      pathNode.join(process.cwd(), 'src/app/[locale]/deal/[slug]/page.tsx'),
+      'utf8',
+    );
+    expect(pdpPageSource).toContain("export const dynamic = 'force-dynamic'");
+    const merchantHubSource = fsNode.readFileSync(
+      pathNode.join(process.cwd(), 'src/app/[locale]/gutscheine/[merchant]/page.tsx'),
+      'utf8',
+    );
+    expect(merchantHubSource).toContain("export const dynamic = 'force-dynamic'");
   });
 });

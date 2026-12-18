@@ -29,7 +29,7 @@ export async function POST(req: NextRequest) {
   }
 
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-  const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
+  const productId = typeof body.productId === 'string' ? body.productId : '';
   const productName = typeof body.productName === 'string' ? body.productName.slice(0, 300) : '';
   const currency = typeof body.currency === 'string' ? body.currency : '';
   const price = Number(body.price);

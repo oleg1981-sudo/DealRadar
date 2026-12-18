@@ -41,6 +41,22 @@ const DISCLOSURE =
 const xmlEscape = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]!);
 
+const LIVE_VERIFICATION_FRESHNESS_MS = 7 * 24 * 3600 * 1000;
+
+function remainingLiveVerifySeconds(
+  deal: { lastVerified?: string | null; lastVerifyOutcome?: string | null },
+  nowMs: number,
+): number | null {
+  const outcome = deal.lastVerifyOutcome ?? null;
+  if (outcome !== 'ok-live' && outcome !== 'no-discount') return null;
+  if (!deal.lastVerified) return null;
+  const verifiedMs = Date.parse(deal.lastVerified);
+  if (!Number.isFinite(verifiedMs)) return null;
+  const ageMs = nowMs - verifiedMs;
+  if (ageMs < -300_000 || ageMs > LIVE_VERIFICATION_FRESHNESS_MS) return null;
+  return Math.max(0, Math.floor((LIVE_VERIFICATION_FRESHNESS_MS - Math.max(0, ageMs)) / 1000));
+}
+
 export async function GET(
   _req: Request,
   { params }: { params: { country: string; feed: string } },
@@ -51,6 +67,8 @@ export async function GET(
     return new NextResponse('Not Found', { status: 404 });
   }
 
+  const now = new Date();
+  const nowMs = now.getTime();
   const base = siteUrl();
   const selfUrl = `${base}/feeds/${country.toLowerCase()}/${feed}`;
   const minPrice = feed === 'high-ticket.xml' ? 100 : 20;
@@ -105,7 +123,11 @@ export async function GET(
   for (const d of [...topDiscountDeals, ...highTicketDeals]) {
     if (!rawById.has(d.productId)) rawById.set(d.productId, d);
   }
-  const cleanDeals = [...rawById.values()].filter((d) => !isJunkOffer(d) && d.discountPercent <= 85);
+  // Verified RSS feeds ("Verifizierte DACH Hardware-Preise und Gutscheine") MUST exclude failed-verification
+  // (`fetch-error`) or unverified/stale offers before yield ranking.
+  const cleanDeals = [...rawById.values()].filter(
+    (d) => !isJunkOffer(d) && d.discountPercent <= 85 && remainingLiveVerifySeconds(d, nowMs) !== null,
+  );
   const rankedDeals = rankDealsByYield(cleanDeals, {
     kpiMap: kpis,
     maxPerMerchant: 2,
@@ -122,11 +144,13 @@ export async function GET(
   );
   const promoMap = new Map(promoEntries);
 
-  const rankedOffers = rankedDeals.map((deal) => {
-    const promos = deal.merchantId ? promoMap.get(deal.merchantId) ?? [] : [];
-    const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl: base });
-    return { deal, offer };
-  });
+  const rankedOffers = rankedDeals
+    .map((deal) => {
+      const promos = deal.merchantId ? promoMap.get(deal.merchantId) ?? [] : [];
+      const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl: base, now });
+      return { deal, offer };
+    })
+    .filter(({ offer }) => offer.isLiveVerified);
 
   // Compute earliest promotion transition (including future startsAt) BEFORE filtering vouchers.xml
   // so an empty or pre-transition voucher feed never caches across an upcoming promotion start.
@@ -144,6 +168,14 @@ export async function GET(
   const items = rankedOffers
     .filter(({ offer }) => (feed === 'vouchers.xml' ? Boolean(offer.bestVoucher) : true))
     .slice(0, 25);
+
+  let minVerifyRemaining: number | null = null;
+  for (const { deal } of items) {
+    const rem = remainingLiveVerifySeconds(deal, nowMs);
+    if (rem !== null && (minVerifyRemaining === null || rem < minVerifyRemaining)) {
+      minVerifyRemaining = rem;
+    }
+  }
 
   const xmlItems = items
     .map(({ deal, offer }) => {
@@ -174,16 +206,26 @@ ${xmlItems}
 </channel>
 </rss>\n`;
 
-  const effectiveTtl = minTransition !== null ? Math.min(minTtl, minTransition) : minTtl;
+  const hardExpiryBound =
+    minTransition !== null && minVerifyRemaining !== null
+      ? Math.min(minTransition, minVerifyRemaining)
+      : (minTransition ?? minVerifyRemaining);
+  const effectiveTtl = hardExpiryBound !== null ? Math.min(minTtl, hardExpiryBound) : minTtl;
   const headers: Record<string, string> = {
     'Content-Type': 'application/rss+xml; charset=utf-8',
   };
-  if (dbFailed || rankedOffers.length === 0 || effectiveTtl <= 0) {
+  if (
+    dbFailed ||
+    rankedOffers.length === 0 ||
+    effectiveTtl <= 0 ||
+    (minVerifyRemaining !== null && minVerifyRemaining <= 30)
+  ) {
     headers['Cache-Control'] = 'private, no-store';
     headers['CDN-Cache-Control'] = 'no-store';
   } else {
     const ttl = Math.min(1800, effectiveTtl);
-    const swr = minTransition !== null ? Math.max(0, Math.min(600, minTransition - ttl)) : Math.min(ttl, 600);
+    const swr =
+      hardExpiryBound !== null ? Math.max(0, Math.min(600, hardExpiryBound - ttl)) : Math.min(ttl, 600);
     headers['Cache-Control'] = `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`;
   }
 

@@ -51,22 +51,26 @@ function extractNominalVoltage(text: string): number | null {
 // Strip trailing "+ 2 Stück Solarpanel" / "inkl. 2 Stück Solarmodul" / "mit 2 Stück Tragetasche" accessory tails
 // whenever the tail does NOT carry the storage unit's own Wh/kWh/Ah capacity or an explicit battery/storage noun
 // (keeping "Plus" out of the alternation so "Explorer 1000 Plus 1264Wh 2er Set" retains its 2x pack multiplier).
-const STORAGE_UNIT_NOUN_GUARD =
-  '(?!-?(?:kabel|klemme|polklemme|halter|tester|w[äa]chter|ladeger[äa]t|tasche|box|geh[äa]use|gehaeuse|abdeckung|schalter|sicherung))';
+// Match storage units ONLY when `speicher`, `batterie`, `akku`, `powerstation`, `solarbank`, `lifepo4`, or `lfp`
+// is the rightmost head morpheme of the German compound word (allowing plural/pack inflections, never accessory heads
+// like `Batterieanschlusskabel`, `Akku-Ladekabel`, `Batteriewandhalterung`, or `Akkutragetasche`).
+const STORAGE_HEAD_STEM =
+  '(?:[a-zäöüß0-9-]*(?:speicher|batterie|akku)(?:s|n|en|[-\\s]*(?:packs?|bl[öo]cke?|einheit(?:en)?|systeme?))?|powerstation\\w*|solarbank\\w*|lifepo4|lfp)';
 
 const ACCESSORY_PACK_TAIL_CLAUSE_RE = new RegExp(
-  `(?:(?:\\b(?:inkl(?:usive|\\.)?|mit|including)\\b|\\+)\\s*(?![^/;\\n]*\\b(?:(?:speicher|batterie|akku)${STORAGE_UNIT_NOUN_GUARD}\\w*|powerstation\\w*|lifepo4|lfp|solarbank\\w*|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh|\\d{2,4}(?:[.,]\\d)?\\s*ah)\\b)[^/;\\n]*$)`,
+  `(?:(?:\\b(?:inkl(?:usive|\\.)?|mit|including)\\b|\\+)\\s*(?![^/;\\n]*\\b(?:${STORAGE_HEAD_STEM}|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh|\\d{2,4}(?:[.,]\\d)?\\s*ah)\\b)[^/;\\n]*$)`,
   'i',
 );
 
 const NON_BATTERY_SPEC_QUALIFIERS =
   '(?:\\b(?:je(?:weils)?|[aà]|ca\\.?|inkl\\.?|mit|usb(?:[-\\s]*[abc234])?|typ[-\\s]*c|dc|ac|kfz|auto|car|zigarettenanz[üu]nder)\\b|\\d{1,3}(?:[.,]\\d)?(?:\\s*\\/\\s*\\d{1,3})?\\s*v(?:olt)?(?!\\s*[-/×x*]?\\s*(?:\\d{2,4}(?:[.,]\\d)?\\s*ah|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh)\\b)(?:[-\\s]+|\\b)|\\d{2,4}[-\\s]*w(?:p|att)?(?:[-\\s]+|\\b)|[a-z]{1,6}\\d{2,4}[a-z]?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
 
+// Match any German compound word whose rightmost head noun is an accessory, cable, clamp, mount, charger, inverter, or solar panel.
 const NON_BATTERY_ACCESSORY_NOUNS =
-  '(?:pv\\d{2,4}[a-z]?\\b|solarmodul\\w*|solarpanel\\w*|pv[-\\s]*modul\\w*|solarsaga\\w*|modul\\w*|panel\\w*|autoladekabel\\w*|kfz[-\\s]*ladekabel\\w*|kfz[-\\s]*kabel\\w*|batteriekabel\\w*|akkukabel\\w*|solarkabel\\w*|anschlusskabel\\w*|verl[äa]ngerungskabel\\w*|verbindungskabel\\w*|stromkabel\\w*|ladekabel\\w*|netzkabel\\w*|kabel\\w*|batterieklemme\\w*|polklemme\\w*|batteriehalter\\w*|batterietester\\w*|batteriew[äa]chter\\w*|batterieladeger[äa]t\\w*|ladeger[äa]t\\w*|sicherung\\w*|tragetasche\\w*|tasche\\w*|schutzh[üu]lle\\w*|adapter\\w*|montageset\\w*|montage\\w*|halterung\\w*|wandhalterung\\w*|solarhalterung\\w*|stecker\\w*|mc4\\b|schraub\\w*|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b|laderegler\\w*|(?:mikro|micro)[-\\s]*(?:wechselrichter|inverter)\\w*)';
+  '(?:pv\\d{2,4}[a-z]?\\b|solarsaga\\w*|[a-zäöüß0-9-]*(?:kabel|klemme|polklemme|halter(?:ung)?|tester|w[äa]chter|ladeger[äa]t|laderegler|wechselrichter|inverter|tasche|schutzh[üu]lle|h[üu]lle|abdeckung|geh[äa]use|gehaeuse|schalter|sicherung|stecker|adapter|montageset|montage|schraub|modul|panel)\\w*|mc4\\b|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b)';
 
 const STORAGE_COUNT_TARGET_NOUN_RE = new RegExp(
-  `^\\s*[-\\s,/]*\\b(?:(?:speicher|balkonspeicher|solarspeicher|stromspeicher|batterie|akku|zusatzakku|erweiterungsakku)${STORAGE_UNIT_NOUN_GUARD}\\w*|powerstation\\w*|solarbank\\w*|lifepo4|lfp|\\d{1,2}(?:[.,]\\d)?\\s*v\\s*[-/×x*]?\\s*(?:\\d{2,4}(?:[.,]\\d)?\\s*ah|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh)\\b|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh\\b|\\d{2,4}(?:[.,]\\d)?\\s*ah\\b)`,
+  `^\\s*[-\\s,/]*\\b(?:${STORAGE_HEAD_STEM}\\b|\\d{1,2}(?:[.,]\\d)?\\s*v\\s*[-/×x*]?\\s*(?:\\d{2,4}(?:[.,]\\d)?\\s*ah|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh)\\b|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh\\b|\\d{2,4}(?:[.,]\\d)?\\s*ah\\b)`,
   'i',
 );
 

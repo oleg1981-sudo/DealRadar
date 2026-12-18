@@ -1,5 +1,6 @@
 import { cache } from 'react';
 import type { Metadata } from 'next';
+import { headers } from 'next/headers';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
@@ -20,13 +21,10 @@ import { gaItemAttr } from '@/lib/analytics/items';
 import { formatPrice } from '@/lib/utils/format';
 import { siteUrl } from '@/lib/utils/site-url';
 
-export const revalidate = 180;
-
-export function generateStaticParams() {
-  return [];
-}
-
-const MERCHANT_HUB_VOUCHER_HORIZON_MS = revalidate * 1000;
+// Render dynamically at request time while caching all underlying Supabase snapshots in `unstable_cache`
+// (`tags: ['promotions']` / `['deals']`, 180s–300s age ceilings) so Next.js's full-page `response-cache`
+// never serves stale expired-voucher HTML to the first visitor after an idle window or failed background refresh.
+export const dynamic = 'force-dynamic';
 
 const getPromoSnapshotForRequest = cache(() => loadFreshHubPromotionSnapshot(Date.now()));
 const getAllPromosForRequest = cache(async () => (await getPromoSnapshotForRequest()).promotions || loadFreshHubPromotions(Date.now()));
@@ -51,17 +49,15 @@ const getResolvedMerchantHubForRequest = cache(async (merchantSlug: string) => {
     getDistinctShopsForRequest(),
     getJoinedKpisForRequest(),
   ]);
-  const knownAdvertiserIds =
-    supabaseConfigured() && joinedKpisRes.ok
-      ? new Set<string>([...promoSnapshot.allAdvertiserIds, ...joinedKpisRes.kpis.keys()])
-      : null;
+  const knownPromoAdvertiserIds = new Set<string>(promoSnapshot.allAdvertiserIds);
   return resolveMerchantVoucherHubData({
     merchantSlug,
     compactPromos,
     shops,
-    knownAdvertiserIds,
+    knownPromoAdvertiserIds: supabaseConfigured() ? knownPromoAdvertiserIds : null,
+    joinedProgrammesResult: supabaseConfigured() ? joinedKpisRes : null,
     nowMs: Date.now(),
-    horizonMs: MERCHANT_HUB_VOUCHER_HORIZON_MS,
+    horizonMs: 0,
     loadFullPromosFn: (aids) => getFullMerchantPromosForRequest(aids.join(',')),
     loadDealsFn: (opts) =>
       opts.advertiserId
@@ -90,6 +86,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 
 export default async function MerchantVoucherHubPage({ params }: Props) {
+  headers();
   setRequestLocale(params.locale);
   const [t, resolved] = await Promise.all([
     getTranslations({ locale: params.locale, namespace: 'vouchersHub' }),

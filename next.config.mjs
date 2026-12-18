@@ -53,15 +53,14 @@ import { readFileSync } from 'node:fs';
 // runs, so a slow origin never blocks a response. NOT `durable`: a deploy then
 // purges the edge cache, giving us a one-click "clear a bad entry" lever (a
 // durable false-404 from the Aug 8 DB outage otherwise survives deploys).
-const DEAL_CDN_CACHE = 'public, s-maxage=900, stale-while-revalidate=60';
-// Emit BOTH the Netlify-specific and the vendor-neutral CDN header, so the same
-// build caches on Netlify today AND on Cloudflare (in front of the Hetzner
-// origin) after the migration. The origin Next server ignores these; the CDN
-// honours them. On Cloudflare a Cache Rule must mark these paths cache-eligible
-// and "respect origin" TTL (see docs/migration/hetzner-cloudflare-coolify.md).
+// Prevent shared CDN HTML caches from retaining expired voucher codes or revoked effective prices beyond
+// their exact `endsAt` timestamp or `/api/refresh` (`revalidateTag`) purge; underlying Supabase queries are
+// cached in Next.js's in-process `Data Cache` (`unstable_cache`) on the Hetzner Node 22 server.
+const DEAL_CDN_CACHE = 'no-store';
 const CDN_CACHE_HEADERS = [
   { key: 'Netlify-CDN-Cache-Control', value: DEAL_CDN_CACHE },
   { key: 'CDN-Cache-Control', value: DEAL_CDN_CACHE },
+  { key: 'Cache-Control', value: 'private, no-store' },
   { key: 'Vary', value: 'Accept' },
 ];
 const NO_STORE_CDN_HEADERS = [

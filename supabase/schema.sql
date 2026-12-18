@@ -323,21 +323,53 @@ create or replace function public.deal_slug(p_name text, p_product_id text)
 returns text language sql immutable
 set search_path = public
 as $$
-  select trim(both '-' from
-           regexp_replace(
-             regexp_replace(lower(coalesce(p_name, '')), '[^a-z0-9]+', '-', 'g'),
-             '-+', '-', 'g'))
-         || '-' ||
-         regexp_replace(lower(coalesce(p_product_id, '')), '[^a-z0-9]+', '-', 'g');
+  with parts as (
+    select
+      trim(both '-' from
+        regexp_replace(
+          regexp_replace(lower(coalesce(p_name, '')), '[^a-z0-9]+', '-', 'g'),
+          '-+', '-', 'g')) as name_part,
+      trim(both '-' from
+        regexp_replace(lower(coalesce(p_product_id, '')), '[^a-z0-9]+', '-', 'g')) as pid_part,
+      coalesce(p_product_id, '') as raw_pid,
+      substr(encode(sha256(convert_to(coalesce(p_product_id, ''), 'UTF8')), 'hex'), 1, 8) as hash8
+  )
+  select
+    (case when name_part <> '' then name_part || '-' || pid_part else pid_part end)
+    ||
+    (case
+      when raw_pid ~ '^(awin:[A-Z]{2}:adv[0-9]+|[a-z0-9]+):[a-z0-9]+(-[a-z0-9]+)*$'
+       and raw_pid !~ '[:-]h[0-9a-f]{8}$'
+      then ''
+      else '-h' || hash8
+    end)
+  from parts;
 $$;
 
 create or replace function public.deals_set_slug()
 returns trigger language plpgsql
 set search_path = public
 as $$
+declare
+  v_hash8 text;
 begin
+  if TG_OP = 'UPDATE' and (NEW.slug is null or NEW.slug = '') and OLD.slug is not null and OLD.slug <> '' then
+    NEW.slug := OLD.slug;
+  end if;
   if NEW.slug is null or NEW.slug = '' then
     NEW.slug := public.deal_slug(NEW.product_name, NEW.product_id);
+  end if;
+  if exists (
+    select 1 from public.deals d
+    where d.slug = NEW.slug
+      and d.product_id is distinct from NEW.product_id
+  ) then
+    v_hash8 := substr(encode(sha256(convert_to(coalesce(NEW.product_id, ''), 'UTF8')), 'hex'), 1, 8);
+    if right(NEW.slug, 9) <> ('-h' || v_hash8) then
+      NEW.slug := NEW.slug || '-h' || v_hash8;
+    else
+      NEW.slug := NEW.slug || '-' || substr(encode(sha256(convert_to(coalesce(NEW.product_id, ''), 'UTF8')), 'hex'), 9, 8);
+    end if;
   end if;
   return NEW;
 end;

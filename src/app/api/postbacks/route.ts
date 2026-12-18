@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabase, supabaseConfigured } from '@/lib/db/supabase';
 import { timingSafeEqualStr, verifyPostbackSignature } from '@/lib/utils/crypto';
-import { resolvePostbackProductId } from '@/lib/utils/affiliate';
+import { parseOpaqueAwinClickRef2, resolvePostbackProductId } from '@/lib/utils/affiliate';
+import { hashProductId16 } from '@/lib/utils/product-id';
 import { rateLimitPostbacks, claimPostbackSignature } from '@/lib/cache/redis';
 import { clientIp } from '@/lib/utils/request-ip';
 import { canonicalizePostbackQuery } from './canonicalize';
@@ -238,7 +239,8 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
   // Recover the exact productId from primary sub-id, preferring clickref2/subid2
   // when AWIN truncated clickref at its 50-char cap (which leaves even hex on 8/12 categories).
   const secondaryId = str(body.clickref2) || str(body.subid2);
-  const productId = resolvePostbackProductId(subid, secondaryId);
+  let productId = resolvePostbackProductId(subid, secondaryId);
+  const opaqueRef = !productId ? parseOpaqueAwinClickRef2(secondaryId) : null;
 
   if (!supabaseConfigured()) {
     console.warn('[postback] Supabase unconfigured — logging transaction:', {
@@ -248,6 +250,49 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
       forwardToMeasurementProtocol(subid3, transactionId, commission, network);
     }
     return NextResponse.json({ ok: true, persisted: false });
+  }
+
+  if (!productId && opaqueRef) {
+    if (opaqueRef.clickToken) {
+      const clicksTable = supabase().from('outbound_clicks');
+      if (typeof clicksTable.select === 'function') {
+        const { data: clickRow } = await clicksTable
+          .select('product_id')
+          .eq('click_id', opaqueRef.clickToken)
+          .maybeSingle();
+        if (clickRow?.product_id && typeof clickRow.product_id === 'string') {
+          productId = clickRow.product_id;
+        }
+      }
+    }
+    if (!productId) {
+      const dealsTable = supabase().from('deals');
+      if (typeof dealsTable.select === 'function') {
+        const advId = str(body.advertiser_id) || str(body.advertiserId) || str(body.merchant_id);
+        let q = dealsTable.select('product_id').eq('source', 'awin');
+        if (advId) q = q.eq('merchant_id', advId);
+        const { data: dealRows } = await q.limit(1000);
+        for (const r of (dealRows ?? []) as { product_id?: string }[]) {
+          if (r.product_id && hashProductId16(r.product_id) === opaqueRef.pidHash16) {
+            productId = r.product_id;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (!productId) {
+    const txTable = supabase().from('transactions');
+    if (typeof txTable.select === 'function') {
+      const { data: existingTx } = await txTable
+        .select('product_id')
+        .eq('transaction_id', transactionId)
+        .maybeSingle();
+      if (existingTx?.product_id && typeof existingTx.product_id === 'string') {
+        productId = existingTx.product_id;
+      }
+    }
   }
 
   const row = {

@@ -49,7 +49,11 @@
 const fs = require('fs');
 const path = require('path');
 const { isSafePublicUrl, safeFetch } = require('./lib/safe-fetch.cjs');
-const { encodePostgrestEqValue, quotePostgrestInValue } = require('./lib/product-id.cjs');
+const {
+  encodePostgrestEqValue,
+  quotePostgrestInValue,
+  parsePostgrestAffectedResult,
+} = require('./lib/product-id.cjs');
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
@@ -138,15 +142,23 @@ async function fetchNonShopifyDeals() {
   return LIMIT ? targets.slice(0, LIMIT) : targets;
 }
 
-async function hideDeal(productId) {
+async function hideDeal(productId, fetchFn = fetch) {
   const encodedId = encodePostgrestEqValue(productId, 'verify-liveness');
   const now = new Date().toISOString();
-  const r = await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodedId}`, {
+  const r = await fetchFn(`${BASE}/rest/v1/deals?product_id=eq.${encodedId}&select=product_id`, {
     method: 'PATCH',
-    headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+    headers: {
+      ...SUPA,
+      'Content-Type': 'application/json',
+      Prefer: 'return=representation,count=exact',
+    },
     body: JSON.stringify({ hidden: true, last_verify_outcome: 'gone', last_verified: now, last_updated: now }),
   });
   if (!r.ok) throw new Error(`hide ${productId}: HTTP ${r.status} ${await r.text()}`);
+  const affected = await parsePostgrestAffectedResult(r, [productId]);
+  if (affected.count < 1) {
+    throw new Error(`hide ${productId}: matched 0 rows`);
+  }
 }
 
 async function markCircuitBreakerSuppressedBatch(productIds, { baseUrl = BASE, supa = SUPA, fetchFn = fetch } = {}) {
@@ -156,17 +168,23 @@ async function markCircuitBreakerSuppressedBatch(productIds, { baseUrl = BASE, s
   const now = new Date().toISOString();
   let updated = 0;
   for (let i = 0; i < quotedIds.length; i += 80) {
+    const chunkIds = rawList.slice(i, i + 80).map(String);
     const chunk = quotedIds.slice(i, i + 80).join(',');
     const r = await fetchFn(
-      `${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})&or=(last_verify_outcome.is.null,last_verify_outcome.not.in.(out-of-stock,gone))`,
+      `${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})&or=(last_verify_outcome.is.null,last_verify_outcome.not.in.(out-of-stock,gone))&select=product_id`,
       {
         method: 'PATCH',
-        headers: { ...supa, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+        headers: {
+          ...supa,
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation,count=exact',
+        },
         body: JSON.stringify({ last_verify_outcome: 'fetch-error', last_verified: now }),
       },
     );
     if (!r.ok) throw new Error(`circuit-breaker outcome PATCH failed: HTTP ${r.status} ${await r.text()}`);
-    updated += Math.min(80, quotedIds.length - i);
+    const affected = await parsePostgrestAffectedResult(r, chunkIds);
+    updated += affected.count;
   }
   return updated;
 }
