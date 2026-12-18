@@ -49,14 +49,42 @@ function extractNominalVoltage(text: string): number | null {
 }
 
 const ACCESSORY_PACK_TAIL_CLAUSE_RE =
-  /(?:\b(?:inkl(?:usive|\.)?|mit|including|plus)\b|\+)\s*[^/;\n]*$/i;
+  /(?:(?:\b(?:inkl(?:usive|\.)?|including)\b|\+)\s*(?![^/;\n]{0,40}\b(?:speicher\w*|batterie\w*|akku\w*|powerstation\w*|lifepo4|lfp|solarbank\w*)\b)[^/;\n]*$)/i;
 
-const NON_BATTERY_COUNT_FOLLOW_RE =
-  /^\s*(?:[-\s,/]*)(?:solarmodul\w*|solarpanel\w*|pv[-\s]*modul\w*|modul\w*|panel\w*|solarkabel\w*|anschlusskabel\w*|verl[äa]ngerungskabel\w*|kabel\w*|montageset\w*|montage\w*|halterung\w*|wandhalterung\w*|stecker\w*|mc4\b|schraub\w*|parallel\b|verbindbar\b|in\s+reihe\b|mppt\b|laderegler\w*|(?:mikro|micro)[-\s]*(?:wechselrichter|inverter)\w*)/i;
+const NON_BATTERY_SPEC_QUALIFIERS =
+  '(?:\\d{2,4}\\s*w(?:p|att)?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
+
+const NON_BATTERY_ACCESSORY_NOUNS =
+  '(?:solarmodul\\w*|solarpanel\\w*|pv[-\\s]*modul\\w*|modul\\w*|panel\\w*|solarkabel\\w*|anschlusskabel\\w*|verl[äa]ngerungskabel\\w*|kabel\\w*|montageset\\w*|montage\\w*|halterung\\w*|wandhalterung\\w*|solarhalterung\\w*|stecker\\w*|mc4\\b|schraub\\w*|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b|laderegler\\w*|(?:mikro|micro)[-\\s]*(?:wechselrichter|inverter)\\w*)';
+
+const NON_BATTERY_COUNT_FOLLOW_RE = new RegExp(
+  `^\\s*${NON_BATTERY_SPEC_QUALIFIERS}${NON_BATTERY_ACCESSORY_NOUNS}`,
+  'i',
+);
+
+const NON_BATTERY_COUNT_PRECEDE_RE = new RegExp(
+  `${NON_BATTERY_ACCESSORY_NOUNS}\\s*${NON_BATTERY_SPEC_QUALIFIERS}$`,
+  'i',
+);
+
+function extractExplicitAggregateWh(text: string): number | null {
+  const m =
+    text.match(
+      /\b(?:gesamtkapazit[äa]t|gesamtenergie|systemkapazit[äa]t|total\s+(?:energy|capacity))\s*:?\s*(?:ca\.?\s*)?(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\b/i,
+    ) ??
+    text.match(
+      /(?<![\d.,])(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\s*(?:gesamtkapazit[äa]t|gesamtenergie|systemkapazit[äa]t|total\s+(?:energy|capacity))\b/i,
+    );
+  if (!m) return null;
+  const mult = m[2].toLowerCase() === 'kwh' ? 1000 : 1;
+  const wh = Math.round(Number(m[1].replace(',', '.')) * mult);
+  return Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH ? wh : null;
+}
 
 function extractPackCountMultiplier(text: string): number | null {
-  // Strip trailing "+ 2 Stück Solarpanel" / "inkl. 2 Stück Solarmodul" / "mit 2 Stück Kabel" clauses
-  // so bundled panel/cable/mount counts never multiply the storage unit's Wh capacity.
+  // Strip trailing "+ 2 Stück Solarpanel" / "inkl. 2 Stück Solarmodul" accessory tails (without touching
+  // model names like "Explorer 1000 Plus") and inspect both preceding and following non-battery tokens
+  // (including intervening wattage specs like "2 Stück 400W Solarmodule").
   const primaryClause = text.replace(ACCESSORY_PACK_TAIL_CLAUSE_RE, ' ');
   const patterns = [
     /(?<![\d.,])([2-9]|1[0-6])\s*er[-\s]*(?:set|pack|paket|bundle|packung)\b/gi,
@@ -66,8 +94,9 @@ function extractPackCountMultiplier(text: string): number | null {
   for (const re of patterns) {
     let m: RegExpExecArray | null;
     while ((m = re.exec(primaryClause)) !== null) {
-      const after = primaryClause.slice(m.index + m[0].length, m.index + m[0].length + 40);
-      if (NON_BATTERY_COUNT_FOLLOW_RE.test(after)) continue;
+      const after = primaryClause.slice(m.index + m[0].length, m.index + m[0].length + 80);
+      const before = primaryClause.slice(Math.max(0, m.index - 55), m.index);
+      if (NON_BATTERY_COUNT_FOLLOW_RE.test(after) || NON_BATTERY_COUNT_PRECEDE_RE.test(before)) continue;
       const n = Number(m[1]);
       if (Number.isInteger(n) && n >= 2 && n <= 16) return n;
     }
@@ -76,22 +105,12 @@ function extractPackCountMultiplier(text: string): number | null {
 }
 
 function parseSingleSegmentWh(segment: string, fallbackVoltage: number | null = null): number | null {
-  const packMult = extractPackCountMultiplier(segment) ?? 1;
-
   // 0. Explicit aggregate/total capacity ("Gesamtkapazität 2400 Wh", "2,4 kWh Gesamtkapazität", "Total capacity 5120Wh")
   // already states the combined multipack total and must NEVER be multiplied again by `packMult`.
-  const explicitTotalMatch =
-    segment.match(
-      /\b(?:gesamtkapazit[äa]t|gesamtenergie|systemkapazit[äa]t|total\s+(?:energy|capacity))\s*:?\s*(?:ca\.?\s*)?(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\b/i,
-    ) ??
-    segment.match(
-      /(?<![\d.,])(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\s*(?:gesamtkapazit[äa]t|gesamtenergie|systemkapazit[äa]t|total\s+(?:energy|capacity))\b/i,
-    );
-  if (explicitTotalMatch) {
-    const mult = explicitTotalMatch[2].toLowerCase() === 'kwh' ? 1000 : 1;
-    const wh = Math.round(Number(explicitTotalMatch[1].replace(',', '.')) * mult);
-    if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
-  }
+  const explicitTotalWh = extractExplicitAggregateWh(segment);
+  if (explicitTotalWh !== null) return explicitTotalWh;
+
+  const packMult = extractPackCountMultiplier(segment) ?? 1;
 
   // Helper: single-unit V * Ah baseline when present in the same segment, used to detect when an explicit
   // Wh/kWh number already reflects the multipack total (e.g. "12V 100Ah 2er Set, 2400 Wh").
@@ -206,6 +225,11 @@ export function parseEnergyWh(text: string): number | null {
       }
     }
   }
+
+  // Priority A2: Explicit aggregate/total capacity ("Gesamtkapazität 2560 Wh", "Total capacity 5120Wh")
+  // must take precedence BEFORE whole-title multiplier shortcuts (`2 x 12V 100Ah` nominal 2400 Wh vs actual 2560 Wh LiFePO4).
+  const explicitTotalWh = extractExplicitAggregateWh(s);
+  if (explicitTotalWh !== null) return explicitTotalWh;
 
   // Priority B: Explicit bundle-total clause with parenthesized multipack proof (e.g. "- 5.12 kWh (4x100Ah)").
   const bundleClauseMatch = s.match(

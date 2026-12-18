@@ -27,6 +27,9 @@ export type SignupResult = 'created' | 'already_subscribed' | 'not_configured';
 
 export async function createTravelSignup(s: TravelSignup): Promise<SignupResult> {
   if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('supabase_not_configured');
+    }
     console.info(`[travel-signups] would store ${s.email} (locale=${s.locale}, from=${s.sourceSlug ?? '-'}) — Supabase not configured`);
     return 'not_configured';
   }
@@ -88,6 +91,7 @@ export interface LaunchDispatch {
   recipients: number;
   sent: number;
   failed: number;
+  skippedClaimed: number;
   byLocale: Record<string, number>;
   /** Dry runs only: one fully rendered email per distinct locale, to read. */
   samples: { locale: string; subject: string; html: string }[];
@@ -121,20 +125,33 @@ export async function notifyTravelLaunch(
     recipients: 0,
     sent: 0,
     failed: 0,
+    skippedClaimed: 0,
     byLocale: {},
     samples: [],
   };
-  if (!supabaseConfigured()) return out;
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('supabase_not_configured');
+    }
+    return out;
+  }
 
+  const selectStaleIso = new Date(Date.now() - DELIVERY_CLAIM_TTL_MS).toISOString();
   const rows: Record<string, unknown>[] = [];
   for (let offset = 0; offset < limit; offset += REST_PAGE) {
     const pageSize = Math.min(REST_PAGE, limit - offset);
-    const q = supabase()
+    let q = supabase()
       .from(TABLE)
       .select('id, email, locale, source_slug')
-      .eq('notified', false)
-      .order('created_at', { ascending: true })
-      .order('id', { ascending: true });
+      .eq('notified', false);
+    // Filter out actively leased or post-send quarantined rows BEFORE `.range()` / `.limit()`
+    // so leased/quarantined rows never starve subsequent eligible recipients.
+    if (typeof (q as { or?: unknown }).or === 'function') {
+      q = (q as { or: (f: string) => typeof q }).or(
+        `delivery_claimed_at.is.null,delivery_claimed_at.lt.${selectStaleIso}`,
+      );
+    }
+    q = q.order('created_at', { ascending: true }).order('id', { ascending: true });
     const hasRange = typeof (q as { range?: unknown }).range === 'function';
     const { data, error } = hasRange
       ? await q.range(offset, offset + pageSize - 1)
@@ -191,6 +208,7 @@ export async function notifyTravelLaunch(
     }
     const claimed = (claimRes as { data?: unknown[] }).data;
     if (Array.isArray(claimed) && claimed.length === 0) {
+      out.skippedClaimed++;
       continue;
     }
 
@@ -236,14 +254,26 @@ export async function notifyTravelLaunch(
         );
         try {
           const quarantineIso = new Date(Date.now() + FINALIZE_QUARANTINE_TTL_MS).toISOString();
-          await supabase()
+          const quarQ = supabase()
             .from(TABLE)
             .update({ delivery_claimed_at: quarantineIso })
             .eq('id', row.id)
             .eq('notified', false)
             .eq('delivery_claimed_at', claimIso);
-        } catch {
-          // Best-effort quarantine extension.
+          const quarRes =
+            typeof (quarQ as { select?: unknown }).select === 'function' ? await quarQ.select('id') : await quarQ;
+          const quarAffected = (quarRes as { data?: unknown[] }).data;
+          if (quarRes?.error || (Array.isArray(quarAffected) && quarAffected.length === 0)) {
+            console.error(
+              `[travel-signups.repo] failed to quarantine unfinalized row ${String(row.id)}:`,
+              quarRes?.error?.message ?? '0 rows updated',
+            );
+          }
+        } catch (err) {
+          console.error(
+            `[travel-signups.repo] exception quarantining unfinalized row ${String(row.id)}:`,
+            err instanceof Error ? err.message : String(err),
+          );
         }
         out.failed++;
       }

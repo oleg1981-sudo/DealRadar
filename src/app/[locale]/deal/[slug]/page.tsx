@@ -340,7 +340,9 @@ export default async function DealDetailPage({ params }: Props) {
         verifiedAt={offer.verifiedAt}
         availability={deal.hidden ? 'unavailable' : 'in_stock'}
         voucherCode={!deal.hidden ? (offer.bestVoucher?.code ?? null) : null}
+        voucherEndsAt={!deal.hidden ? (offer.bestVoucher?.endsAt ?? null) : null}
         goUrl={!deal.hidden ? offer.goUrl('web') : null}
+        regularGoUrl={!deal.hidden ? `${BASE_URL}/go/${encodeURIComponent(deal.slug ?? params.slug)}?c=web` : null}
       />
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLdHtml }} />
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: breadcrumbJsonLdHtml }} />

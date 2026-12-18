@@ -27,25 +27,35 @@ function pickLocale(raw: string | null): string {
   return raw && (routing.locales as readonly string[]).includes(raw) ? raw : routing.defaultLocale;
 }
 
-async function renderPage(locale: string, kind: 'success' | 'error' | 'confirm'): Promise<string> {
+async function renderPage(
+  locale: string,
+  kind: 'success' | 'error' | 'temporary' | 'confirm',
+): Promise<string> {
   let title = '';
   let body = '';
   let buttonText = '';
 
   try {
-    const t = await getTranslations({ locale, namespace: 'unsubscribe' });
-    if (kind === 'success') {
-      title = t('travelSuccessTitle');
-      body = t('travelSuccessBody');
-    } else if (kind === 'error') {
-      // The token failure is the same failure on either list, so this copy is
-      // shared rather than duplicated per vertical.
-      title = t('errorTitle');
-      body = t('errorBody');
+    if (kind === 'temporary') {
+      const tErr = await getTranslations({ locale, namespace: 'error' });
+      title = tErr('title');
+      body = tErr('body');
+      buttonText = tErr('retry');
     } else {
-      title = t('travelConfirmTitle');
-      body = t('travelConfirmBody');
-      buttonText = t('travelConfirmButton');
+      const t = await getTranslations({ locale, namespace: 'unsubscribe' });
+      if (kind === 'success') {
+        title = t('travelSuccessTitle');
+        body = t('travelSuccessBody');
+      } else if (kind === 'error') {
+        // The token failure is the same failure on either list, so this copy is
+        // shared rather than duplicated per vertical.
+        title = t('errorTitle');
+        body = t('errorBody');
+      } else {
+        title = t('travelConfirmTitle');
+        body = t('travelConfirmBody');
+        buttonText = t('travelConfirmButton');
+      }
     }
   } catch {
     // Same fallback posture as the alerts route: never fail to render the page
@@ -53,6 +63,10 @@ async function renderPage(locale: string, kind: 'success' | 'error' | 'confirm')
     if (kind === 'success') {
       title = 'Removed';
       body = 'Your email address has been deleted from the travel launch list.';
+    } else if (kind === 'temporary') {
+      title = 'Something went wrong';
+      body = 'We could not complete your request right now. Please try again.';
+      buttonText = 'Try again';
     } else if (kind === 'error') {
       title = 'Invalid or expired unsubscribe link';
       body = 'We could not verify the security token. The link may be incomplete or expired.';
@@ -107,7 +121,8 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  return new NextResponse(await renderPage(locale, outcome === 'ok' ? 'success' : 'error'), {
+  const pageKind = outcome === 'ok' ? 'success' : outcome === 'invalid_token' ? 'error' : 'temporary';
+  return new NextResponse(await renderPage(locale, pageKind), {
     status,
     headers: { 'content-type': 'text/html; charset=utf-8', ...cacheHeaders },
   });

@@ -104,6 +104,12 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
     throw new Error('invalid_product');
   }
 
+  const resolvedCurrency = (canonicalDeal.currency || 'EUR').trim().toUpperCase();
+  const submittedCurrency = typeof a.currency === 'string' ? a.currency.trim().toUpperCase() : '';
+  if (submittedCurrency && submittedCurrency !== resolvedCurrency) {
+    throw new Error('currency_mismatch');
+  }
+
   const existingRes = await supabase()
     .from(TABLE)
     .select('id, confirmed, confirmed_at, notified, target_price, currency')
@@ -133,11 +139,6 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
 
   const nowIso = new Date().toISOString();
   const resolvedProductName = canonicalDeal.productName.slice(0, 300);
-  const resolvedCurrency = (canonicalDeal.currency || 'EUR').trim().toUpperCase();
-  const submittedCurrency = typeof a.currency === 'string' ? a.currency.trim().toUpperCase() : '';
-  if (submittedCurrency && submittedCurrency !== resolvedCurrency) {
-    throw new Error('currency_mismatch');
-  }
   const requestedTargetPrice =
     Number.isFinite(a.targetPrice) && a.targetPrice > 0
       ? Math.min(a.targetPrice, canonicalDeal.salePrice)

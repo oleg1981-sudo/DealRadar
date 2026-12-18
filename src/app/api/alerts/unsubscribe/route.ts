@@ -12,7 +12,14 @@ type UnsubscribeOutcome = 'ok' | 'invalid_token' | 'db_error';
 /** Verify the HMAC token and (idempotently) delete the subscription. */
 async function unsubscribe(email: string, productId: string, token: string): Promise<UnsubscribeOutcome> {
   if (!verifyUnsubscribeToken(email, productId, token)) return 'invalid_token';
-  if (supabaseConfigured()) {
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      console.error('[unsubscribe] unsubscribe failed: Supabase is not configured in production');
+      return 'db_error';
+    }
+    return 'ok';
+  }
+  try {
     const { error } = await supabase()
       .from('price_alerts')
       .delete()
@@ -22,8 +29,11 @@ async function unsubscribe(email: string, productId: string, token: string): Pro
       console.error('[unsubscribe] DB deletion failed:', error.message);
       return 'db_error';
     }
+    return 'ok'; // idempotent: success even if the row was already gone
+  } catch (err) {
+    console.error('[unsubscribe] DB deletion threw:', err instanceof Error ? err.message : String(err));
+    return 'db_error';
   }
-  return 'ok'; // idempotent: success even if the row was already gone
 }
 
 function pickLocale(raw: string | null): string {
@@ -31,30 +41,44 @@ function pickLocale(raw: string | null): string {
 }
 
 /** Render a localized HTML card page. */
-async function renderHtmlPage(locale: string, namespace: 'success' | 'error' | 'confirm'): Promise<string> {
+async function renderHtmlPage(
+  locale: string,
+  kind: 'success' | 'error' | 'temporary' | 'confirm',
+): Promise<string> {
   let title = '';
   let body = '';
   let buttonText = '';
 
   try {
-    const t = await getTranslations({ locale, namespace: 'unsubscribe' });
-    if (namespace === 'success') {
-      title = t('successTitle');
-      body = t('successBody');
-    } else if (namespace === 'error') {
-      title = t('errorTitle');
-      body = t('errorBody');
+    if (kind === 'temporary') {
+      const tErr = await getTranslations({ locale, namespace: 'error' });
+      title = tErr('title');
+      body = tErr('body');
+      buttonText = tErr('retry');
     } else {
-      title = t('confirmTitle');
-      body = t('confirmBody');
-      buttonText = t('confirmButton');
+      const t = await getTranslations({ locale, namespace: 'unsubscribe' });
+      if (kind === 'success') {
+        title = t('successTitle');
+        body = t('successBody');
+      } else if (kind === 'error') {
+        title = t('errorTitle');
+        body = t('errorBody');
+      } else {
+        title = t('confirmTitle');
+        body = t('confirmBody');
+        buttonText = t('confirmButton');
+      }
     }
   } catch {
     // Fallback translations if next-intl fails
-    if (namespace === 'success') {
+    if (kind === 'success') {
       title = 'Unsubscribed successfully';
       body = 'You will no longer receive price-drop alerts for this deal.';
-    } else if (namespace === 'error') {
+    } else if (kind === 'temporary') {
+      title = 'Something went wrong';
+      body = 'We could not complete your request right now. Please try again.';
+      buttonText = 'Try again';
+    } else if (kind === 'error') {
       title = 'Invalid or expired unsubscribe link';
       body = 'We could not verify the security token. The link may be incomplete or expired.';
     } else {
@@ -110,19 +134,21 @@ export async function POST(req: NextRequest) {
 
   const outcome = await unsubscribe(email, productId, token);
   const status = outcome === 'ok' ? 200 : outcome === 'invalid_token' ? 400 : 500;
+  const cacheHeaders = outcome === 'db_error' ? { 'Cache-Control': 'private, no-store' } : undefined;
 
   if (isOneClick) {
     const text =
       outcome === 'ok' ? 'unsubscribed' : outcome === 'invalid_token' ? 'invalid token' : 'temporary error';
     return new NextResponse(text, {
       status,
-      headers: { 'content-type': 'text/plain; charset=utf-8' },
+      headers: { 'content-type': 'text/plain; charset=utf-8', ...cacheHeaders },
     });
   }
 
-  const pageHtml = await renderHtmlPage(locale, outcome === 'ok' ? 'success' : 'error');
+  const pageKind = outcome === 'ok' ? 'success' : outcome === 'invalid_token' ? 'error' : 'temporary';
+  const pageHtml = await renderHtmlPage(locale, pageKind);
   return new NextResponse(pageHtml, {
     status,
-    headers: { 'content-type': 'text/html; charset=utf-8' },
+    headers: { 'content-type': 'text/html; charset=utf-8', ...cacheHeaders },
   });
 }

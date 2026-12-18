@@ -1,9 +1,12 @@
+import { cache } from 'react';
 import type { Metadata } from 'next';
+import { headers } from 'next/headers';
+import { unstable_noStore as noStore } from 'next/cache';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getAllActiveAndRevokedPromotionsResult, type MerchantPromotion } from '@/lib/db/promotions.repo';
-import { distinctShops, queryDeals } from '@/lib/db/deals.repo';
+import { distinctShopsResult, queryDeals } from '@/lib/db/deals.repo';
 import { supabaseConfigured } from '@/lib/db/supabase';
 import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { partitionMerchantVoucherPromotions } from '@/lib/offers/voucher-hub';
@@ -14,7 +17,23 @@ import { slugify } from '@/lib/utils/slug';
 import { formatPrice } from '@/lib/utils/format';
 import { siteUrl } from '@/lib/utils/site-url';
 
-export const revalidate = 1800;
+export const dynamic = 'force-dynamic';
+
+const getAllPromosForRequest = cache(() => getAllActiveAndRevokedPromotionsResult());
+const getDistinctShopsForRequest = cache(() => distinctShopsResult('DE'));
+
+async function mapConcurrent<T, R>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 interface Props {
   params: { locale: string; merchant: string };
@@ -36,14 +55,17 @@ function splitMerchantPromos(matched: MerchantPromotion[], nowMs: number) {
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  const [t, promoRes, shops] = await Promise.all([
+  noStore();
+  headers();
+  const [t, promoRes, shopsRes] = await Promise.all([
     getTranslations({ locale: params.locale, namespace: 'vouchersHub' }),
-    getAllActiveAndRevokedPromotionsResult(),
-    supabaseConfigured() ? distinctShops('DE') : distinctShops('DE').catch(() => [] as string[]),
+    getAllPromosForRequest(),
+    getDistinctShopsForRequest(),
   ]);
-  if (supabaseConfigured() && !promoRes.ok) {
-    throw new Error('[merchant-voucher-hub] promotions query failed in generateMetadata');
+  if (supabaseConfigured() && (!promoRes.ok || !shopsRes.ok)) {
+    throw new Error('[merchant-voucher-hub] database lookup failed in generateMetadata');
   }
+  const shops = shopsRes.shops;
   const allPromos = promoRes.promotions;
   const matched = matchMerchantPromos(allPromos, params.merchant);
   const matchedShopName = shops.find((s) => slugify(s) === params.merchant) ?? null;
@@ -72,15 +94,18 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 
 export default async function MerchantVoucherHubPage({ params }: Props) {
+  noStore();
+  headers();
   setRequestLocale(params.locale);
-  const [t, promoRes, shops] = await Promise.all([
+  const [t, promoRes, shopsRes] = await Promise.all([
     getTranslations({ locale: params.locale, namespace: 'vouchersHub' }),
-    getAllActiveAndRevokedPromotionsResult(),
-    supabaseConfigured() ? distinctShops('DE') : distinctShops('DE').catch(() => [] as string[]),
+    getAllPromosForRequest(),
+    getDistinctShopsForRequest(),
   ]);
-  if (supabaseConfigured() && !promoRes.ok) {
-    throw new Error('[merchant-voucher-hub] promotions query failed');
+  if (supabaseConfigured() && (!promoRes.ok || !shopsRes.ok)) {
+    throw new Error('[merchant-voucher-hub] database lookup failed');
   }
+  const shops = shopsRes.shops;
   const allPromos = promoRes.promotions;
   const base = siteUrl();
   const matched = matchMerchantPromos(allPromos, params.merchant);
@@ -101,14 +126,13 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
   const dealsByAdvertiser = new Map<string, Awaited<ReturnType<typeof queryDeals>>>();
   let scopedDeals = [] as Awaited<ReturnType<typeof queryDeals>>;
   if (advertiserIds.length > 0) {
-    const dealEntries = await Promise.all(
-      advertiserIds.slice(0, 12).map(async (aid) => {
-        const list = supabaseConfigured()
-          ? await queryDeals({ country: 'DE', merchantId: aid, limit: 24, sort: 'discount' })
-          : await queryDeals({ country: 'DE', merchantId: aid, limit: 24, sort: 'discount' }).catch(() => []);
-        return [aid, list.filter((d) => d.merchantId === aid)] as const;
-      }),
-    );
+    // Fetch per-advertiser pools across ALL matched advertisers using bounded concurrency (no 12-advertiser truncation).
+    const dealEntries = await mapConcurrent(advertiserIds, 6, async (aid) => {
+      const list = supabaseConfigured()
+        ? await queryDeals({ country: 'DE', merchantId: aid, limit: 24, sort: 'discount' })
+        : await queryDeals({ country: 'DE', merchantId: aid, limit: 24, sort: 'discount' }).catch(() => []);
+      return [aid, list.filter((d) => d.merchantId === aid)] as const;
+    });
     for (const [aid, list] of dealEntries) {
       dealsByAdvertiser.set(aid, list);
     }
@@ -145,7 +169,9 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
 
   const merchantName =
     namedPromo?.advertiserName || matchedShopName || scopedDeals[0]?.shopName || params.merchant.replace(/-/g, ' ');
-  const { active: activePromos, revoked: revokedPromos } = splitMerchantPromos(matched, Date.now());
+  const renderNowMs = Date.now();
+  const renderNow = new Date(renderNowMs);
+  const { active: activePromos, revoked: revokedPromos } = splitMerchantPromos(matched, renderNowMs);
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-10">
@@ -181,7 +207,7 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
             let matchedOffer = null;
             for (const d of candidatePool) {
               if (promo.advertiserId && d.merchantId && promo.advertiserId !== d.merchantId) continue;
-              const candidateOffer = resolveVerifiedOffer({ deal: d, promotions: [promo], baseUrl: base });
+              const candidateOffer = resolveVerifiedOffer({ deal: d, promotions: [promo], baseUrl: base, now: renderNow });
               if (candidateOffer.bestVoucher) {
                 matchedDeal = d;
                 matchedOffer = candidateOffer;
@@ -264,11 +290,16 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
           <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4 text-xs text-zinc-700">
             <p className="font-semibold text-zinc-900">{t('revokedHeading')}</p>
             <ul className="mt-2 list-disc pl-4 space-y-1">
-              {revokedPromos.map((r) => (
-                <li key={r.promotionId}>
-                  <code className="font-mono font-semibold">{r.code || r.promotionId}</code> — {r.title} ({t('revokedTag')})
-                </li>
-              ))}
+              {revokedPromos.map((r) => {
+                const distinctTitle =
+                  r.title && r.title.trim().toUpperCase() !== (r.code || '').trim().toUpperCase() ? r.title : null;
+                return (
+                  <li key={r.promotionId}>
+                    <code className="font-mono font-semibold">{r.code || r.promotionId}</code>
+                    {distinctTitle ? ` — ${distinctTitle}` : ''} ({t('revokedTag')})
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}
@@ -284,7 +315,7 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
               const dealPromos = d.merchantId
                 ? matched.filter((p) => !p.advertiserId || p.advertiserId === d.merchantId)
                 : matched;
-              const offer = resolveVerifiedOffer({ deal: d, promotions: dealPromos, baseUrl: base });
+              const offer = resolveVerifiedOffer({ deal: d, promotions: dealPromos, baseUrl: base, now: renderNow });
               return (
                 <div key={d.productId} className="flex flex-col justify-between rounded-xl border border-zinc-200 bg-white p-4">
                   <div>

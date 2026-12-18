@@ -1,4 +1,6 @@
 import type { Metadata } from 'next';
+import { headers } from 'next/headers';
+import { unstable_noStore as noStore } from 'next/cache';
 import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getAllActiveAndRevokedPromotionsResult, type MerchantPromotion } from '@/lib/db/promotions.repo';
@@ -7,7 +9,7 @@ import { partitionMerchantVoucherPromotions } from '@/lib/offers/voucher-hub';
 import { slugify } from '@/lib/utils/slug';
 import { siteUrl } from '@/lib/utils/site-url';
 
-export const revalidate = 1800;
+export const dynamic = 'force-dynamic';
 
 interface Props {
   params: { locale: string };
@@ -23,6 +25,8 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 
 export default async function VouchersDirectoryPage({ params }: Props) {
+  noStore();
+  headers();
   setRequestLocale(params.locale);
   const t = await getTranslations({ locale: params.locale, namespace: 'vouchersHub' });
   const promoRes = await getAllActiveAndRevokedPromotionsResult();
@@ -64,7 +68,11 @@ export default async function VouchersDirectoryPage({ params }: Props) {
   for (const group of groupedPromos.values()) {
     const { active, revoked } = partitionMerchantVoucherPromotions(group.rows, nowMs);
     if (active.length === 0 && revoked.length === 0) continue;
-    const bestTitle = active[0]?.title ?? revoked[0]?.title ?? group.name;
+    const meaningfulRevokedTitle =
+      revoked[0]?.title && revoked[0].title.trim().toUpperCase() !== (revoked[0].code || '').trim().toUpperCase()
+        ? revoked[0].title
+        : null;
+    const bestTitle = active[0]?.title ?? meaningfulRevokedTitle ?? group.name;
     const prev = byMerchant.get(group.slug);
     if (prev) {
       prev.activeCount += active.length;

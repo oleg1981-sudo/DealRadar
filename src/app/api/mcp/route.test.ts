@@ -4,6 +4,8 @@ import type { NormalizedDeal } from '@/lib/providers/types';
 
 const h = vi.hoisted(() => ({
   deal: null as NormalizedDeal | null,
+  throwOnGetByProductId: false,
+  throwOnQueryDeals: false,
   gtinQueries: [] as string[],
   merchantPromos: [] as Record<string, unknown>[],
   allPromos: [] as Record<string, unknown>[],
@@ -15,8 +17,14 @@ vi.mock('@/lib/cache/redis', () => ({
 
 vi.mock('@/lib/db/deals.repo', () => ({
   getDealBySlug: vi.fn(async () => h.deal),
-  getDealByProductId: vi.fn(async () => h.deal),
-  queryDeals: vi.fn(async () => (h.deal ? [h.deal] : [])),
+  getDealByProductId: vi.fn(async () => {
+    if (h.throwOnGetByProductId) throw new Error('statement timeout on deals_by_product_id');
+    return h.deal;
+  }),
+  queryDeals: vi.fn(async () => {
+    if (h.throwOnQueryDeals) throw new Error('statement timeout on query_deals');
+    return h.deal ? [h.deal] : [];
+  }),
 }));
 
 vi.mock('@/lib/db/gtin', () => ({
@@ -54,6 +62,8 @@ function rpcReq(body: unknown, headers: Record<string, string> = {}) {
 }
 
 beforeEach(() => {
+  h.throwOnGetByProductId = false;
+  h.throwOnQueryDeals = false;
   h.gtinQueries.length = 0;
   h.merchantPromos = [];
   h.allPromos = [];
@@ -510,5 +520,78 @@ describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
     });
     const streamedRes = await POST(streamedReq);
     expect(streamedRes.status).toBe(413);
+  });
+
+  it('surfaces secondary DB timeouts as isError:true and deduplicates revocation tombstones while excluding restricted codes', async () => {
+    h.deal = null;
+    h.throwOnGetByProductId = true;
+    const pidTimeoutRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 31,
+        method: 'tools/call',
+        params: { name: 'compare_observed_prices', arguments: { product_id: 'awin:DE:adv127459:1' } },
+      }),
+    );
+    expect((await pidTimeoutRes.json()).result.isError).toBe(true);
+
+    h.throwOnGetByProductId = false;
+    h.throwOnQueryDeals = true;
+    h.allPromos = [];
+    const fallbackTimeoutRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 32,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { merchant: 'Renogy' } },
+      }),
+    );
+    expect((await fallbackTimeoutRes.json()).result.isError).toBe(true);
+
+    h.throwOnQueryDeals = false;
+    h.allPromos = [
+      {
+        promotionId: '11',
+        advertiserId: '19810',
+        advertiserName: 'SharkNinja DE',
+        code: 'XMAS12',
+        title: '12% Weihnachtsrabatt',
+        status: 'revoked',
+        source: 'awin_api',
+      },
+      {
+        promotionId: 'revoked:19810:XMAS12',
+        advertiserId: '19810',
+        advertiserName: 'SharkNinja DE',
+        code: 'XMAS12',
+        title: 'XMAS12',
+        status: 'revoked',
+        source: 'revocation_tombstone',
+      },
+      {
+        promotionId: 'news-code-1',
+        advertiserId: '19810',
+        advertiserName: 'SharkNinja DE',
+        code: 'NEWS10',
+        title: '10% off when you sign up for the newsletter',
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+        status: 'active',
+        source: 'awin_api',
+      },
+    ];
+    const dedupedRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 33,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { merchant: 'SharkNinja DE' } },
+      }),
+    );
+    const dedupedJson = (await dedupedRes.json()).result.structuredContent;
+    expect(dedupedJson.revoked_promotions).toHaveLength(1);
+    expect(dedupedJson.revoked_promotions[0].title).toBe('12% Weihnachtsrabatt');
+    expect(dedupedJson.active_count).toBe(0);
   });
 });

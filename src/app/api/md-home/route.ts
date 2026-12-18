@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { queryDeals } from '@/lib/db/deals.repo';
 import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
+import { supabaseConfigured } from '@/lib/db/supabase';
 import { isJunkOffer, rankDealsByYield } from '@/lib/utils/deal-yield';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
 import { siteUrl } from '@/lib/utils/site-url';
@@ -10,11 +11,30 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(req: Request) {
   const base = siteUrl();
+  let dealQueryFailed = false;
   const [highTicket, topDiscount, kpis] = await Promise.all([
-    queryDeals({ country: 'DE', minPrice: 40, sort: 'price-desc', limit: 60, excludeHomepageHidden: true }).catch(() => []),
-    queryDeals({ country: 'DE', sort: 'discount', limit: 60, excludeHomepageHidden: true }).catch(() => []),
+    queryDeals({ country: 'DE', minPrice: 40, sort: 'price-desc', limit: 60, excludeHomepageHidden: true }).catch(() => {
+      dealQueryFailed = true;
+      return [];
+    }),
+    queryDeals({ country: 'DE', sort: 'discount', limit: 60, excludeHomepageHidden: true }).catch(() => {
+      dealQueryFailed = true;
+      return [];
+    }),
     getJoinedProgrammeKpis().catch(() => new Map()),
   ]);
+  if (supabaseConfigured() && dealQueryFailed) {
+    return new NextResponse('# Service temporarily unavailable\n', {
+      status: 503,
+      headers: {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        Vary: 'Accept',
+        'Cache-Control': 'private, no-store',
+        'CDN-Cache-Control': 'no-store',
+        'Netlify-CDN-Cache-Control': 'no-store',
+      },
+    });
+  }
 
   const deduped = new Map<string, (typeof highTicket)[number]>();
   for (const d of [...highTicket, ...topDiscount]) {

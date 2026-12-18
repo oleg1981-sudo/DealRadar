@@ -4,7 +4,13 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 import type { NormalizedDeal } from '@/lib/providers/types';
 import type { MerchantPromotion } from '@/lib/db/promotions.repo';
-import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import {
+  computeVoucherSavings,
+  extractInlineMinSpend,
+  isPromotionApplicableToDeal,
+  resolveVerifiedOffer,
+} from '@/lib/offers/resolve-verified-offer';
+import { computeWebMcpOfferPayload } from '@/components/deals/WebMcpBridge';
 import {
   isPublisherInternalNotice,
   isShopperOfferPromotion,
@@ -22,6 +28,7 @@ const {
   inferMinSpend,
   normalizePromotion,
   mergeWithRevocations,
+  persistMergedPromotionsSafely,
   fetchAwinPromotions,
   preparePromotionsSyncSnapshot,
   selectPromotionsToRetire,
@@ -57,7 +64,7 @@ const {
   configuredDestinationKeys,
   runBroadcastCycle,
 } = req('../../../scripts/publish-deal-alerts.cjs');
-const { acceptInvitations } = req('../../../scripts/awin-programmes-sync.cjs');
+const { acceptInvitations, evaluateInvitation } = req('../../../scripts/awin-programmes-sync.cjs');
 const {
   finiteOrNull,
   normalizeAwinTransaction,
@@ -1252,7 +1259,7 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     };
     const destKeys = configuredDestinationKeys(waChannels);
     expect(destKeys.some((k: string) => k.includes('4915123456789'))).toBe(false);
-    expect(destKeys.some((k: string) => /^whatsapp:h_[0-9a-f]{16}$/.test(k))).toBe(true);
+    expect(destKeys.some((k: string) => /^whatsapp:v2_[0-9a-f]{16}$/.test(k))).toBe(true);
 
     const sixDeals = Array.from({ length: 6 }, (_, idx) => ({
       product_id: `awin:DE:adv${100 + idx}:item`,
@@ -1794,5 +1801,616 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     });
     expect(hangCycle.totalDelivered).toBe(1);
     expect(hangCheckpoints[0]?.byChannel?.['awin:DE:adv19810:hang1']).toEqual(['telegram']);
+  });
+
+  it('rejects attached and post-2000-char foreign currency vouchers, preserves positive minimums next to exclusions, commits tombstones first, and keeps pagination invalidity sticky', async () => {
+    const eur100CoffeeDeal = makeDeal({
+      productId: 'awin:DE:adv19810:coffee100',
+      productName: 'Philips Senseo Kaffeemaschine',
+      salePrice: 100,
+      originalPrice: 100,
+      discountPercent: 0,
+      currency: 'EUR',
+      hidden: true,
+      lastVerifyOutcome: 'no-discount',
+      lastVerified: '2026-12-17T10:00:00Z',
+    });
+
+    // 1. Attached `ab150CHF` and >2,000-char `ab 150 CHF` never produce EUR savings or unlock hidden 0%-discount deals
+    const attachedChfNorm = normalizePromotion({
+      id: 'p-chf-attached',
+      advertiserId: '19810',
+      title: '10% Rabatt',
+      terms: 'ab150CHF',
+      code: 'XMAS10',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    expect(attachedChfNorm?.currency).toBe('CHF');
+    expect(attachedChfNorm?.min_spend).toBe(150);
+
+    const longTermsChfNorm = normalizePromotion({
+      id: 'p-chf-long',
+      advertiserId: '19810',
+      title: '10% Rabatt',
+      terms: `${'Bedingungen für die Aktion. '.repeat(90)} Gültig erst ab 150 CHF Einkaufswert.`,
+      code: 'LONGCHF10',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    expect(longTermsChfNorm?.currency).toBe('CHF');
+    expect(longTermsChfNorm?.min_spend).toBe(150);
+
+    const mislabelledAttachedChfModel = makePromo({
+      promotionId: 'p-chf-attached',
+      advertiserId: '19810',
+      code: 'XMAS10',
+      title: '10% Rabatt',
+      terms: 'ab150CHF',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    expect(isPromotionApplicableToDeal(eur100CoffeeDeal, mislabelledAttachedChfModel)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(eur100CoffeeDeal, mislabelledAttachedChfModel)).toBe(false);
+    expect(computeVoucherSavings(100, mislabelledAttachedChfModel, 'EUR')).toBe(0);
+    expect(cjsPromoMatch.computeVoucherSavings(100, mislabelledAttachedChfModel, 'EUR')).toBe(0);
+    expect(isShopperOfferPromotion(mislabelledAttachedChfModel)).toBe(false);
+    expect(
+      resolveVerifiedOffer({
+        deal: { ...eur100CoffeeDeal, hidden: false },
+        promotions: [mislabelledAttachedChfModel],
+        baseUrl: 'https://dealradar.me',
+      }).effectivePrice,
+    ).toBe(100);
+
+    // 2. Negative exclusions across fields, comma clauses, and postfix sentences never erase positive minimums
+    const splitFieldNorm = normalizePromotion({
+      id: 'p-split-excl',
+      advertiserId: '19810',
+      title: '10% Rabatt',
+      description: 'Ausgenommen Geschenkkarten',
+      terms: 'ab150€',
+      code: 'SPLIT150',
+      discountType: 'percentage',
+      discountValue: 10,
+    });
+    expect(splitFieldNorm?.min_spend).toBe(150);
+
+    const splitFieldRuntimePromo = makePromo({
+      promotionId: 'p-split-runtime',
+      advertiserId: '19810',
+      code: 'SPLIT150',
+      title: '10% Rabatt',
+      description: 'Ausgenommen Geschenkkarten',
+      terms: 'ab150€',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+    });
+    expect(extractInlineMinSpend(splitFieldRuntimePromo)).toBe(150);
+    expect(cjsPromoMatch.extractInlineMinSpend(splitFieldRuntimePromo)).toBe(150);
+    expect(
+      resolveVerifiedOffer({
+        deal: { ...eur100CoffeeDeal, hidden: false },
+        promotions: [splitFieldRuntimePromo],
+        baseUrl: 'https://dealradar.me',
+      }).effectivePrice,
+    ).toBe(100);
+    expect(
+      cjsPromoMatch.evaluateAllowlistLifecycle(
+        [
+          {
+            product_id: eur100CoffeeDeal.productId,
+            product_name: eur100CoffeeDeal.productName,
+            description: 'Kaffeemaschine',
+            sale_price: 100,
+            discount_percent: 0,
+            currency: 'EUR',
+            hidden: true,
+            merchant_id: '19810',
+            last_updated: '2026-12-17T10:00:00Z',
+            last_verify_outcome: 'no-discount',
+            last_verified: '2026-12-17T10:00:00Z',
+          },
+        ],
+        [mislabelledAttachedChfModel, splitFieldRuntimePromo],
+        { allowlistIds: new Set(['19810']), now: new Date('2026-12-17T12:00:00Z') },
+      ).unlockIds,
+    ).toEqual([]);
+
+    expect(inferMinSpend('Ausgenommen Geschenkkarten, ab150€')).toBe(150);
+    expect(extractInlineMinSpend({ title: '10%', description: null, terms: 'Ausgenommen Geschenkkarten, gültig ab150€' })).toBe(150);
+    expect(cjsPromoMatch.extractInlineMinSpend({ title: '10%', description: null, terms: 'Ausgenommen Geschenkkarten, gültig ab150€' })).toBe(150);
+
+    expect(inferMinSpend('Produkte ab150€ sind ausgeschlossen')).toBeNull();
+    expect(extractInlineMinSpend({ title: '10%', description: null, terms: 'Produkte ab150€ sind ausgeschlossen' })).toBeNull();
+    expect(cjsPromoMatch.extractInlineMinSpend({ title: '10%', description: null, terms: 'Produkte ab150€ sind ausgeschlossen' })).toBeNull();
+
+    // Multi-currency DACH terms prefer the EUR threshold rather than an earlier CHF threshold
+    expect(inferMinSpend('Schweiz: ab 50 CHF. Deutschland: ab 150 EUR')).toBe(150);
+
+    // 3. Qualifying target phrase with spaceless `ab50€` matches identically in TypeScript and CommonJS
+    const targetAb50Promo = makePromo({
+      promotionId: 'p-target-ab50',
+      advertiserId: '19810',
+      code: 'KAFFEE10',
+      title: '10% Rabatt auf Kaffeemaschine ab50€',
+      discountType: 'percentage',
+      discountValue: 10,
+    });
+    const visibleCoffeeDeal = { ...eur100CoffeeDeal, hidden: false };
+    expect(isPromotionApplicableToDeal(visibleCoffeeDeal, targetAb50Promo)).toBe(true);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(visibleCoffeeDeal, targetAb50Promo)).toBe(true);
+
+    // 4. Two-phase tombstone persistence prevents permanent revocation loss when batch 2 fails mid-sync
+    const legacyRevokedDb = [
+      {
+        promotion_id: '1',
+        advertiser_id: '19810',
+        advertiser_name: 'SharkNinja DE',
+        code: 'OLD',
+        title: 'Legacy revoked row',
+        status: 'revoked',
+        source: 'awin_api',
+      },
+    ];
+    const incoming200 = Array.from({ length: 200 }, (_, i) => ({
+      promotion_id: String(i + 1),
+      advertiser_id: '19810',
+      advertiser_name: 'SharkNinja DE',
+      code: i === 0 ? 'NEW' : `CODE${i + 1}`,
+      title: '10% Rabatt',
+      description: null,
+      discount_type: 'percentage',
+      discount_value: 10,
+      min_spend: null,
+      currency: 'EUR',
+      attributable: true,
+      deeplink: null,
+      terms: null,
+      starts_at: null,
+      ends_at: null,
+      status: 'active',
+      source: 'awin_api',
+      synced_at: '2026-12-17T12:00:00Z',
+    }));
+    const mergedForPersist = mergeWithRevocations(incoming200, legacyRevokedDb, new Map(), '2026-12-17T12:00:00Z');
+    const simulatedDb = new Map<string, Record<string, unknown>>(
+      legacyRevokedDb.map((r) => [r.promotion_id, r]),
+    );
+    let batchCalls = 0;
+    await expect(
+      persistMergedPromotionsSafely(
+        mergedForPersist,
+        async (chunk: Array<Record<string, unknown>>) => {
+          batchCalls++;
+          if (batchCalls === 2) throw new Error('simulated network failure on batch 2');
+          for (const r of chunk) simulatedDb.set(String(r.promotion_id), r);
+        },
+        200,
+      ),
+    ).rejects.toThrow('simulated network failure on batch 2');
+    // Batch 1 already committed `revoked:19810:OLD`, so a later sync re-introducing `OLD` under a new ID stays revoked!
+    expect(simulatedDb.has('revoked:19810:OLD')).toBe(true);
+    const nextRunRevokedRows = [...simulatedDb.values()].filter((r) => r.status === 'revoked');
+    const nextSyncMerged = mergeWithRevocations(
+      [
+        {
+          ...incoming200[0],
+          promotion_id: '999',
+          code: 'OLD',
+          status: 'active',
+        },
+      ],
+      nextRunRevokedRows,
+      new Map(),
+      '2026-12-17T13:00:00Z',
+    );
+    expect(nextSyncMerged.find((r: { promotion_id: string }) => r.promotion_id === '999')?.status).toBe('revoked');
+
+    // 5. Tombstone dedupe + neutral non-English copy + coded newsletter/multi-buy voucher hub exclusion
+    const tombstoneRow = mergedForPersist.find((r: { promotion_id: string }) => r.promotion_id === 'revoked:19810:OLD');
+    expect(tombstoneRow?.title).toBe('OLD');
+    expect(tombstoneRow?.description).toBeNull();
+
+    const hubPartition = partitionMerchantVoucherPromotions(
+      [
+        makePromo({
+          promotionId: '11',
+          advertiserId: '19810',
+          code: 'XMAS12',
+          title: '12% Weihnachtsrabatt',
+          status: 'revoked',
+          source: 'awin_api',
+        }),
+        makePromo({
+          promotionId: 'revoked:19810:XMAS12',
+          advertiserId: '19810',
+          code: 'XMAS12',
+          title: 'Code XMAS12 cancelled',
+          status: 'revoked',
+          source: 'revocation_tombstone',
+        }),
+        makePromo({
+          promotionId: 'news-coded',
+          advertiserId: '19810',
+          code: 'NEWS10',
+          title: '10% off when you sign up for the newsletter',
+          discountType: 'percentage',
+          discountValue: 10,
+          status: 'active',
+        }),
+        makePromo({
+          promotionId: 'news-de-coded',
+          advertiserId: '19810',
+          code: 'NEWSDE10',
+          title: '10% Rabatt wenn Sie sich zum Newsletter anmelden',
+          discountType: 'percentage',
+          discountValue: 10,
+          status: 'active',
+        }),
+        makePromo({
+          promotionId: 'multibuy-coded',
+          advertiserId: '19810',
+          code: 'BUY2SAVE',
+          title: 'Buy 2 get 10% off',
+          discountType: 'percentage',
+          discountValue: 10,
+          status: 'active',
+        }),
+        makePromo({
+          promotionId: 'three-for-two-coded',
+          advertiserId: '19810',
+          code: 'BUNDLE32',
+          title: '3 für 2 Aktion auf Zubehör',
+          discountType: 'percentage',
+          discountValue: 33,
+          status: 'active',
+        }),
+      ],
+      Date.parse('2026-12-17T12:00:00Z'),
+    );
+    expect(hubPartition.revoked).toHaveLength(1);
+    expect(hubPartition.revoked[0].title).toBe('12% Weihnachtsrabatt');
+    expect(hubPartition.active).toHaveLength(0);
+
+    // 6. Sticky pagination invalidity: page 1 `total: true` followed by page 2 `total: 201` never authorizes retirement
+    const origFetch = globalThis.fetch;
+    let pageCalls = 0;
+    globalThis.fetch = (async () => {
+      pageCalls++;
+      if (pageCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            data: Array.from({ length: 200 }, (_, i) => ({
+              id: `pg1-${i + 1}`,
+              advertiser: { id: 19810, name: 'SharkNinja DE' },
+              title: '10% Rabatt',
+            })),
+            pagination: { total: true },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          data: [{ id: 'pg2-201', advertiser: { id: 19810, name: 'SharkNinja DE' }, title: '10% Rabatt' }],
+          pagination: { total: 201 },
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+    try {
+      const fetched = await fetchAwinPromotions('2951525', 'fake-tok', ['DE', 'AT', 'CH']);
+      expect(fetched).toHaveLength(201);
+      expect(fetched._complete).toBe(false);
+      const snap = preparePromotionsSyncSnapshot(fetched, new Set(['19810']), '2026-12-17T12:00:00Z');
+      expect(snap.snapshotComplete).toBe(false);
+      const retireDecision = selectPromotionsToRetire({
+        existingActive: [
+          { promotion_id: 'pg1-1', advertiser_id: '19810' },
+          { promotion_id: 'pg1-2', advertiser_id: '19810' },
+          { promotion_id: 'missing-3', advertiser_id: '19810' },
+        ],
+        merged: snap.normalized,
+        raw: snap.scopedRaw,
+        dachIds: new Set(['19810']),
+        snapshotComplete: snap.snapshotComplete,
+      });
+      expect(retireDecision.staleIds).toEqual([]);
+      expect(retireDecision.skippedReason).toBe('incomplete_snapshot');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('disambiguates solar Plus/wattage/aggregate capacities, coffee models vs compatible capsules, KPI currencies, WhatsApp v2 migration, checkpoint recovery, transport 304/999, and WebMCP expiry', async () => {
+    // 1. Solar storage Wh & EUR/kWh accuracy
+    expect(parseEnergyWh('Balkonspeicher 2 kWh 2 Stück 400W Solarmodule')).toBe(2000);
+    expect(parseEnergyWh('400W Solarmodule (2 Stück) + Balkonspeicher 2 kWh')).toBe(2000);
+    expect(parseEnergyWh('LiFePO4 2 x 12V 100Ah, Gesamtkapazität 2560 Wh')).toBe(2560);
+    expect(parseEnergyWh('Jackery Explorer 1000 Plus 1264Wh 2er Set')).toBe(2528);
+    expect(parseEnergyWh('Anker SOLIX F2000 Plus 2048Wh 2 Stück')).toBe(4096);
+
+    const solarRows = buildSolarIndexRows([
+      makeDeal({
+        productId: 'awin:DE:adv1:panel-bundle',
+        productName: 'Balkonspeicher 2 kWh 2 Stück 400W Solarmodule',
+        salePrice: 600,
+      }),
+      makeDeal({
+        productId: 'awin:DE:adv1:agg-2560',
+        productName: 'LiFePO4 2 x 12V 100Ah, Gesamtkapazität 2560 Wh',
+        salePrice: 600,
+      }),
+    ]);
+    const byPid = new Map(solarRows.map((r) => [r.deal.productId, r]));
+    expect(byPid.get('awin:DE:adv1:panel-bundle')?.eurPerKwh).toBe(300);
+    expect(byPid.get('awin:DE:adv1:agg-2560')?.eurPerKwh).toBe(234.38);
+
+    // 2. Coffee model-only hardware vs compatibility-phrased consumables
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Philips Senseo Select CSA230/50',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('home-garden');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Philips Senseo Select Kaffeepadmaschine',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('home-garden');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Senseo Select Kaffeepads 240 Tassen',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('food-grocery');
+    for (const consumableWithCompat of [
+      'Nespresso Kapseln für die Vertuo Maschine',
+      'Kaffeekapseln kompatibel mit Nespresso Maschinen',
+      'Bio Kaffee Bohnen 1kg für Vollautomaten',
+      'Espresso Pads für Senseo-Maschinen',
+      'Kapseln für Nespresso Maschinen 100 Stück',
+    ]) {
+      expect(
+        classifyCategory({
+          categoryName: 'Coffee',
+          productName: consumableWithCompat,
+          advertiserName: 'Generic Merchant',
+        }).slug,
+        consumableWithCompat,
+      ).toBe('food-grocery');
+    }
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'DeLonghi Magnifica S Kaffeevollautomat + 1kg Kaffeebohnen',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('home-garden');
+
+    // 3. Conflicting `kpi.currencyCode: GBP` on a German EUR invitation fails metadataConflict & economicOk
+    const kpiConflictEval = evaluateInvitation(
+      { id: 91234, name: 'Hybrid Store DE', country: 'DE', currency: 'EUR', displayUrl: 'https://example.de' },
+      {
+        programmeInfo: { primaryRegion: { countryCode: 'DE' }, currencyCode: 'EUR', termsAndConditions: 'Standard terms' },
+        kpi: { currencyCode: 'GBP', averageOrderValue: 300, approvalPercentage: 80 },
+        commissionRange: [{ type: 'percentage', min: 2, max: 10, currency: 'EUR' }],
+      },
+    );
+    expect(kpiConflictEval.metadataConflict).toBe(true);
+    expect(kpiConflictEval.economicOk).toBe(false);
+
+    // 4. Legacy token-based `whatsapp:h_...` checkpoint migrates to `whatsapp:v2_...` without resending,
+    // disabled-channel cycle sanitizes plaintext keys, and transient checkpoint failures self-recover
+    const nodeCrypto = req('node:crypto');
+    const oldToken = 'old-meta-token';
+    const recipient = '4915123456789';
+    const legacyTokenDigest = nodeCrypto.createHmac('sha256', oldToken).update(recipient).digest('hex').slice(0, 16);
+    const legacyCheckpointKey = `whatsapp:h_${legacyTokenDigest}`;
+    const alertCandidate = [
+      {
+        product_id: 'awin:DE:adv19810:migrated-1',
+        slug: 'migrated-deal-1',
+        product_name: 'Shark Vacuum Pro',
+        shop_name: 'SharkNinja DE',
+        merchant_id: '19810',
+        sale_price: 229,
+        original_price: 329,
+        discount_percent: 30,
+        currency: 'EUR',
+        hidden: false,
+        last_verified: '2026-12-17T10:00:00Z',
+        last_verify_outcome: 'ok-live',
+      },
+    ];
+    let waSends = 0;
+    const migratedSnapshots: Array<{ byChannel?: Record<string, string[]> }> = [];
+    const migratedRun = await runBroadcastCycle({
+      deals: alertCandidate,
+      promos: [],
+      prevMeta: {
+        ids: ['awin:DE:adv19810:migrated-1'],
+        byChannel: { 'awin:DE:adv19810:migrated-1': [legacyCheckpointKey] },
+      },
+      channels: {
+        tgToken: '',
+        tgChat: '',
+        discordUrl: '',
+        waToken: oldToken,
+        waPhoneId: 'pid-1',
+        waRecipients: [recipient],
+        broadcastKeySalt: 'dedicated-salt-v2',
+        distributionWebhookUrl: '',
+      },
+      now: new Date('2026-12-17T12:00:00Z'),
+      fetchImpl: async () => {
+        waSends++;
+        return new Response('ok', { status: 200 });
+      },
+      persistProgressFn: async (meta: { byChannel?: Record<string, string[]> }) => {
+        migratedSnapshots.push(meta);
+      },
+    });
+    expect(waSends).toBe(0);
+    expect(migratedRun.chosenCount).toBe(0);
+    expect(migratedSnapshots).toHaveLength(1);
+    expect(migratedSnapshots[0]?.byChannel?.['awin:DE:adv19810:migrated-1']?.[0]).toMatch(/^whatsapp:v2_[0-9a-f]{16}$/);
+
+    // Subsequent token rotation still performs zero resends
+    const postRotateRun = await runBroadcastCycle({
+      deals: alertCandidate,
+      promos: [],
+      prevMeta: migratedRun.meta,
+      channels: {
+        tgToken: '',
+        tgChat: '',
+        discordUrl: '',
+        waToken: 'brand-new-rotated-meta-token',
+        waPhoneId: 'pid-1',
+        waRecipients: [recipient],
+        broadcastKeySalt: 'dedicated-salt-v2',
+        distributionWebhookUrl: '',
+      },
+      now: new Date('2026-12-17T12:05:00Z'),
+      fetchImpl: async () => {
+        waSends++;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    expect(waSends).toBe(0);
+    expect(postRotateRun.chosenCount).toBe(0);
+
+    // Disabled-channel cycle still sanitizes and persists plaintext WhatsApp phone numbers
+    const disabledPersisted: unknown[] = [];
+    await runBroadcastCycle({
+      deals: [],
+      promos: [],
+      prevMeta: { ids: ['p-raw'], byChannel: { 'p-raw': ['whatsapp:491709876543'] } },
+      channels: {
+        tgToken: '',
+        tgChat: '',
+        discordUrl: '',
+        waToken: '',
+        waPhoneId: '',
+        waRecipients: [],
+        broadcastKeySalt: 'dedicated-salt-v2',
+        distributionWebhookUrl: '',
+      },
+      persistProgressFn: async (meta: unknown) => {
+        disabledPersisted.push(meta);
+      },
+    });
+    expect(disabledPersisted).toHaveLength(1);
+    expect(JSON.stringify(disabledPersisted[0])).not.toContain('491709876543');
+
+    // Transient first checkpoint rejection recovers and persists cumulative multi-channel delivery state
+    let persistAttempts = 0;
+    const recoveredSnapshots: Array<{ byChannel?: Record<string, string[]>; ids?: string[] }> = [];
+    const recoveredCycle = await runBroadcastCycle({
+      deals: alertCandidate,
+      promos: [],
+      prevMeta: { ids: [], byChannel: {} },
+      channels: {
+        tgToken: 'tg-tok',
+        tgChat: '111',
+        discordUrl: 'https://discord.example/ok',
+        waToken: '',
+        waPhoneId: '',
+        waRecipients: [],
+        distributionWebhookUrl: '',
+      },
+      now: new Date('2026-12-17T12:10:00Z'),
+      fetchImpl: async () => new Response('ok', { status: 200 }),
+      persistProgressFn: async (meta: { byChannel?: Record<string, string[]>; ids?: string[] }) => {
+        persistAttempts++;
+        if (persistAttempts === 1) {
+          throw new Error('transient postgrest 503');
+        }
+        recoveredSnapshots.push(meta);
+      },
+    });
+    expect(recoveredCycle.broadcasted).toBe(1);
+    expect(persistAttempts).toBeGreaterThanOrEqual(2);
+    const finalSnap = recoveredSnapshots[recoveredSnapshots.length - 1];
+    expect(finalSnap?.ids).toContain('awin:DE:adv19810:migrated-1');
+    expect(finalSnap?.byChannel?.['awin:DE:adv19810:migrated-1']?.sort()).toEqual(['discord', 'telegram']);
+
+    // 5. Fallback `safeFetch` accepts bodyless 304 with large representation Content-Length,
+    // and `requestWithPinnedAddress` rejects non-standard status 999 cleanly without RangeError
+    const fallback304 = await safeFetch('https://shop.example/item', {
+      maxBytes: 100,
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetchFn: async () => new Response(null, { status: 304, headers: { 'Content-Length': '101' } }),
+    });
+    expect(fallback304.error).toBeNull();
+    expect(fallback304.res?.status).toBe(304);
+
+    const reqSpy = vi.spyOn(http, 'request').mockImplementation(((_opts: unknown, cb?: unknown) => {
+      const fakeIncoming = Object.assign(new (req('node:events').EventEmitter)(), {
+        statusCode: 999,
+        headers: {},
+        resume: () => {},
+        destroy: () => {},
+      });
+      queueMicrotask(() => {
+        if (typeof cb === 'function') (cb as (inc: unknown) => void)(fakeIncoming);
+      });
+      return {
+        on: () => {},
+        end: () => {},
+        destroy: () => {},
+      } as unknown as http.ClientRequest;
+    }) as typeof http.request);
+    try {
+      const status999Res = await requestWithPinnedAddress(
+        'http://shop.example/protected',
+        { address: '93.184.216.34', family: 4 },
+        { discardBody: true, timeoutMs: 500 },
+      );
+      expect(status999Res.res).toBeNull();
+      expect(status999Res.error).toBe('http-999');
+    } finally {
+      reqSpy.mockRestore();
+    }
+
+    // 6. WebMCP `get_current_offer` re-evaluates `voucherEndsAt` dynamically and falls back to regular price & link
+    const webMcpProps = {
+      productId: 'awin:DE:adv19810:pdp-1',
+      slug: 'shark-detect-pro',
+      productName: 'Shark Detect Pro',
+      shopName: 'SharkNinja DE',
+      salePrice: 100,
+      originalPrice: 149,
+      effectivePrice: 90,
+      currency: 'EUR',
+      referenceBasis: 'uvp',
+      observedDays: 30,
+      isVerifiedHistoricalLow: true,
+      checkedAt: '2026-12-17T10:00:00Z',
+      verifiedAt: '2026-12-17T10:00:00Z',
+      availability: 'in_stock' as const,
+      voucherCode: 'SAVE10',
+      voucherEndsAt: '2026-12-17T12:16:40Z',
+      goUrl: 'https://dealradar.me/go/shark-detect-pro?c=web&v=SAVE10',
+      regularGoUrl: 'https://dealradar.me/go/shark-detect-pro?c=web',
+    };
+    const beforeExpiry = computeWebMcpOfferPayload(webMcpProps, Date.parse('2026-12-17T12:10:00Z'));
+    expect(beforeExpiry.effective_price).toBe(90);
+    expect(beforeExpiry.voucher_code).toBe('SAVE10');
+    expect(beforeExpiry.go_url).toBe('https://dealradar.me/go/shark-detect-pro?c=web&v=SAVE10');
+
+    const afterExpiry = computeWebMcpOfferPayload(webMcpProps, Date.parse('2026-12-17T12:16:41Z'));
+    expect(afterExpiry.effective_price).toBe(100);
+    expect(afterExpiry.voucher_code).toBeNull();
+    expect(afterExpiry.go_url).toBe('https://dealradar.me/go/shark-detect-pro?c=web');
   });
 });

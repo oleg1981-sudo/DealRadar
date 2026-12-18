@@ -46,8 +46,12 @@ function fromPromoRow(r: Record<string, unknown>): MerchantPromotion {
 const REST_PAGE = 900;
 const MAX_PROMOTION_ROWS = 50_000;
 
-async function backfillAdvertiserNames(promos: MerchantPromotion[]): Promise<MerchantPromotion[]> {
-  if (promos.length === 0) return promos;
+const BACKFILL_CHUNK = 400;
+
+async function backfillAdvertiserNames(
+  promos: MerchantPromotion[],
+): Promise<{ promotions: MerchantPromotion[]; ok: boolean }> {
+  if (promos.length === 0) return { promotions: promos, ok: true };
   const nameById = new Map<string, string>();
   for (const p of promos) {
     if (p.advertiserId && p.advertiserName && !nameById.has(p.advertiserId)) {
@@ -63,27 +67,38 @@ async function backfillAdvertiserNames(promos: MerchantPromotion[]): Promise<Mer
   ];
   if (missingIds.length > 0 && supabaseConfigured()) {
     try {
-      const { data, error } = await supabase()
-        .from('affiliate_programmes')
-        .select('programme_id, name')
-        .in('programme_id', missingIds);
-      if (error) {
-        console.warn('[promotions.repo] affiliate_programmes backfill warning:', error.message);
+      for (let i = 0; i < missingIds.length; i += BACKFILL_CHUNK) {
+        const chunk = missingIds.slice(i, i + BACKFILL_CHUNK);
+        const { data, error } = await supabase()
+          .from('affiliate_programmes')
+          .select('programme_id, name')
+          .in('programme_id', chunk);
+        if (error) {
+          console.warn('[promotions.repo] affiliate_programmes backfill failed (failing closed):', error.message);
+          return { promotions: [], ok: false };
+        }
+        for (const row of (data ?? []) as { programme_id?: unknown; name?: unknown }[]) {
+          const pid = row.programme_id != null ? String(row.programme_id).trim() : '';
+          const name = typeof row.name === 'string' ? row.name.trim() : '';
+          if (pid && name) nameById.set(pid, name);
+        }
       }
-      for (const row of (data ?? []) as { programme_id?: unknown; name?: unknown }[]) {
-        const pid = row.programme_id != null ? String(row.programme_id).trim() : '';
-        const name = typeof row.name === 'string' ? row.name.trim() : '';
-        if (pid && name) nameById.set(pid, name);
-      }
-    } catch {
-      // Non-fatal enrichment fallback.
+    } catch (err) {
+      console.warn(
+        '[promotions.repo] affiliate_programmes backfill threw (failing closed):',
+        err instanceof Error ? err.message : String(err),
+      );
+      return { promotions: [], ok: false };
     }
   }
-  return promos.map((p) =>
-    !p.advertiserName && nameById.has(p.advertiserId)
-      ? { ...p, advertiserName: nameById.get(p.advertiserId) ?? null }
-      : p,
-  );
+  return {
+    promotions: promos.map((p) =>
+      !p.advertiserName && nameById.has(p.advertiserId)
+        ? { ...p, advertiserName: nameById.get(p.advertiserId) ?? null }
+        : p,
+    ),
+    ok: true,
+  };
 }
 
 export interface PromotionsReadResult {
@@ -140,7 +155,11 @@ export async function getPromotionsForMerchantResult(
       return { promotions: [], ok: false };
     }
     const merged = [...activeRows, ...revokedRows].map((r) => fromPromoRow(r));
-    return { promotions: await backfillAdvertiserNames(merged), ok: true };
+    const backfilled = await backfillAdvertiserNames(merged);
+    if (!backfilled.ok) {
+      return { promotions: [], ok: false };
+    }
+    return { promotions: backfilled.promotions, ok: true };
   } catch (err) {
     console.warn('[promotions.repo] merchant query failed:', err instanceof Error ? err.message : String(err));
     return { promotions: [], ok: false };
@@ -178,7 +197,11 @@ export async function getAllActiveAndRevokedPromotionsResult(): Promise<Promotio
       }
       if (rows.length < REST_PAGE) break;
     }
-    return { promotions: await backfillAdvertiserNames(all), ok: true };
+    const backfilled = await backfillAdvertiserNames(all);
+    if (!backfilled.ok) {
+      return { promotions: [], ok: false };
+    }
+    return { promotions: backfilled.promotions, ok: true };
   } catch (err) {
     console.warn('[promotions.repo] list query failed:', err instanceof Error ? err.message : String(err));
     return { promotions: [], ok: false };

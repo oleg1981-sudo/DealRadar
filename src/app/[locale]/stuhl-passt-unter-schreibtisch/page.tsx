@@ -1,12 +1,15 @@
 import type { Metadata } from 'next';
+import { headers } from 'next/headers';
+import { unstable_noStore as noStore } from 'next/cache';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { queryDeals } from '@/lib/db/deals.repo';
-import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
+import { getPromotionsForMerchantResult } from '@/lib/db/promotions.repo';
+import { supabaseConfigured } from '@/lib/db/supabase';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { ChairFitCalculator, type LiveChairOffer } from '@/components/tools/ChairFitCalculator';
 import { siteUrl } from '@/lib/utils/site-url';
 
-export const revalidate = 3600;
+export const dynamic = 'force-dynamic';
 
 interface Props {
   params: { locale: string };
@@ -22,20 +25,31 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 
 export default async function ChairFitPage({ params }: Props) {
+  noStore();
+  headers();
   setRequestLocale(params.locale);
   const t = await getTranslations({ locale: params.locale, namespace: 'chairFit' });
   const base = siteUrl();
 
+  const loadPool = (opts: Parameters<typeof queryDeals>[0]) =>
+    supabaseConfigured() ? queryDeals(opts) : queryDeals(opts).catch(() => []);
+
   const [autofull, colamy, ergo] = await Promise.all([
-    queryDeals({ country: 'DE', q: 'AutoFull', limit: 25, minPrice: 80 }).catch(() => []),
-    queryDeals({ country: 'DE', q: 'COLAMY', limit: 25, minPrice: 80 }).catch(() => []),
-    queryDeals({ country: 'DE', q: 'Bürostuhl', limit: 20, minPrice: 80 }).catch(() => []),
+    loadPool({ country: 'DE', q: 'AutoFull', limit: 25, minPrice: 80 }),
+    loadPool({ country: 'DE', q: 'COLAMY', limit: 25, minPrice: 80 }),
+    loadPool({ country: 'DE', q: 'Bürostuhl', limit: 20, minPrice: 80 }),
   ]);
 
   const uniqueDeals = [...new Map([...autofull, ...colamy, ...ergo].map((d) => [d.productId, d])).values()];
   const merchantIds = [...new Set(uniqueDeals.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
   const promoPairs = await Promise.all(
-    merchantIds.map(async (mid) => [mid, await getPromotionsForMerchant(mid).catch(() => [])] as const),
+    merchantIds.map(async (mid) => {
+      const res = await getPromotionsForMerchantResult(mid);
+      if (supabaseConfigured() && !res.ok) {
+        throw new Error(`[chair-fit] promotions read failed for advertiser ${mid}`);
+      }
+      return [mid, res.promotions] as const;
+    }),
   );
   const promoMap = new Map(promoPairs);
 

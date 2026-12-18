@@ -10,6 +10,7 @@ import {
   isPromotionApplicableToDeal,
   resolveVerifiedOffer,
 } from '@/lib/offers/resolve-verified-offer';
+import { dedupeRevokedPromotions, isShopperOfferPromotion } from '@/lib/offers/voucher-hub';
 import { CATEGORY_SLUGS, type CategorySlug, type CountryCode } from '@/lib/providers/types';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
 import { extractAdvertiserId } from '@/lib/utils/deal-yield';
@@ -273,7 +274,7 @@ async function runTool(name: string, args: Record<string, unknown>) {
     }
     let deal = slug ? await getDealBySlug(slug) : null;
     if (!deal && rawPid && typeof getDealByProductId === 'function') {
-      deal = await getDealByProductId(rawPid).catch(() => null);
+      deal = await getDealByProductId(rawPid);
     }
     // Require a resolved deal so history is strictly scoped to its canonical currency.
     if (!deal) return { found: false, points: [] };
@@ -359,7 +360,7 @@ async function runTool(name: string, args: Record<string, unknown>) {
             .filter(Boolean),
         );
         if (matchedAdvIds.size === 0 && !BARE_GEO_OR_LEGAL_TOKEN_RE.test(merchantArg)) {
-          const shopDeals = await queryDeals({ country: 'DE', q: merchantArg, limit: 10 }).catch(() => []);
+          const shopDeals = await queryDeals({ country: 'DE', q: merchantArg, limit: 10 });
           for (const d of shopDeals) {
             if (matchesMerchantNameWord(d.shopName, merchantArg)) {
               const aid = d.merchantId || extractAdvertiserId(d);
@@ -375,20 +376,15 @@ async function runTool(name: string, args: Record<string, unknown>) {
       }
     }
     const nowMs = Date.now();
-    const revoked = promos.filter((p) => p.status === 'revoked');
-    // Scope revocations by advertiserId:CODE so one merchant's revoked code never suppresses another merchant's active code.
-    const revokedKeys = new Set(
-      revoked
-        .filter((p) => Boolean(p.code && p.code.trim()))
-        .map((p) => `${p.advertiserId || ''}:${p.code!.trim().toUpperCase()}`),
-    );
+    const { revoked, revokedCodes } = dedupeRevokedPromotions(promos);
     const active = deal?.hidden
       ? []
       : promos.filter(
           (p) =>
             p.status === 'active' &&
             Boolean(p.code && p.code.trim()) &&
-            !revokedKeys.has(`${p.advertiserId || ''}:${p.code!.trim().toUpperCase()}`) &&
+            isShopperOfferPromotion(p) &&
+            !revokedCodes.has(`${p.advertiserId || ''}:${p.code!.trim().toUpperCase()}`) &&
             (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
             (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs) &&
             (deal

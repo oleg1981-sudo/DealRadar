@@ -31,27 +31,79 @@ export interface WebMcpBridgeProps {
   verifiedAt?: string | null;
   availability?: 'in_stock' | 'unavailable';
   voucherCode: string | null;
+  voucherEndsAt?: string | null;
   goUrl: string | null;
+  regularGoUrl?: string | null;
 }
 
-export function WebMcpBridge({
-  productId,
-  slug,
-  productName,
-  shopName,
-  salePrice,
-  originalPrice,
-  effectivePrice,
-  currency,
-  referenceBasis,
-  observedDays,
-  isVerifiedHistoricalLow,
-  checkedAt,
-  verifiedAt = null,
-  availability = 'in_stock',
-  voucherCode,
-  goUrl,
-}: WebMcpBridgeProps) {
+export function computeWebMcpOfferPayload(props: WebMcpBridgeProps, nowMs = Date.now()) {
+  const {
+    productId,
+    slug,
+    productName,
+    shopName,
+    salePrice,
+    originalPrice,
+    effectivePrice,
+    currency,
+    referenceBasis,
+    observedDays,
+    isVerifiedHistoricalLow,
+    checkedAt,
+    verifiedAt = null,
+    availability = 'in_stock',
+    voucherCode,
+    voucherEndsAt = null,
+    goUrl,
+    regularGoUrl = null,
+  } = props;
+  const endsMs = voucherEndsAt ? Date.parse(voucherEndsAt) : NaN;
+  const voucherExpired = Boolean(voucherCode) && Number.isFinite(endsMs) && endsMs <= nowMs;
+  const liveEffectivePrice = voucherExpired ? salePrice : effectivePrice;
+  const liveVoucherCode = voucherExpired ? null : voucherCode;
+  const activeGoUrl = voucherExpired ? (regularGoUrl ?? goUrl) : goUrl;
+
+  return {
+    product_id: productId,
+    slug,
+    product_name: productName,
+    shop_name: shopName,
+    sale_price: salePrice,
+    original_price: originalPrice,
+    effective_price: liveEffectivePrice,
+    currency,
+    reference_basis: referenceBasis,
+    observed_days: observedDays,
+    is_verified_historical_low: isVerifiedHistoricalLow,
+    checked_at: checkedAt,
+    verified_at: verifiedAt,
+    availability,
+    voucher_code: liveVoucherCode,
+    go_url: availability === 'in_stock' ? activeGoUrl : null,
+  };
+}
+
+export function WebMcpBridge(props: WebMcpBridgeProps) {
+  const {
+    productId,
+    slug,
+    productName,
+    shopName,
+    salePrice,
+    originalPrice,
+    effectivePrice,
+    currency,
+    referenceBasis,
+    observedDays,
+    isVerifiedHistoricalLow,
+    checkedAt,
+    verifiedAt = null,
+    availability = 'in_stock',
+    voucherCode,
+    voucherEndsAt = null,
+    goUrl,
+    regularGoUrl = null,
+  } = props;
   useEffect(() => {
     // Prefer W3C WebML CG 2026 draft document.modelContext; fall back to early navigator.modelContext builds.
     const docCtx = (document as Document & { modelContext?: ModelContextLike }).modelContext;
@@ -74,24 +126,31 @@ export function WebMcpBridge({
             content: [
               {
                 type: 'text',
-                text: JSON.stringify({
-                  product_id: productId,
-                  slug,
-                  product_name: productName,
-                  shop_name: shopName,
-                  sale_price: salePrice,
-                  original_price: originalPrice,
-                  effective_price: effectivePrice,
-                  currency,
-                  reference_basis: referenceBasis,
-                  observed_days: observedDays,
-                  is_verified_historical_low: isVerifiedHistoricalLow,
-                  checked_at: checkedAt,
-                  verified_at: verifiedAt,
-                  availability,
-                  voucher_code: voucherCode,
-                  go_url: availability === 'in_stock' ? goUrl : null,
-                }),
+                text: JSON.stringify(
+                  computeWebMcpOfferPayload(
+                    {
+                      productId,
+                      slug,
+                      productName,
+                      shopName,
+                      salePrice,
+                      originalPrice,
+                      effectivePrice,
+                      currency,
+                      referenceBasis,
+                      observedDays,
+                      isVerifiedHistoricalLow,
+                      checkedAt,
+                      verifiedAt,
+                      availability,
+                      voucherCode,
+                      voucherEndsAt,
+                      goUrl,
+                      regularGoUrl,
+                    },
+                    Date.now(),
+                  ),
+                ),
               },
             ],
           }),
@@ -144,7 +203,9 @@ export function WebMcpBridge({
     verifiedAt,
     availability,
     voucherCode,
+    voucherEndsAt,
     goUrl,
+    regularGoUrl,
   ]);
 
   return null;

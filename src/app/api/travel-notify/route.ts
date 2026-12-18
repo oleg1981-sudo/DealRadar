@@ -54,11 +54,25 @@ export async function POST(req: NextRequest) {
 
   try {
     const result = await createTravelSignup({ email, locale, sourceSlug });
-    // 'already_subscribed' and 'not_configured' are both successes from the
-    // visitor's point of view: they asked to be told, and they will be.
-    return NextResponse.json({ ok: true, result });
+    if (result === 'not_configured' && process.env.NODE_ENV === 'production') {
+      return NextResponse.json(
+        { ok: false, error: 'service_unavailable' },
+        { status: 503, headers: { 'Cache-Control': 'private, no-store' } },
+      );
+    }
+    return NextResponse.json({ ok: true, result }, { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (e) {
-    console.error('[travel-notify]', (e as Error).message);
-    return NextResponse.json({ error: 'server_error' }, { status: 500 });
+    const msg = (e as Error).message;
+    console.error('[travel-notify]', msg);
+    if (msg === 'supabase_not_configured') {
+      return NextResponse.json(
+        { ok: false, error: 'service_unavailable' },
+        { status: 503, headers: { 'Cache-Control': 'private, no-store' } },
+      );
+    }
+    return NextResponse.json(
+      { ok: false, error: 'server_error' },
+      { status: 500, headers: { 'Cache-Control': 'private, no-store' } },
+    );
   }
 }

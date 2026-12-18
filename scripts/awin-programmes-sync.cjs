@@ -189,15 +189,21 @@ function evaluateInvitation(inv, details = null) {
       .filter((v) => v != null && String(v).trim() !== '')
       .map((v) => String(v).trim().toUpperCase()),
   );
+  const epcField = details?.kpi?.epc;
+  const aovField = details?.kpi?.averageOrderValue;
   const observedCurrencies = new Set(
     [
       inv.currency,
+      inv.currencyCode,
       details?.programmeInfo?.currencyCode,
       details?.programmeInfo?.currency,
       details?.currencyCode,
       details?.currency,
       details?.kpi?.currency,
-      ...rawRanges.map((r) => r?.currency),
+      details?.kpi?.currencyCode,
+      typeof epcField === 'object' && epcField !== null ? (epcField.currency ?? epcField.currencyCode) : null,
+      typeof aovField === 'object' && aovField !== null ? (aovField.currency ?? aovField.currencyCode) : null,
+      ...rawRanges.flatMap((r) => [r?.currency, r?.currencyCode]),
     ]
       .filter((v) => v != null && String(v).trim() !== '')
       .map((v) => String(v).trim().toUpperCase()),

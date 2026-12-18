@@ -209,7 +209,7 @@ async function isResolvedHostSafe(rawUrl, lookupFn = dns.promises.lookup, opts =
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 function decompressBufferBounded(rawBuf, encoding, maxBytes) {
@@ -291,32 +291,39 @@ function requestWithPinnedAddress(targetUrl, pinned, { headers = {}, timeoutMs =
         agent: false,
       },
       (incoming) => {
-        const status = incoming.statusCode || 0;
-        const resHeaders = new Headers();
-        for (const [k, v] of Object.entries(incoming.headers || {})) {
-          if (v === undefined) continue;
-          if (Array.isArray(v)) {
-            for (const item of v) resHeaders.append(k, item);
-          } else {
-            resHeaders.set(k, String(v));
+        try {
+          const status = Number(incoming.statusCode || 0);
+          if (!Number.isInteger(status) || status < 200 || status > 599) {
+            incoming.resume();
+            incoming.destroy();
+            finish({ res: null, error: `http-${status}` });
+            return;
           }
-        }
+          const resHeaders = new Headers();
+          for (const [k, v] of Object.entries(incoming.headers || {})) {
+            if (v === undefined) continue;
+            if (Array.isArray(v)) {
+              for (const item of v) resHeaders.append(k, item);
+            } else {
+              resHeaders.set(k, String(v));
+            }
+          }
 
-        if (REDIRECT_STATUSES.has(status) || NULL_BODY_STATUSES.has(status) || discardBody) {
-          incoming.resume();
-          incoming.destroy();
-          const emptyRes = new Response(null, { status, headers: resHeaders });
-          Object.defineProperty(emptyRes, 'url', { value: targetUrl, configurable: true });
-          finish({ res: emptyRes, error: null });
-          return;
-        }
+          if (REDIRECT_STATUSES.has(status) || NULL_BODY_STATUSES.has(status) || discardBody) {
+            incoming.resume();
+            incoming.destroy();
+            const emptyRes = new Response(null, { status, headers: resHeaders });
+            Object.defineProperty(emptyRes, 'url', { value: targetUrl, configurable: true });
+            finish({ res: emptyRes, error: null });
+            return;
+          }
 
-        const declaredLen = Number.parseInt(resHeaders.get('content-length') || '', 10);
-        if (Number.isFinite(declaredLen) && maxBytes > 0 && declaredLen > maxBytes) {
-          incoming.destroy();
-          finish({ res: null, error: 'response-too-large' });
-          return;
-        }
+          const declaredLen = Number.parseInt(resHeaders.get('content-length') || '', 10);
+          if (Number.isFinite(declaredLen) && maxBytes > 0 && declaredLen > maxBytes) {
+            incoming.destroy();
+            finish({ res: null, error: 'response-too-large' });
+            return;
+          }
 
         const chunks = [];
         let wireTotal = 0;
@@ -351,7 +358,11 @@ function requestWithPinnedAddress(targetUrl, pinned, { headers = {}, timeoutMs =
             finish({ res: null, error: `fetch:${err?.message || err}` });
           }
         });
-        incoming.on('error', (err) => finish({ res: null, error: `fetch:${err.message}` }));
+          incoming.on('error', (err) => finish({ res: null, error: `fetch:${err.message}` }));
+        } catch (err) {
+          try { incoming.destroy(); } catch { /* ignore */ }
+          finish({ res: null, error: `fetch:${err?.message || err}` });
+        }
       },
     );
 
@@ -452,10 +463,9 @@ async function safeFetch(rawUrl, {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
       return { res: null, url: finalUrl, error: 'unsafe-redirect' };
     }
-    const declaredLen = res.headers?.get ? Number.parseInt(res.headers.get('content-length') || '', 10) : NaN;
-    if (!discardBody && Number.isFinite(declaredLen) && maxBytes > 0 && declaredLen > maxBytes) {
+    if (!Number.isInteger(res.status) || res.status < 200 || res.status > 599) {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
-      return { res: null, url: finalUrl, error: 'response-too-large' };
+      return { res: null, url: finalUrl, error: `http-${res.status}` };
     }
     if (discardBody || NULL_BODY_STATUSES.has(res.status)) {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
@@ -466,6 +476,11 @@ async function safeFetch(rawUrl, {
       });
       Object.defineProperty(emptyRes, 'url', { value: finalUrl, configurable: true });
       return { res: emptyRes, url: finalUrl, error: null };
+    }
+    const declaredLen = res.headers?.get ? Number.parseInt(res.headers.get('content-length') || '', 10) : NaN;
+    if (Number.isFinite(declaredLen) && maxBytes > 0 && declaredLen > maxBytes) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      return { res: null, url: finalUrl, error: 'response-too-large' };
     }
     if (maxBytes > 0 && res.body && typeof res.body.getReader === 'function') {
       const reader = res.body.getReader();

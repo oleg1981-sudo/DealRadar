@@ -91,12 +91,11 @@ const NAME_CATEGORY_OVERRIDES = [
   [/\b(?:alt(?:[öo]|oe)l[-\s]?absauger|(?:[öo]|oe)labscheider)\b/i, 'automotive'],
   // Pets (Lyra Pet, PawHut, pet toys, pet dryers & pet furniture) must precede toys and beauty hair dryers.
   [/lecker\.?pet|\blyra\s*(?:pet|horse)\b|\bpawhut\b|\b(?:(?:dog|cat|pet|bird|puppy|kitten)[-\s]+toys?|hundespielzeug\w*|katzenspielzeug\w*|tierspielzeug\w*|vogelspielzeug\w*|katzenfutter|hundefutter|pferdefutter|mineralfutter|fleischmahlzeit|entenh(?:[äa]|ae)lse|flohspray|katzenstreu|tierfutter|hundem(?:[öo]|oe)bel|hundesofa|katzenhaus|kratzm(?:[öo]|oe)bel|hundetrockner|tierhaartrockner)\b|\b(?:haartrockner|f(?:[öo]|oe)hn|gebl(?:[äa]|ae)se|schermaschine)\b.*\bf(?:[üu]|ue)r\s+(?:hunde|katzen|haustiere|tiere)\b/i, 'pets'],
-  // 1. Explicit coffee hardware, frothers, pod holders & descalers belong in home-garden (even under "Coffee" feed categories).
-  [/\b(?:kaffeepadmaschine\w*|kapselmaschine\w*|padmaschine\w*|kaffeemaschine\w*|espressomaschine\w*|siebtr(?:[äa]|ae)ger\w*|kaffeevollautomat\w*|vollautomat\w*|coffee\s*makers?|espresso\s*makers?|milchaufsch(?:[äa]|ae)umer\w*|aeroccino\w*|kapselhalter\w*|kapselst(?:[äa]|ae)nder\w*|kapselspender\w*|padhalter\w*|paddose\w*|(?:nespresso|dolce\s*gusto|tassimo|senseo|cafissimo)\b.*\b(?:maschine\w*|automat\w*|entkalker\w*))\b/i, 'home-garden'],
-  // 2. Coffee consumables (capsules, pods, pads, beans) precede model-line/cup rules so "Nespresso Vertuo Kapseln" and "90 Kapseln (90 Tassen)" route to food-grocery.
-  [/(?!.*\b(?:maschine\w*|automat\w*|milchaufsch\w*|aeroccino\w*|kapselhalter\w*|kapselst(?:[äa]|ae)nder\w*|kapselspender\w*|padhalter\w*|entkalker\w*)\b)\b(?:(?:nespresso|dolce\s*gusto|tassimo|senseo|cafissimo)\b.*\b(?:kapseln|pads|pods?|capsules?|bohnen|kaffeebohnen)\b|\b(?:kapseln|pads|pods?|capsules?|bohnen|kaffeebohnen)\b.*\b(?:nespresso|dolce\s*gusto|tassimo|senseo|cafissimo)\b|(?:kaffee|espresso)[-\s]*(?:kapseln|pads|bohnen)|kaffeekapseln|kaffeepads|kaffeebohnen|coffee\s+(?:capsules?|pods?|beans?))\b/i, 'food-grocery'],
-  // 3. Drinkware (cups, mugs, travel tumblers) and model-named pod appliances (without consumable nouns) belong in home-garden.
-  [/\b(?:kaffeetasse\w*|espressotasse\w*|cappuccinotasse\w*|teetasse\w*|tassen[-\s]*sets?\b|becher[-\s]*sets?\b|kaffeebecher\w*|thermobecher\w*|isolierbecher\w*|reisebecher\w*|kaffeekanne\w*|thermoskanne\w*|(?:nespresso|dolce\s*gusto|tassimo|senseo|cafissimo)\b.*\b(?:vertuo\w*|piccolo\w*|suny\w*|citiz\w*|pixie\w*|essenza\w*|inissia\w*|lattissima\w*|creatista\w*|genio\w*|lumio\w*|tassen?\b|becher\b|gl(?:as|(?:[äa]|ae)ser)\b|halter\w*|st(?:[äa]|ae)nder\w*|spender\w*))\b/i, 'home-garden'],
+  // 1. Explicit coffee hardware, frothers, pod holders, descalers & cleaning tablets belong in home-garden.
+  // Handled via `classifyCoffeeTitleOverride()` in `nameOverrideCategory()` so compatibility clauses on capsules/beans
+  // ("Kaffeekapseln kompatibel mit Nespresso Maschinen", "Bio Kaffee Bohnen 1kg für Vollautomaten",
+  // "Nespresso Kapseln für die Vertuo Maschine") never misclassify groceries as appliances, while model-only
+  // hardware ("Philips Senseo Select CSA230/50") maps to home-garden instead of falling through to food-grocery.
   // Kitchen & outdoor thermometers precede medical thermometers; craft supplies precede unmapped Google categories.
   [/\b(?:(?:meat|kitchen|cooking|oven|grill|bbq|food|fridge)[-\s]*thermometers?|(?:braten|grill|fleisch|k(?:[üu]|ue)chen|backofen|k(?:[üu]|ue)hlschrank)[-\s]*thermometer\w*|encaustic\w*|gie[ßs]pulver\w*|seidenmalerei\w*)\b/i, 'home-garden'],
   // Kids ride-on vehicles & baby comfort blankets (AIYAPLAY, Zizzz Schmusetuch) must precede electronics/automotive.
@@ -121,8 +120,53 @@ const NAME_CATEGORY_OVERRIDES = [
   [/\b(?:hei[ßs]{1,2}luftfritteuse\w*|air\s?fryers?|pizza(?:ofen|(?:[öo]|oe)fen)|back(?:ofen|(?:[öo]|oe)fen)|brotbackautomat\w*|joghurtbereiter|mikrowellen?|dunstabzug\w*|w(?:[äa]|ae)schetrockner|ablufttrockner|waschmaschinen?|geschirrsp(?:[üu]|ue)ler|k(?:[üu]|ue)hlschr(?:ank|(?:[äa]|ae)nke)|gefrierschr(?:ank|(?:[äa]|ae)nke)|dampfb(?:[üu]|ue)geleisen|dampfgl(?:[äa]|ae)tter|b(?:[üu]|ue)geleisen|b(?:[üu]|ue)gelstation\w*|b(?:[üu]|ue)gelbrett\w*|schminktisch\w*|frisiertisch\w*|badezimmerm(?:[öo]|oe)bel|toilettenpapierhalter|kleiderschr(?:ank|(?:[äa]|ae)nke)|schuhschr(?:ank|(?:[äa]|ae)nke)|kommoden?|garderoben?|gartenschuppen|ger(?:[äa]|ae)teschuppen|b(?:[üu]|ue)rost(?:uhl|(?:[üu]|ue)hle)|schreibtischst(?:uhl|(?:[üu]|ue)hle)|loungesessel|gaming[-\s]?st(?:uhl|(?:[üu]|ue)hle)|staubsauger|akku-?staubsauger|saugroboter|wischsauger|hydrovac|dampfreiniger|dampfmopp|teppichreiniger|k(?:[üu]|ue)hlbox(?:en)?|frostvault|ventilator(?:en)?|flex\s?breeze|luftreiniger|eismaschinen?|standmixer|multikocher|foodi|slushi|messerbl(?:ock|(?:[öo]|oe)cke)|kaffeemaschinen?|espressomaschinen?|kaffeevollautomat\w*|coffee\s*makers?|toasters?|wasserkocher|kontaktgrills?|shark\s+(?:detect|stratos|matrix|power\s?detect)|ninja\s+(?:woodfire|creami|crispi|blast|thirsti|detect|luxe|double\s*stack|possible\s?cooker|artisan)|woodfire|creami)\b/i, 'home-garden'],
 ];
 
+const COFFEE_COMPAT_CLAUSE_RE =
+  /\b(?:kompatibel\s+mit|passend\s+f(?:[üu]|ue)r|geeignet\s+f(?:[üu]|ue)r|compatible\s+with|f(?:[üu]|ue)r|for)\s+[^,+;/()]{1,90}/gi;
+
+const COFFEE_PRIMARY_HARDWARE_OR_CARE_RE =
+  /\b(?:kaffeepadmaschine\w*|kapselmaschine\w*|padmaschine\w*|kaffeemaschine\w*|espressomaschine\w*|siebtr(?:[äa]|ae)ger\w*|kaffeevollautomat\w*|vollautomat\w*|coffee\s*makers?|espresso\s*makers?|milchaufsch(?:[äa]|ae)umer\w*|aeroccino\w*|kapselhalter\w*|kapselst(?:[äa]|ae)nder\w*|kapselspender\w*|padhalter\w*|paddose\w*|entkalker\w*|reinigungstabletten\b|wasserfilter\w*|(?:nespresso|dolce\s*gusto|tassimo|senseo|cafissimo)\b.*\b(?:maschine\w*|automat\w*|entkalker\w*))\b/i;
+
+const COFFEE_CONSUMABLE_RE =
+  /\b(?:(?:nespresso|dolce\s*gusto|tassimo|senseo|cafissimo)\b.*\b(?:kapseln|pads|pods?|capsules?|bohnen|kaffeebohnen)\b|(?:kapseln|pads|pods?|capsules?|bohnen|kaffeebohnen)\b.*\b(?:nespresso|dolce\s*gusto|tassimo|senseo|cafissimo)\b|(?:kaffee|espresso)[-\s]*(?:kapseln|pads|bohnen)|kaffeekapseln|kaffeepads|kaffeebohnen|coffee\s+(?:capsules?|pods?|beans?))\b/i;
+
+const COFFEE_DRINKWARE_OR_MODEL_HARDWARE_RE =
+  /\b(?:kaffeetasse\w*|espressotasse\w*|cappuccinotasse\w*|teetasse\w*|tassen[-\s]*sets?\b|becher[-\s]*sets?\b|kaffeebecher\w*|thermobecher\w*|isolierbecher\w*|reisebecher\w*|kaffeekanne\w*|thermoskanne\w*|(?:nespresso|dolce\s*gusto|tassimo|senseo|cafissimo)\b.*\b(?:vertuo\w*|piccolo\w*|suny\w*|citiz\w*|pixie\w*|essenza\w*|inissia\w*|lattissima\w*|creatista\w*|genio\w*|lumio\w*|select\b|original\b|maestro\b|switch\b|quadrante\b|viva\s+caf[eé]\b|csa\d+\w*|hd\d{3,}\w*|tassen?\b|becher\b|gl(?:as|(?:[äa]|ae)ser)\b|halter\w*|st(?:[äa]|ae)nder\w*|spender\w*))\b/i;
+
+function classifyCoffeeTitleOverride(rawTitle) {
+  const full = String(rawTitle || '');
+  if (!full) return null;
+  const primarySubject = full.replace(COFFEE_COMPAT_CLAUSE_RE, ' ');
+  // 1. Primary product subject is hardware, frother, pod holder, descaler, or appliance care -> home-garden
+  if (COFFEE_PRIMARY_HARDWARE_OR_CARE_RE.test(primarySubject)) {
+    // Guard generic "Reinigungstabletten" / "Wasserfilter" so only coffee/appliance care triggers here
+    if (
+      /\b(?:reinigungstabletten|wasserfilter\w*)\b/i.test(primarySubject) &&
+      !/\b(?:kaffee\w*|espresso\w*|vollautomat\w*|maschine\w*|nespresso|dolce\s*gusto|tassimo|senseo|cafissimo|delonghi|jura|siemens|philips|melitta|krupsk?)\b/i.test(full)
+    ) {
+      return null;
+    }
+    return 'home-garden';
+  }
+  // 2. Coffee consumables (even when mentioning compatible machines like "für Nespresso Maschinen" or "für Vollautomaten") -> food-grocery
+  if (COFFEE_CONSUMABLE_RE.test(full) || COFFEE_CONSUMABLE_RE.test(primarySubject)) {
+    return 'food-grocery';
+  }
+  // 3. Drinkware and model-only coffee appliances (e.g. "Philips Senseo Select CSA230/50") -> home-garden
+  if (COFFEE_DRINKWARE_OR_MODEL_HARDWARE_RE.test(primarySubject)) {
+    return 'home-garden';
+  }
+  return null;
+}
+
+const PRE_COFFEE_NAME_OVERRIDES = NAME_CATEGORY_OVERRIDES.slice(0, 4);
+const POST_COFFEE_NAME_OVERRIDES = NAME_CATEGORY_OVERRIDES.slice(4);
+
 function nameOverrideCategory(productName) {
-  for (const [re, slug] of NAME_CATEGORY_OVERRIDES) if (re.test(productName || '')) return slug;
+  const title = String(productName || '');
+  for (const [re, slug] of PRE_COFFEE_NAME_OVERRIDES) if (re.test(title)) return slug;
+  const coffeeOverride = classifyCoffeeTitleOverride(title);
+  if (coffeeOverride) return coffeeOverride;
+  for (const [re, slug] of POST_COFFEE_NAME_OVERRIDES) if (re.test(title)) return slug;
   return null;
 }
 

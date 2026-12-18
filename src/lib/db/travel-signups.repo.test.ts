@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Shared capture across the hoisted mocks.
 const h = vi.hoisted(() => ({
+  configured: true,
   rows: [] as any[],
   updates: [] as { id: unknown; vals: any }[],
   deletes: [] as { col: string; val: unknown }[],
@@ -12,6 +13,10 @@ const h = vi.hoisted(() => ({
   updateEmpty: false,
   deleteError: null as { message: string } | null,
   claimedIds: new Set<string>(),
+}));
+
+vi.mock('../cache/redis', () => ({
+  rateLimitAlerts: async () => ({ success: true }),
 }));
 
 vi.mock('server-only', () => ({}));
@@ -31,19 +36,24 @@ vi.mock('../email/send', () => ({
 }));
 
 vi.mock('./supabase', () => ({
-  supabaseConfigured: () => true,
+  supabaseConfigured: () => h.configured,
   supabase: () => {
     const b: any = {
       _op: 'select',
       _vals: undefined,
       _range: null as [number, number] | null,
       _updatedId: null as unknown,
+      _claimCutoffIso: null as string | null,
       select() { if (b._op !== 'update' && b._op !== 'insert') b._op = 'select'; return b; },
       update(vals: any) { b._op = 'update'; b._vals = vals; return b; },
       delete() { b._op = 'delete'; return b; },
       insert() { b._op = 'insert'; return b; },
       in() { return b; },
-      or() { return b; },
+      or(expr: string) {
+        const m = String(expr || '').match(/delivery_claimed_at\.lt\.(.+)$/);
+        if (m && b._op === 'select') b._claimCutoffIso = m[1];
+        return b;
+      },
       order() { return b; },
       limit() { return b; },
       range(from: number, to: number) { b._range = [from, to]; h.ranges.push([from, to]); return b; },
@@ -57,7 +67,14 @@ vi.mock('./supabase', () => ({
       },
       then(resolve: (r: any) => void) {
         if (b._op === 'select') {
-          const slice = b._range ? h.rows.slice(b._range[0], b._range[1] + 1) : h.rows;
+          const eligible = b._claimCutoffIso
+            ? h.rows.filter(
+                (r) =>
+                  r.delivery_claimed_at == null ||
+                  Date.parse(String(r.delivery_claimed_at)) < Date.parse(String(b._claimCutoffIso)),
+              )
+            : h.rows;
+          const slice = b._range ? eligible.slice(b._range[0], b._range[1] + 1) : eligible;
           resolve({ data: slice, error: null });
           return;
         }
@@ -103,6 +120,7 @@ import {
   TRAVEL_LAUNCH_SCOPE,
 } from './travel-signups.repo';
 import { POST as postTravelUnsubscribe } from '@/app/api/travel-notify/unsubscribe/route';
+import { POST as postTravelNotify } from '@/app/api/travel-notify/route';
 import { NextRequest } from 'next/server';
 import { generateUnsubscribeToken } from '../utils/crypto';
 
@@ -111,6 +129,7 @@ function row(id: string, email: string, locale: string, sourceSlug: string | nul
 }
 
 beforeEach(() => {
+  h.configured = true;
   h.rows = [];
   h.updates = [];
   h.deletes = [];
@@ -236,6 +255,39 @@ describe('notifyTravelLaunch — real send', () => {
     expect(firstBatch.sent + secondBatch.sent).toBe(1);
     expect(firstBatch.failed + secondBatch.failed).toBe(0);
     expect(h.emails).toHaveLength(1);
+
+    // An older quarantined row never starves a subsequent eligible subscriber when limit = 1
+    h.claimedIds.clear();
+    h.emails = [];
+    const futureQuarantine = new Date(Date.now() + 20 * 86_400_000).toISOString();
+    h.rows = [
+      { ...row('quar-1', 'quarantined@example.com', 'de'), delivery_claimed_at: futureQuarantine },
+      row('elig-2', 'eligible@example.com', 'de'),
+    ];
+    const unstarved = await notifyTravelLaunch({ dryRun: false, limit: 1 });
+    expect(unstarved.sent).toBe(1);
+    expect(h.emails).toHaveLength(1);
+    expect(h.emails[0].to).toBe('eligible@example.com');
+  });
+
+  it('returns 503 service_unavailable in production when Supabase storage is unconfigured instead of reporting false signup success', async () => {
+    h.configured = false;
+    vi.stubEnv('NODE_ENV', 'production');
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const signupReq = new NextRequest('https://dealradar.me/api/travel-notify', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'visitor@example.de', locale: 'de', sourceSlug: 'cruises' }),
+      });
+      const res = await postTravelNotify(signupReq);
+      expect(res.status).toBe(503);
+      expect(res.headers.get('cache-control')).toBe('private, no-store');
+      expect(await res.json()).toEqual({ ok: false, error: 'service_unavailable' });
+    } finally {
+      vi.unstubAllEnvs();
+      errSpy.mockRestore();
+    }
   });
 });
 
@@ -277,6 +329,19 @@ describe('unsubscribeTravelSignup', () => {
       expect(res.status).toBe(500);
       expect(res.headers.get('cache-control')).toBe('private, no-store');
       expect(await res.text()).toBe('temporary error');
+
+      // Browser form submission renders localized temporary-error copy + POST retry button rather than blaming the visitor's token
+      const browserReq = new NextRequest(
+        `https://dealradar.me/api/travel-notify/unsubscribe?email=a%40example.com&token=${encodeURIComponent(token)}&locale=de`,
+        { method: 'POST' },
+      );
+      const browserRes = await postTravelUnsubscribe(browserReq);
+      expect(browserRes.status).toBe(500);
+      expect(browserRes.headers.get('cache-control')).toBe('private, no-store');
+      const html = await browserRes.text();
+      expect(html).toContain('de/error.title');
+      expect(html).toContain('de/error.retry');
+      expect(html).not.toContain('de/unsubscribe.errorTitle');
     } finally {
       errSpy.mockRestore();
     }

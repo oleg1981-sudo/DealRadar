@@ -52,6 +52,12 @@ export async function POST(req: NextRequest) {
     );
   } catch (e) {
     console.error('[api/travel-launch]', e);
+    if ((e as Error)?.message === 'supabase_not_configured') {
+      return NextResponse.json(
+        { ok: false, error: 'service_unavailable' },
+        { status: 503, headers: { 'Cache-Control': 'private, no-store' } },
+      );
+    }
     return NextResponse.json({ error: 'internal' }, { status: 500, headers: { 'Cache-Control': 'private, no-store' } });
   }
 }

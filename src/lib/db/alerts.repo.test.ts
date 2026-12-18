@@ -327,15 +327,25 @@ describe('notifyPendingAlerts', () => {
     expect(h.emails).toHaveLength(0);
     expect(h.upserts).toHaveLength(0);
 
-    // Already-confirmed subscriber: unauthenticated re-submit must NOT upsert or send another email
+    // Already-confirmed subscriber: unauthenticated re-submit with valid currency must NOT upsert or send another email,
+    // while a mismatched currency submission must still be rejected with `currency_mismatch`.
     h.canonicalDealsOverride = null;
     h.rows.push({ confirmed: true, confirmed_at: '2026-12-10T00:00:00Z' });
+    await expect(
+      createPriceAlert({
+        email: 'confirmed@example.de',
+        productId: 'awin:DE:adv127459:1',
+        productName: 'Ignored Client Name',
+        targetPrice: 1,
+        currency: 'CHF',
+      }),
+    ).rejects.toThrow('currency_mismatch');
     await createPriceAlert({
       email: 'confirmed@example.de',
       productId: 'awin:DE:adv127459:1',
       productName: 'Ignored Client Name',
       targetPrice: 1,
-      currency: 'USD',
+      currency: 'EUR',
     });
     expect(h.upserts).toHaveLength(0);
     expect(h.emails).toHaveLength(0);

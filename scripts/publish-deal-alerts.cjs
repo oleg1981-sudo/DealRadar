@@ -145,24 +145,77 @@ function formatAlertMessage({ deal, promo }, siteBase = 'https://dealradar.me') 
 
 const DEFAULT_DESTINATION_TIMEOUT_MS = 10_000;
 
-function whatsappDestinationKey(recipient, channels) {
-  const clean = String(recipient || '').trim().replace(/[^\d+]/g, '').replace(/^\+/, '');
-  // Use a stable salt (`BROADCAST_KEY_SALT` / `SUPABASE_SERVICE_ROLE_KEY`), NEVER `WHATSAPP_ACCESS_TOKEN`,
-  // so rotating expiring Meta bearer tokens never invalidates destination delivery history or replays alerts.
-  const salt =
-    channels?.broadcastKeySalt ||
-    process.env.BROADCAST_KEY_SALT ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    'dealradar-whatsapp-destination';
-  const digest = crypto.createHmac('sha256', String(salt)).update(clean).digest('hex').slice(0, 16);
-  return `whatsapp:h_${digest}`;
+function cleanWhatsappRecipient(recipient) {
+  return String(recipient || '').trim().replace(/[^\d+]/g, '').replace(/^\+/, '');
 }
 
-function sanitizeDestinationKey(rawKey, channels) {
+function resolveWhatsappStableSalt(channels) {
+  return (
+    channels?.broadcastKeySalt ||
+    process.env.BROADCAST_KEY_SALT ||
+    channels?.serviceRoleKey ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    'dealradar-whatsapp-destination'
+  );
+}
+
+function whatsappDestinationKey(recipient, channels) {
+  const clean = cleanWhatsappRecipient(recipient);
+  // Versioned (`v2_`) stable HMAC using `BROADCAST_KEY_SALT` / `SUPABASE_SERVICE_ROLE_KEY`, NEVER `WHATSAPP_ACCESS_TOKEN`,
+  // so rotating expiring Meta bearer tokens never invalidates destination delivery history or replays alerts.
+  const salt = resolveWhatsappStableSalt(channels);
+  const digest = crypto.createHmac('sha256', String(salt)).update(clean).digest('hex').slice(0, 16);
+  return `whatsapp:v2_${digest}`;
+}
+
+function buildLegacyWhatsappKeyMigrationMap(channels) {
+  const map = new Map();
+  const recipients = Array.isArray(channels?.waRecipients) ? channels.waRecipients : [];
+  if (recipients.length === 0) return map;
+  const candidateLegacySalts = [
+    ...new Set(
+      [
+        channels?.waToken,
+        process.env.WHATSAPP_ACCESS_TOKEN,
+        ...(Array.isArray(channels?.legacyWaTokens) ? channels.legacyWaTokens : []),
+        channels?.broadcastKeySalt,
+        process.env.BROADCAST_KEY_SALT,
+        channels?.serviceRoleKey,
+        process.env.SUPABASE_SERVICE_ROLE_KEY,
+        'dealradar-whatsapp-destination',
+      ]
+        .filter((s) => s !== undefined && s !== null && String(s) !== '')
+        .map(String),
+    ),
+  ];
+  for (const r of recipients) {
+    const clean = cleanWhatsappRecipient(r);
+    if (!clean) continue;
+    const v2Key = whatsappDestinationKey(clean, channels);
+    for (const legacySalt of candidateLegacySalts) {
+      const legacyDigest = crypto.createHmac('sha256', legacySalt).update(clean).digest('hex').slice(0, 16);
+      map.set(`whatsapp:h_${legacyDigest}`.toLowerCase(), v2Key);
+    }
+  }
+  return map;
+}
+
+function sanitizeDestinationKey(rawKey, channels, legacyMap = null) {
   const s = String(rawKey || '').trim();
   if (!s.startsWith('whatsapp:')) return s;
   const rest = s.slice('whatsapp:'.length);
-  if (rest.startsWith('h_') && /^h_[0-9a-f]{16}$/i.test(rest)) return s;
+  if (/^v2_[0-9a-f]{16}$/i.test(rest)) return `whatsapp:${rest.toLowerCase()}`;
+  if (/^h_[0-9a-f]{16}$/i.test(rest)) {
+    const lookup = legacyMap || buildLegacyWhatsappKeyMigrationMap(channels);
+    const lower = `whatsapp:${rest.toLowerCase()}`;
+    if (lookup.has(lower)) return lookup.get(lower);
+    const recipients = Array.isArray(channels?.waRecipients) ? channels.waRecipients : [];
+    // Single configured WhatsApp recipient: an older `whatsapp:h_<16hex>` maps unambiguously to that recipient.
+    if (recipients.length === 1) {
+      return whatsappDestinationKey(recipients[0], channels);
+    }
+    return lower;
+  }
   return whatsappDestinationKey(rest, channels);
 }
 
@@ -335,9 +388,21 @@ async function runBroadcastCycle({
   persistProgressFn = async () => {},
 }) {
   const activeDestKeys = configuredDestinationKeys(channels);
-  if (activeDestKeys.length === 0) {
-    return { chosenCount: 0, broadcasted: 0, partialCount: 0, totalAttempted: 0, totalDelivered: 0, meta: prevMeta || { ids: [], byChannel: {} } };
-  }
+  const legacyWaMap = buildLegacyWhatsappKeyMigrationMap(channels);
+  const checkpointTimeoutMs =
+    Number(channels?.checkpointTimeoutMs) > 0 ? Number(channels.checkpointTimeoutMs) : DEFAULT_DESTINATION_TIMEOUT_MS;
+
+  const persistWithTimeout = (snap, count) => {
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`checkpoint persistence timed out after ${checkpointTimeoutMs}ms`));
+      }, checkpointTimeoutMs);
+    });
+    return Promise.race([Promise.resolve().then(() => persistProgressFn(snap, count)), timeoutPromise]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  };
 
   const prevIds = Array.isArray(prevMeta?.ids) ? prevMeta.ids.map(String) : [];
   const rawByChannel = prevMeta?.byChannel && typeof prevMeta.byChannel === 'object' ? prevMeta.byChannel : {};
@@ -352,7 +417,7 @@ async function runBroadcastCycle({
       byChannel[pid] = [
         ...new Set(
           list.map((k) => {
-            const clean = sanitizeDestinationKey(k, channels);
+            const clean = sanitizeDestinationKey(k, channels, legacyWaMap);
             if (clean !== k) sanitizedLegacyKeys = true;
             return clean;
           }),
@@ -364,7 +429,7 @@ async function runBroadcastCycle({
     if (mapObj && typeof mapObj === 'object' && !Array.isArray(mapObj)) {
       attempts[pid] = {};
       for (const [rawDest, count] of Object.entries(mapObj)) {
-        const cleanDest = sanitizeDestinationKey(rawDest, channels);
+        const cleanDest = sanitizeDestinationKey(rawDest, channels, legacyWaMap);
         if (cleanDest !== rawDest) sanitizedLegacyKeys = true;
         const n = Math.max(0, Math.floor(Number(count) || 0));
         if (n > 0) attempts[pid][cleanDest] = Math.max(attempts[pid][cleanDest] || 0, n);
@@ -376,13 +441,52 @@ async function runBroadcastCycle({
       abandoned[pid] = [
         ...new Set(
           list.map((k) => {
-            const clean = sanitizeDestinationKey(k, channels);
+            const clean = sanitizeDestinationKey(k, channels, legacyWaMap);
             if (clean !== k) sanitizedLegacyKeys = true;
             return clean;
           }),
         ),
       ];
     }
+  }
+
+  // Reconcile any multi-recipient unrecognized legacy `whatsapp:h_<16hex>` records:
+  // - If `pid` was already fully completed (`prevIds.includes(pid)`), mark current `whatsapp:v2_*` recipients completed.
+  // - Otherwise isolate ambiguous partial `whatsapp:v2_*` targets in `abandoned` so no already-messaged recipient is double-sent.
+  const activeWaDestKeys = activeDestKeys.filter((k) => k.startsWith('whatsapp:v2_'));
+  if (activeWaDestKeys.length > 0) {
+    for (const [pid, list] of Object.entries(byChannel)) {
+      const hasUnmigratedLegacyHash = list.some((k) => /^whatsapp:h_[0-9a-f]{16}$/i.test(k));
+      if (!hasUnmigratedLegacyHash) continue;
+      const filtered = list.filter((k) => !/^whatsapp:h_[0-9a-f]{16}$/i.test(k));
+      sanitizedLegacyKeys = true;
+      if (prevIds.includes(pid)) {
+        byChannel[pid] = [...new Set([...filtered, ...activeWaDestKeys])];
+      } else {
+        byChannel[pid] = filtered;
+        abandoned[pid] = [...new Set([...(abandoned[pid] || []), ...activeWaDestKeys])];
+      }
+    }
+  }
+
+  if (activeDestKeys.length === 0) {
+    const disabledSnapshot = {
+      ids: prevIds.slice(-200),
+      byChannel,
+      attempts,
+      abandoned,
+    };
+    if (sanitizedLegacyKeys) {
+      await persistWithTimeout(disabledSnapshot, disabledSnapshot.ids.length);
+    }
+    return {
+      chosenCount: 0,
+      broadcasted: 0,
+      partialCount: 0,
+      totalAttempted: 0,
+      totalDelivered: 0,
+      meta: prevMeta ? (sanitizedLegacyKeys ? disabledSnapshot : prevMeta) : { ids: [], byChannel: {} },
+    };
   }
 
   const isDoneForDest = (pid, dest) => {
@@ -458,7 +562,7 @@ async function runBroadcastCycle({
   if (chosenEntries.length === 0) {
     const idleMeta = buildSnapshotMeta();
     if (sanitizedLegacyKeys) {
-      await persistProgressFn(idleMeta, completedOrdered.length);
+      await persistWithTimeout(idleMeta, completedOrdered.length);
     }
     return {
       chosenCount: 0,
@@ -475,19 +579,32 @@ async function runBroadcastCycle({
   const succeededPids = new Set();
 
   let persistChain = Promise.resolve();
+  let checkpointFailedError = null;
   const enqueuePersist = () => {
-    const snap = buildSnapshotMeta();
-    const count = completedOrdered.length;
-    persistChain = persistChain.then(() => persistProgressFn(snap, count));
+    persistChain = persistChain.then(async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const latestSnap = buildSnapshotMeta();
+          const latestCount = completedOrdered.length;
+          await persistWithTimeout(latestSnap, latestCount);
+          checkpointFailedError = null;
+          return;
+        } catch (err) {
+          checkpointFailedError = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+    });
     return persistChain;
   };
 
   // Run an independent delivery queue per destination concurrently with bounded per-request timeouts
-  // and immediate serialized checkpoint persistence so a slow or hung channel never blocks healthy channels.
+  // and self-healing serialized checkpoint persistence so one transient DB failure never wedges future
+  // checkpoints, while an unrecoverable checkpoint failure stops starting new sends immediately.
   await Promise.all(
     activeDestKeys.map(async (dest) => {
       const queue = queueByDest.get(dest) || [];
       for (const item of queue) {
+        if (checkpointFailedError) break;
         const pid = String(item.deal.product_id);
         totalAttempted++;
         const res = await sendToSingleDestination(item, dest, channels, siteBase, fetchImpl);
@@ -512,6 +629,17 @@ async function runBroadcastCycle({
     }),
   );
   await persistChain;
+  if (checkpointFailedError) {
+    try {
+      await persistWithTimeout(buildSnapshotMeta(), completedOrdered.length);
+      checkpointFailedError = null;
+    } catch (err) {
+      checkpointFailedError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  if (checkpointFailedError) {
+    throw checkpointFailedError;
+  }
 
   let broadcasted = 0;
   let partialCount = 0;
@@ -600,6 +728,8 @@ async function main() {
     waToken,
     waPhoneId,
     waRecipients,
+    broadcastKeySalt: process.env.BROADCAST_KEY_SALT || '',
+    serviceRoleKey: srk,
     distributionWebhookUrl,
   };
 

@@ -1,15 +1,18 @@
 import { cache } from 'react';
 import type { Metadata } from 'next';
+import { headers } from 'next/headers';
+import { unstable_noStore as noStore } from 'next/cache';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { CURATED_SETUPS, resolveSetupItems, type CuratedSetup } from '@/lib/tools/setups';
+import { supabaseConfigured } from '@/lib/db/supabase';
 import { formatPrice } from '@/lib/utils/format';
 import { siteUrl } from '@/lib/utils/site-url';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 import { gaItemAttr } from '@/lib/analytics/items';
 
-export const revalidate = 900;
+export const dynamic = 'force-dynamic';
 
 const getSetupItems = cache((setup: CuratedSetup, base: string) => resolveSetupItems(setup, base));
 
@@ -18,6 +21,8 @@ interface Props {
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  noStore();
+  headers();
   const setup = CURATED_SETUPS.find((s) => s.slug === params.slug);
   if (!setup) return {};
   const base = siteUrl();
@@ -25,6 +30,9 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     getTranslations({ locale: params.locale, namespace: 'setupsHub' }),
     getSetupItems(setup, base),
   ]);
+  if (supabaseConfigured() && items.some((i) => i.hadError)) {
+    throw new Error(`[setups] slot resolution failed in generateMetadata for ${setup.slug}`);
+  }
   const hasAnyActiveDeal = items.some((i) => Boolean(i.deal));
   const title = t(`items.${setup.slug}.title`);
   const summary = t(`items.${setup.slug}.summary`);
@@ -37,6 +45,8 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 
 export default async function SetupDetailPage({ params }: Props) {
+  noStore();
+  headers();
   setRequestLocale(params.locale);
   const setup = CURATED_SETUPS.find((s) => s.slug === params.slug);
   if (!setup) notFound();
@@ -44,6 +54,9 @@ export default async function SetupDetailPage({ params }: Props) {
   const t = await getTranslations({ locale: params.locale, namespace: 'setupsHub' });
   const base = siteUrl();
   const items = await getSetupItems(setup, base);
+  if (supabaseConfigured() && items.some((i) => i.hadError)) {
+    throw new Error(`[setups] slot resolution failed for ${setup.slug}`);
+  }
   const iframeSnippet = `<iframe src="${base}/api/widget/${setup.slug}" width="100%" height="240" loading="lazy" style="border:0;border-radius:12px"></iframe>`;
   const localizedTitle = t(`items.${setup.slug}.title`);
 

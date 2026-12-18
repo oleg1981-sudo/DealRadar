@@ -47,7 +47,8 @@ function parseRevokeArgs(argv) {
 }
 
 const AMT_TOKEN = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,5}(?:[.,]\\d{1,2})?)(?:,-)?';
-const CUR_TOKEN = '(?:€|EUR\\b|Euro\\b)';
+const CUR_TOKEN = '(?:€|(?<![A-Za-zÄÖÜäöüß])(?:EUR|Euro)(?![A-Za-zÄÖÜäöüß]))';
+const FOREIGN_CUR_TOKEN = '(?:£|\\$|(?<![A-Za-zÄÖÜäöüß])(?:GBP|CHF|USD|PLN)(?![A-Za-zÄÖÜäöüß]))';
 const SPEND_NOUN = '(?:Mindestbestellwert|Mindesteinkaufswert|Mindestumsatz|Bestellwert|Warenkorb(?:wert)?|Warenwert|Einkaufswert|MBW)';
 
 function parseGermanAmount(raw) {
@@ -64,18 +65,45 @@ function parseGermanAmount(raw) {
   return Number.isFinite(n) ? n : NaN;
 }
 
-const NEGATIVE_EXCLUSION_CLAUSE_RE =
-  /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcludes?\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*[^\n.;!]{2,260}/gi;
+const NEGATIVE_PREFIX_EXCLUSION_RE =
+  /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcludes?\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*[^\n.;!|]{2,260}/gi;
+const NEGATIVE_POSTFIX_EXCLUSION_RE =
+  /(?:^|[\n.;!|])\s*[^\n.;!|:]{2,160}?\s+\b(?:sind|ist|werden|bleiben|are|is)\b[^\n.;!|]{0,60}?\b(?:ausgeschlossen|ausgenommen|excluded)\b/gi;
+const NEGATIVE_NO_DISCOUNT_ON_RE =
+  /(?:^|[\n.;!|])\s*(?:auf|f[üu]r)\s+[^\n.;!|:]{2,160}?\s+(?:gibt\s+es\s+keine[nr]?|kein(?:e[nr]?)?)\s+(?:rabatt\w*|nachlass|gutschein\w*|abzug|preisvorteil)/gi;
+const POSITIVE_SPEND_CLAUSE_SPLIT_RE =
+  /(?:[,|]|\s[-–—]\s)\s*(?=(?:g[üu]ltig\b|einl[öo]sbar\b|anwendbar\b|nur\s+(?:g[üu]ltig|ab|bei)\b|erst\s+ab\b|mindest(?:bestell|einkaufs|umsatz|waren)\w*|mbw\b|bestellwert\b|warenkorb(?:wert)?\b|einkaufswert\b|warenwert\b|min(?:imum)?\s*(?:spend|order|basket|purchase)\b|(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?(?:\d|mindest|bestell|waren|einkaufs|mbw)))/gi;
 
 function inferMinSpend(...parts) {
-  const raw = parts.filter((p) => p !== null && p !== undefined).map(String).join(' ');
-  const s = raw.replace(NEGATIVE_EXCLUSION_CLAUSE_RE, ' ');
-  const patterns = [
-    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}\\s*${CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`, 'i'),
-    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${AMT_TOKEN}\\s*(?:${CUR_TOKEN}|GBP|CHF|USD|PLN|£|\\$)?`, 'i'),
-    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*(?:${CUR_TOKEN}|GBP|CHF|USD|PLN|£|\\$)?\\s*${AMT_TOKEN}\\s*(?:${CUR_TOKEN}|GBP|CHF|USD|PLN|£|\\$)?`, 'i'),
+  // Join distinct fields with '\n' and split comma-separated positive spend clauses so a negative
+  // exclusion in `description` or earlier in the same line never swallows a positive minimum spend.
+  const raw = parts
+    .filter((p) => p !== null && p !== undefined && String(p).trim() !== '')
+    .map(String)
+    .join('\n')
+    .replace(/\bz\.\s*b\./gi, 'zb')
+    .replace(/\bu\.\s*a\./gi, 'ua')
+    .replace(/\bd\.\s*h\./gi, 'dh')
+    .replace(/\binkl\./gi, 'inkl')
+    .replace(/\bexkl\./gi, 'exkl')
+    .replace(/\bca\./gi, 'ca')
+    .replace(/\bnr\./gi, 'nr')
+    .replace(POSITIVE_SPEND_CLAUSE_SPLIT_RE, '\n');
+  const s = raw
+    .replace(NEGATIVE_PREFIX_EXCLUSION_RE, ' ')
+    .replace(NEGATIVE_POSTFIX_EXCLUSION_RE, ' ')
+    .replace(NEGATIVE_NO_DISCOUNT_ON_RE, ' ');
+  const eurPatterns = [
+    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}(?![\\d.,])\\s*${CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`, 'i'),
+    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${AMT_TOKEN}(?![\\d.,])(?!\\s*${FOREIGN_CUR_TOKEN})\\s*${CUR_TOKEN}?`, 'i'),
+    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${CUR_TOKEN}?\\s*${AMT_TOKEN}(?![\\d.,])(?!\\s*${FOREIGN_CUR_TOKEN})\\s*${CUR_TOKEN}?`, 'i'),
   ];
-  for (const re of patterns) {
+  const foreignPatterns = [
+    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}(?![\\d.,])\\s*${FOREIGN_CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`, 'i'),
+    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${AMT_TOKEN}(?![\\d.,])\\s*${FOREIGN_CUR_TOKEN}`, 'i'),
+    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${FOREIGN_CUR_TOKEN}?\\s*${AMT_TOKEN}(?![\\d.,])\\s*${FOREIGN_CUR_TOKEN}?`, 'i'),
+  ];
+  for (const re of [...eurPatterns, ...foreignPatterns]) {
     const m = s.match(re);
     if (m) {
       const val = parseGermanAmount(m[1]);
@@ -190,10 +218,12 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   if (!parsedStart.ok || !parsedEnd.ok) return null;
 
   const repairedDesc = raw.description ? repairMojibake(String(raw.description)) : null;
-  const terms = cleanTerms(raw.terms ? repairMojibake(String(raw.terms)) : null);
-  const fullText = `${title} ${repairedDesc || ''}`;
+  const repairedRawTerms = raw.terms ? repairMojibake(String(raw.terms)) : null;
+  const terms = cleanTerms(repairedRawTerms);
+  const fullText = [title, repairedDesc || ''].filter(Boolean).join('\n');
   const inferred = inferDiscount(fullText);
-  const inferredMinSpend = inferMinSpend(`${fullText} ${terms || ''}`);
+  // Inspect the complete, pre-truncation repaired terms so restrictions past character 2,000 are never lost.
+  const inferredMinSpend = inferMinSpend(title, repairedDesc, repairedRawTerms);
   const startsAt = parsedStart.iso;
   const endsAt = parsedEnd.iso;
   const isExpired = endsAt ? Date.parse(endsAt) < Date.parse(nowIso) : false;
@@ -225,17 +255,18 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
 
   const explicitRawCur = raw.currency ?? raw.voucher?.currency ?? raw.amountCurrency ?? null;
   let currency = explicitRawCur ? String(explicitRawCur).trim().toUpperCase() : null;
-  const combinedCurrencyText = `${fullText} ${terms || ''}`;
+  const combinedCurrencyText = [title, repairedDesc || '', repairedRawTerms || ''].filter(Boolean).join('\n');
   let detectedForeignCur = null;
-  if (/(?:£|\bGBP\b)/i.test(combinedCurrencyText)) detectedForeignCur = 'GBP';
-  else if (/(?:\bCHF\b)/i.test(combinedCurrencyText)) detectedForeignCur = 'CHF';
-  else if (/(?:\$|\bUSD\b)/i.test(combinedCurrencyText)) detectedForeignCur = 'USD';
-  else if (/\bPLN\b/i.test(combinedCurrencyText)) detectedForeignCur = 'PLN';
+  if (/(?:£|(?<![A-Za-zÄÖÜäöüß])GBP(?![A-Za-zÄÖÜäöüß]))/i.test(combinedCurrencyText)) detectedForeignCur = 'GBP';
+  else if (/(?<![A-Za-zÄÖÜäöüß])CHF(?![A-Za-zÄÖÜäöüß])/i.test(combinedCurrencyText)) detectedForeignCur = 'CHF';
+  else if (/(?:\$|(?<![A-Za-zÄÖÜäöüß])USD(?![A-Za-zÄÖÜäöüß]))/i.test(combinedCurrencyText)) detectedForeignCur = 'USD';
+  else if (/(?<![A-Za-zÄÖÜäöüß])PLN(?![A-Za-zÄÖÜäöüß])/i.test(combinedCurrencyText)) detectedForeignCur = 'PLN';
 
+  const hasExplicitEurText = /(?:€|(?<![A-Za-zÄÖÜäöüß])(?:EUR|Euro)(?![A-Za-zÄÖÜäöüß]))/i.test(combinedCurrencyText);
   if (!currency) {
     currency = detectedForeignCur || 'EUR';
-  } else if (currency === 'EUR' && detectedForeignCur && !/(?:€|\bEUR\b|\bEuro\b)/i.test(combinedCurrencyText)) {
-    // Reject mislabelled EUR rows whose actual monetary text is exclusively in a foreign currency (e.g. "£20 off", "Minimum spend 200 GBP").
+  } else if (currency === 'EUR' && detectedForeignCur && !hasExplicitEurText) {
+    // Reject mislabelled EUR rows whose actual monetary text is in a foreign currency (e.g. "ab150CHF", "£20 off", or after char 2,000).
     currency = detectedForeignCur;
   }
 
@@ -301,7 +332,7 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
     revokedByAdv.get(advId).add(revCode);
   }
 
-  const out = [];
+  const mutableOut = [];
   const seenKeys = new Set();
   for (const p of incoming) {
     const key = p.code ? `${p.advertiser_id}:${p.code.toUpperCase()}` : null;
@@ -329,7 +360,7 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
       }
     }
 
-    out.push({
+    mutableOut.push({
       ...p,
       title,
       description,
@@ -338,9 +369,9 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
     });
   }
 
-  // Always emit dedicated permanent `revoked:<adv>:<CODE>` tombstone rows for every revoked `(advertiser_id, code)`
-  // identity — even when an active/revoked upstream `promotion_id` currently carries that code — so upstream ID churn
-  // or code mutation on an older `promotion_id` can never erase a permanent voucher revocation.
+  // Emit dedicated permanent `revoked:<adv>:<CODE>` tombstones FIRST (ahead of mutable promotion rows)
+  // so batch persistence commits every permanent revocation tombstone before overwriting any mutable promotion_id.
+  const tombstones = [];
   for (const key of revokedKeys.keys()) {
     const sep = key.indexOf(':');
     if (sep <= 0) continue;
@@ -348,13 +379,13 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
     const code = key.slice(sep + 1).trim().toUpperCase();
     if (!adv || !code) continue;
     const tombstoneId = `revoked:${adv}:${code}`;
-    out.push({
+    tombstones.push({
       promotion_id: tombstoneId,
       advertiser_id: adv,
       advertiser_name: advNamesById.get(String(adv)) || null,
       code,
-      title: `Code ${code} cancelled`,
-      description: 'Promotion withdrawn by advertiser.',
+      title: code,
+      description: null,
       discount_type: null,
       discount_value: null,
       min_spend: null,
@@ -369,6 +400,8 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
       updated_at: nowIso,
     });
   }
+
+  const out = [...tombstones, ...mutableOut];
 
   // Deduplicate by promotion_id so a duplicate upstream entry never triggers Postgres 21000 in a single upsert chunk.
   const byId = new Map();
@@ -433,6 +466,7 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
   const seenPromoIds = new Set();
   const observedTotals = new Set();
   let hasDuplicateIds = false;
+  let invalidPaginationSeen = false;
   let complete = false;
   for (let page = 1; page <= 20; page++) {
     const res = await fetch(`https://api.awin.com/publisher/${publisherId}/promotions`, {
@@ -484,12 +518,12 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
     const total = hasExplicitTotal ? Number(rawTotal) : NaN;
     if (Number.isFinite(total) && total >= 0) {
       observedTotals.add(total);
-      if (observedTotals.size > 1) {
+      if (observedTotals.size > 1 || invalidPaginationSeen) {
         complete = false;
         break;
       }
       if (seenPromoIds.size >= total) {
-        complete = !hasDuplicateIds && all.length === total;
+        complete = !hasDuplicateIds && !invalidPaginationSeen && all.length === total;
         break;
       }
       if (list.length === 0 || all.length >= total) {
@@ -497,14 +531,15 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
         break;
       }
     } else {
-      // Without an authoritative pagination.total from AWIN, never mark the snapshot complete for retirement.
+      // Without an authoritative integer pagination.total on EVERY page, permanently disable retirement for this snapshot.
+      invalidPaginationSeen = true;
       complete = false;
       if (list.length < 200) {
         break;
       }
     }
   }
-  all._complete = complete && fullRegionScope && !hasDuplicateIds;
+  all._complete = complete && fullRegionScope && !hasDuplicateIds && !invalidPaginationSeen;
   return all;
 }
 
@@ -579,6 +614,20 @@ function preparePromotionsSyncSnapshot(raw, dachIds = null, nowIso = new Date().
   return { scopedRaw, normalized, missingIdentityCount, duplicateIdentityCount, droppedInvalid, snapshotComplete };
 }
 
+async function persistMergedPromotionsSafely(merged, upsertBatchFn, batchSize = 200) {
+  const rows = Array.isArray(merged) ? merged : [];
+  // Phase 1: commit all permanent revocation tombstones BEFORE mutating any upstream promotion_id rows,
+  // guaranteeing an interrupted multi-batch sync can never erase a legacy code revocation.
+  const tombstones = rows.filter((r) => r && r.source === 'revocation_tombstone');
+  const mutableRows = rows.filter((r) => !r || r.source !== 'revocation_tombstone');
+  for (let i = 0; i < tombstones.length; i += batchSize) {
+    await upsertBatchFn(tombstones.slice(i, i + batchSize));
+  }
+  for (let i = 0; i < mutableRows.length; i += batchSize) {
+    await upsertBatchFn(mutableRows.slice(i, i + batchSize));
+  }
+}
+
 async function main() {
   loadEnvLocal();
   const argv = process.argv.slice(2);
@@ -629,15 +678,14 @@ async function main() {
 
   if (dryRun || !supaUrl || !srk) return;
 
-  for (let i = 0; i < merged.length; i += 200) {
-    const chunk = merged.slice(i, i + 200);
+  await persistMergedPromotionsSafely(merged, async (chunk) => {
     const res = await fetch(`${supaUrl}/rest/v1/merchant_promotions?on_conflict=promotion_id`, {
       method: 'POST',
       headers: { ...pgHeaders, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify(chunk),
     });
     if (!res.ok) throw new Error(`promotions upsert failed: HTTP ${res.status} ${await res.text()}`);
-  }
+  });
 
   // Retire previously active AWIN promotions absent from a complete, full-region, fully-validated sync snapshot.
   const retirement = selectPromotionsToRetire({
@@ -690,6 +738,7 @@ module.exports = {
   inferMinSpend,
   parseRevokeArgs,
   mergeWithRevocations,
+  persistMergedPromotionsSafely,
   fetchAwinPromotions,
   preparePromotionsSyncSnapshot,
   selectPromotionsToRetire,

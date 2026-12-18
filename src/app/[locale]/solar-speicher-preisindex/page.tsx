@@ -1,14 +1,17 @@
 import type { Metadata } from 'next';
+import { headers } from 'next/headers';
+import { unstable_noStore as noStore } from 'next/cache';
 import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { queryDeals } from '@/lib/db/deals.repo';
-import { getPromotionsForMerchant, type MerchantPromotion } from '@/lib/db/promotions.repo';
+import { getPromotionsForMerchantResult, type MerchantPromotion } from '@/lib/db/promotions.repo';
+import { supabaseConfigured } from '@/lib/db/supabase';
 import { buildSolarIndexRows } from '@/lib/tools/solar-index';
 import { formatPrice } from '@/lib/utils/format';
 import { siteUrl } from '@/lib/utils/site-url';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 
-export const revalidate = 3600;
+export const dynamic = 'force-dynamic';
 
 interface Props {
   params: { locale: string };
@@ -24,15 +27,20 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 }
 
 export default async function SolarIndexPage({ params }: Props) {
+  noStore();
+  headers();
   setRequestLocale(params.locale);
   const t = await getTranslations({ locale: params.locale, namespace: 'solarIndex' });
   const base = siteUrl();
 
+  const loadPool = (opts: Parameters<typeof queryDeals>[0]) =>
+    supabaseConfigured() ? queryDeals(opts) : queryDeals(opts).catch(() => []);
+
   const [lifepoPool, renogyPool, solarPool, balkonPool] = await Promise.all([
-    queryDeals({ country: 'DE', q: 'LiFePO4', limit: 60, includeLowTicket: true }).catch(() => []),
-    queryDeals({ country: 'DE', brand: 'Renogy', limit: 60, includeLowTicket: true }).catch(() => []),
-    queryDeals({ country: 'DE', q: 'Solar Speicher', limit: 40, includeLowTicket: true }).catch(() => []),
-    queryDeals({ country: 'DE', q: 'Balkonspeicher', limit: 40, includeLowTicket: true }).catch(() => []),
+    loadPool({ country: 'DE', q: 'LiFePO4', limit: 60, includeLowTicket: true }),
+    loadPool({ country: 'DE', brand: 'Renogy', limit: 60, includeLowTicket: true }),
+    loadPool({ country: 'DE', q: 'Solar Speicher', limit: 40, includeLowTicket: true }),
+    loadPool({ country: 'DE', q: 'Balkonspeicher', limit: 40, includeLowTicket: true }),
   ]);
 
   const byId = new Map<string, (typeof lifepoPool)[number]>();
@@ -42,7 +50,13 @@ export default async function SolarIndexPage({ params }: Props) {
   const combined = [...byId.values()];
   const merchantIds = [...new Set(combined.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
   const promoEntries = await Promise.all(
-    merchantIds.map(async (mid) => [mid, await getPromotionsForMerchant(mid).catch(() => [])] as const),
+    merchantIds.map(async (mid) => {
+      const res = await getPromotionsForMerchantResult(mid);
+      if (supabaseConfigured() && !res.ok) {
+        throw new Error(`[solar-index] promotions read failed for advertiser ${mid}`);
+      }
+      return [mid, res.promotions] as const;
+    }),
   );
   const promoMap = new Map<string, MerchantPromotion[]>(promoEntries.map(([k, v]) => [k, [...v]]));
   const rows = buildSolarIndexRows(combined, promoMap, base);

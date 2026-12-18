@@ -367,21 +367,45 @@ export async function distinctBrands(country: CountryCode, category?: CategorySl
  * error still degrades to an empty list rather than taking the page down: the
  * filter is a refinement, not the content.
  */
-export async function distinctShops(country: CountryCode, category?: CategorySlug): Promise<string[]> {
-  if (!isActiveCountry(country)) return [];
+export interface DistinctShopsReadResult {
+  shops: string[];
+  ok: boolean;
+}
+
+export async function distinctShopsResult(
+  country: CountryCode,
+  category?: CategorySlug,
+): Promise<DistinctShopsReadResult> {
+  if (!isActiveCountry(country)) return { shops: [], ok: true };
   if (!supabaseConfigured()) {
-    const deals = await fetchDealsAcrossProviders({ country, category, limit: 500 });
-    return [...new Set(deals.map((d) => d.shopName).filter(Boolean))].sort();
+    try {
+      const deals = await fetchDealsAcrossProviders({ country, category, limit: 500 });
+      return {
+        shops: [...new Set(deals.map((d) => d.shopName).filter(Boolean))].sort(),
+        ok: process.env.NODE_ENV !== 'production',
+      };
+    } catch {
+      return { shops: [], ok: false };
+    }
   }
-  const { data, error } = await supabase().rpc('distinct_shops', {
-    p_country: country,
-    p_category: category ?? null,
-  });
-  if (error) {
-    console.error('[deals.repo] distinct_shops failed (store filter disabled):', error.message);
-    return [];
+  try {
+    const { data, error } = await supabase().rpc('distinct_shops', {
+      p_country: country,
+      p_category: category ?? null,
+    });
+    if (error) {
+      console.error('[deals.repo] distinct_shops failed:', error.message);
+      return { shops: [], ok: false };
+    }
+    return { shops: ((data ?? []) as { shop_name: string }[]).map((r) => r.shop_name), ok: true };
+  } catch (err) {
+    console.error('[deals.repo] distinct_shops threw:', err instanceof Error ? err.message : String(err));
+    return { shops: [], ok: false };
   }
-  return ((data ?? []) as { shop_name: string }[]).map((r) => r.shop_name);
+}
+
+export async function distinctShops(country: CountryCode, category?: CategorySlug): Promise<string[]> {
+  return (await distinctShopsResult(country, category)).shops;
 }
 
 /**
