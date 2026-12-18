@@ -18,7 +18,7 @@ import { priceWindow, priceSeries } from '@/lib/utils/price-history';
 import { displayShopName } from '@/lib/utils/shop';
 import { gaItemAttr } from '@/lib/analytics/items';
 import { slugify } from '@/lib/utils/slug';
-import type { DealCardData } from '@/lib/deals/card-data';
+import { DEAL_CARD_IMAGE, type DealCardData } from '@/lib/deals/card-data';
 
 /**
  * One deal. Clicking the image or title navigates to the SSR deal page; action buttons act directly.
@@ -75,10 +75,10 @@ export function DealCard({
             <Image
               src={deal.imageUrl}
               alt={deal.productName}
-              fill
+              width={DEAL_CARD_IMAGE.width}
+              height={DEAL_CARD_IMAGE.height}
               priority={priority}
-              sizes="(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 25vw"
-              className="object-contain p-3"
+              className="h-full w-full object-contain p-3"
             />
           ) : (
             <span className="flex h-full items-center justify-center text-zinc-300">—</span>

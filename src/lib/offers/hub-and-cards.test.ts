@@ -185,3 +185,24 @@ describe('voucher hub destinations, promotion scope, and browse-card voucher pro
     expect(vouchers.has(renogy.productId)).toBe(false);
   });
 });
+
+describe('browse card thumbnail payload', () => {
+  it('emits a density srcset (1x/2x) instead of every configured width', async () => {
+    const { getImageProps } = await import('next/image');
+    const { DEAL_CARD_IMAGE } = await import('@/lib/deals/card-data');
+    const longFeedUrl = `https://images2.productserve.com/?w=200&h=200&url=${'a'.repeat(1800)}`;
+    const { props } = getImageProps({ src: longFeedUrl, alt: 'x', ...DEAL_CARD_IMAGE, unoptimized: false });
+    const candidates = String(props.srcSet ?? '').split(', ').filter(Boolean);
+    expect(candidates.length).toBeLessThanOrEqual(2);
+    expect(candidates.every((c) => / \dx$/.test(c))).toBe(true);
+  });
+
+  it('keeps DealCard on the fixed card geometry (no fill + viewport sizes)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(new URL('../../components/deals/DealCard.tsx', import.meta.url), 'utf8');
+    expect(src).toContain('width={DEAL_CARD_IMAGE.width}');
+    expect(src).toContain('height={DEAL_CARD_IMAGE.height}');
+    expect(src).not.toMatch(/^\s*fill\s*$/m);
+    expect(src).not.toMatch(/sizes="[^"]*vw/);
+  });
+});

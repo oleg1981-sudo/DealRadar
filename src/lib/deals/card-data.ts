@@ -9,6 +9,14 @@ export interface DealCardVoucher {
 }
 
 /**
+ * Intrinsic box for the browse-card thumbnail. Feed thumbnails are ~200px squares rendered in a
+ * card slot of at most ~320px, so a fixed width/height (1x/2x srcset) is the right contract.
+ * A `fill` image with viewport-relative `sizes` makes next/image emit every configured width
+ * (~10 srcset candidates over ~2 KB feed URLs), which alone added ~20 KB of HTML per card.
+ */
+export const DEAL_CARD_IMAGE = { width: 320, height: 240 } as const;
+
+/**
  * The only deal data that crosses the server→client boundary for browse cards.
  * Listing queries read whole `deals` rows (merchant HTML descriptions, galleries, feed attributes);
  * serializing those into every card's client props inflated category pages past 2 MB. This explicit
