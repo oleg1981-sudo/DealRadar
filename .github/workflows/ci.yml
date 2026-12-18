@@ -52,14 +52,14 @@ jobs:
       - name: Verify clean Postgres schema install & idempotent re-apply
         run: |
           sudo service postgresql start || (sudo apt-get update && sudo apt-get install -y postgresql postgresql-client && sudo service postgresql start)
-          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "
-            DO \$\$ BEGIN
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "DO \$\$ BEGIN
               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN; END IF;
-            END \$\$;
-            DROP DATABASE IF EXISTS dealradar_ci_clean;
-            CREATE DATABASE dealradar_ci_clean;
-          "
-          sudo -u postgres SUPABASE_DB_URL="postgresql:///dealradar_ci_clean" node scripts/apply-schema.mjs
-          sudo -u postgres SUPABASE_DB_URL="postgresql:///dealradar_ci_clean" node scripts/apply-schema.mjs
+            END \$\$;" \
+            -c "ALTER USER postgres WITH PASSWORD 'postgres';" \
+            -c "DROP DATABASE IF EXISTS dealradar_ci_clean;" \
+            -c "CREATE DATABASE dealradar_ci_clean;"
+          SUPABASE_DB_URL="postgresql://postgres:postgres@127.0.0.1:5432/dealradar_ci_clean" node scripts/apply-schema.mjs
+          SUPABASE_DB_URL="postgresql://postgres:postgres@127.0.0.1:5432/dealradar_ci_clean" node scripts/apply-schema.mjs
