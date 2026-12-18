@@ -30,19 +30,26 @@ export async function GET(
   const base = siteUrl();
   const selfUrl = `${base}/feeds/${country.toLowerCase()}/${feed}`;
   const minPrice = feed === 'high-ticket.xml' ? 100 : 20;
+  let dbFailed = false;
   const [highTicketDeals, topDiscountDeals, kpis] = await Promise.all([
     queryDeals({
       country: country as CountryCode,
       minPrice,
       sort: 'price-desc',
       limit: 60,
-    }).catch(() => []),
+    }).catch(() => {
+      dbFailed = true;
+      return [];
+    }),
     queryDeals({
       country: country as CountryCode,
       minPrice,
       sort: 'discount',
       limit: 60,
-    }).catch(() => []),
+    }).catch(() => {
+      dbFailed = true;
+      return [];
+    }),
     getJoinedProgrammeKpis().catch(() => new Map()),
   ]);
 
@@ -119,7 +126,7 @@ ${xmlItems}
   const headers: Record<string, string> = {
     'Content-Type': 'application/rss+xml; charset=utf-8',
   };
-  if (effectiveTtl <= 0) {
+  if (dbFailed || rankedOffers.length === 0 || effectiveTtl <= 0) {
     headers['Cache-Control'] = 'private, no-store';
     headers['CDN-Cache-Control'] = 'no-store';
   } else {

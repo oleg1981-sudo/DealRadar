@@ -134,15 +134,20 @@ function parseShopifyPrice(val, inCents = true) {
   return inCents ? n / 100 : n;
 }
 
-/** Pick the variant: by the ?variant=<id> in the deal URL, else price-closest. */
+/** Pick the variant: strictly by `?variant=<id>` when specified in the deal URL, else price-closest valid variant. */
 function pickVariant(variants, deal, variantId, inCents = true) {
   if (!variants || !variants.length) return null;
-  if (variantId) { const m = variants.find((v) => String(v.id) === String(variantId)); if (m) return m; }
+  if (variantId) {
+    return variants.find((v) => String(v?.id) === String(variantId)) || null;
+  }
   if (variants.length === 1) return variants[0];
-  let best = variants[0], bestDiff = Infinity;
-  for (const v of variants) {
-    const vPrice = parseShopifyPrice(v.price, inCents) ?? 0;
-    const diff = Math.abs(vPrice - deal.sale_price);
+  const priced = variants.filter((v) => parseShopifyPrice(v?.price, inCents) != null);
+  if (!priced.length) return variants[0];
+  if (priced.length === 1) return priced[0];
+  let best = priced[0], bestDiff = Infinity;
+  for (const v of priced) {
+    const vPrice = parseShopifyPrice(v.price, inCents);
+    const diff = Math.abs(vPrice - Number(deal?.sale_price || 0));
     if (diff < bestDiff) { bestDiff = diff; best = v; }
   }
   return best;
@@ -156,21 +161,27 @@ function normalizeImages(images) {
     .filter((i) => /^https:\/\//.test(i));
 }
 
-const toState = (obj, v, hasStock, inCents = true) => ({
-  ok: true,
-  available: hasStock ? (v.available ?? obj.available ?? true) : null,
-  price: parseShopifyPrice(v.price, inCents) ?? 0,
-  compareAt: parseShopifyPrice(v.compare_at_price, inCents),
-  // The merchant's full rendered product description — the same rich HTML the
-  // merchant PDP shows (`description` on the .js payload, `body_html` on .json).
-  // Fetched here anyway for the price check; capturing it costs nothing extra.
-  descriptionHtml:
-    (typeof obj.description === 'string' && obj.description.trim() && obj.description) ||
-    (typeof obj.body_html === 'string' && obj.body_html.trim() && obj.body_html) || null,
-  // The merchant's full gallery [FR-1.1] — previously discarded, then re-fetched
-  // by enrich-galleries.cjs; now captured in the same pass.
-  images: normalizeImages(obj.images),
-});
+function toState(obj, v, hasStock, inCents = true) {
+  const price = parseShopifyPrice(v?.price, inCents);
+  if (price == null || !Number.isFinite(price) || price <= 0) {
+    return { error: 'no-price' };
+  }
+  return {
+    ok: true,
+    available: hasStock ? (v.available ?? obj.available ?? true) : null,
+    price,
+    compareAt: parseShopifyPrice(v?.compare_at_price, inCents),
+    // The merchant's full rendered product description — the same rich HTML the
+    // merchant PDP shows (`description` on the .js payload, `body_html` on .json).
+    // Fetched here anyway for the price check; capturing it costs nothing extra.
+    descriptionHtml:
+      (typeof obj.description === 'string' && obj.description.trim() && obj.description) ||
+      (typeof obj.body_html === 'string' && obj.body_html.trim() && obj.body_html) || null,
+    // The merchant's full gallery [FR-1.1] — previously discarded, then re-fetched
+    // by enrich-galleries.cjs; now captured in the same pass.
+    images: normalizeImages(obj.images),
+  };
+}
 
 const isShopifyProductUrl = (u) => /\/products\/[^/?#]+/.test(u || '');
 
@@ -262,18 +273,67 @@ function isPlausibleLivePrice(price, targetPrice) {
   return Math.abs(price - targetPrice) <= targetPrice * 0.35;
 }
 
+function isPlausibleSkuMatchedPrice(price, targetPrice) {
+  if (!Number.isFinite(targetPrice) || targetPrice <= 0) return true;
+  // Wide 0.25x..4.0x band allows genuine ±50% merchant price changes on an exact SKU while rejecting
+  // 1000x unit/separator parsing glitches (e.g. "1.299" parsed as €1.30 on a €1,299 product).
+  return price >= targetPrice * 0.25 && price <= targetPrice * 4.0;
+}
+
+function normIdentifier(val) {
+  return String(val || '').trim().toLowerCase();
+}
+
+function evaluateOfferIdentity(dealSku, dealMpn, dealModel, offerSku, offerMpn) {
+  const hasDealIds = Boolean(dealSku || dealMpn || dealModel);
+  const hasOfferIds = Boolean(offerSku || offerMpn);
+  if (!hasDealIds || !hasOfferIds) {
+    return { matched: false, conflict: false };
+  }
+
+  let matched = false;
+  let conflict = false;
+
+  if (dealSku && offerSku) {
+    if (dealSku === offerSku) matched = true;
+    else conflict = true;
+  }
+  if (dealMpn && offerMpn) {
+    if (dealMpn === offerMpn) matched = true;
+    else conflict = true;
+  } else if (!dealMpn && dealModel && offerMpn) {
+    if (dealModel === offerMpn) matched = true;
+    else conflict = true;
+  }
+
+  // Fallback cross-field check ONLY when the corresponding field is absent on one side (never overriding an explicit conflict).
+  if (!conflict && !matched) {
+    if (dealSku && !offerSku && !dealMpn && offerMpn) {
+      if (dealSku === offerMpn) matched = true;
+      else conflict = true;
+    } else if (!dealSku && offerSku && (dealMpn || dealModel) && !offerMpn) {
+      if (offerSku === dealMpn || offerSku === dealModel) matched = true;
+      else conflict = true;
+    } else {
+      conflict = true;
+    }
+  }
+
+  return { matched: !conflict && matched, conflict };
+}
+
 function extractHtmlOfferState(html, deal = {}) {
   const expectedCurrency = deal.currency ? String(deal.currency).trim().toUpperCase() : null;
   const targetPrice = Number(deal.sale_price);
-  const dealSkuSet = new Set(
-    [deal.merchant_sku, deal.mpn, deal.model_number]
-      .map((s) => String(s || '').trim().toLowerCase())
-      .filter(Boolean),
-  );
+  const dealSku = normIdentifier(deal.merchant_sku);
+  const dealMpn = normIdentifier(deal.mpn);
+  const dealModel = normIdentifier(deal.model_number);
   const candidates = [];
+  let sawJsonLdOffers = false;
 
   for (const block of jsonLdBlocks(html)) {
     for (const entry of collectJsonLdOffers(block)) {
+      sawJsonLdOffers = true;
       const offer = entry.node;
       // Skip multi-price AggregateOffer ranges (e.g. lowPrice €19 accessory .. highPrice €400 main product).
       if (entry.isAggregate && offer.lowPrice != null && offer.highPrice != null) {
@@ -308,14 +368,13 @@ function extractHtmlOfferState(html, deal = {}) {
       }
 
       const available = parseAvailabilityMarker(offer.availability);
-      const offerSkus = [offer.sku, offer.mpn, entry.inherited.sku, entry.inherited.mpn]
-        .map((s) => String(s || '').trim().toLowerCase())
-        .filter(Boolean);
-      const skuMatch = dealSkuSet.size > 0 && offerSkus.some((s) => dealSkuSet.has(s));
-      // Distinguish absent variant identity (allowed via price-proximity pool) from explicit contradictory SKU/MPN.
-      if (dealSkuSet.size > 0 && offerSkus.length > 0 && !skuMatch) {
+      const offerSku = normIdentifier(offer.sku ?? entry.inherited.sku);
+      const offerMpn = normIdentifier(offer.mpn ?? entry.inherited.mpn);
+      const identity = evaluateOfferIdentity(dealSku, dealMpn, dealModel, offerSku, offerMpn);
+      if (identity.conflict) {
         continue;
       }
+      const skuMatch = identity.matched;
 
       let compareAt = null;
       let referenceBasis = 'merchant_previous';
@@ -340,10 +399,13 @@ function extractHtmlOfferState(html, deal = {}) {
 
   let chosen = null;
   if (candidates.length > 0) {
-    const skuMatched = candidates.filter((c) => c.skuMatch);
+    const skuMatched = candidates.filter((c) => c.skuMatch && isPlausibleSkuMatchedPrice(c.price, targetPrice));
+    const hasAnySkuCandidate = candidates.some((c) => c.skuMatch);
     const pool = skuMatched.length > 0
       ? skuMatched
-      : candidates.filter((c) => isPlausibleLivePrice(c.price, targetPrice));
+      : hasAnySkuCandidate
+        ? []
+        : candidates.filter((c) => isPlausibleLivePrice(c.price, targetPrice));
     if (pool.length > 0) {
       pool.sort((a, b) => {
         if (!a.skuMatch && Number.isFinite(targetPrice) && targetPrice > 0) {
@@ -359,7 +421,9 @@ function extractHtmlOfferState(html, deal = {}) {
       });
       chosen = pool[0];
     }
-  } else {
+  } else if (!sawJsonLdOffers) {
+    // Only fall back to identity-free <meta> tags when the page shipped NO JSON-LD Offer blocks at all;
+    // never let page-level <meta> override a rejected JSON-LD SKU/MPN/currency/range conflict.
     const metaCurrency =
       readMetaAttribute(html, 'product:price:currency') ||
       readMetaAttribute(html, 'og:price:currency') ||
@@ -417,7 +481,7 @@ async function liveHtmlState(deal) {
 
 const NON_SHOPIFY_SWEEP_CAP = 250;
 
-async function fetchNonShopifyTargets({ baseUrl = BASE, supa = SUPA, fetchFn = fetch, limit = NON_SHOPIFY_SWEEP_CAP } = {}) {
+async function fetchNonShopifyTargets({ baseUrl = BASE, supa = SUPA, fetchFn = fetch, limit = NON_SHOPIFY_SWEEP_CAP, nowMs = Date.now() } = {}) {
   const staleFeedAdvIds = new Set();
   let staleMetadataOk = false;
   try {
@@ -428,12 +492,12 @@ async function fetchNonShopifyTargets({ baseUrl = BASE, supa = SUPA, fetchFn = f
       const meta = row?.meta;
       if (meta && typeof meta === 'object' && (Array.isArray(meta.advertiserIds) || Array.isArray(meta.feeds))) {
         const recMs = row.recorded_at ? Date.parse(row.recorded_at) : (meta.ranAt ? Date.parse(meta.ranAt) : NaN);
-        if (Number.isFinite(recMs) && recMs >= Date.now() - 48 * 3600 * 1000) {
+        if (Number.isFinite(recMs) && recMs >= nowMs - 48 * 3600 * 1000 && recMs <= nowMs + 300_000) {
           staleMetadataOk = true;
-        }
-        for (const id of meta?.advertiserIds || []) staleFeedAdvIds.add(String(id));
-        for (const f of meta?.feeds || []) {
-          if (f?.advertiserId) staleFeedAdvIds.add(String(f.advertiserId));
+          for (const id of meta?.advertiserIds || []) staleFeedAdvIds.add(String(id));
+          for (const f of meta?.feeds || []) {
+            if (f?.advertiserId) staleFeedAdvIds.add(String(f.advertiserId));
+          }
         }
       }
     }
@@ -510,6 +574,7 @@ function shopifyMarketCandidates(merchantUrl, country = 'DE') {
     variantId,
     cc,
     CC,
+    originalBase: `${u.origin}${u.pathname.replace(/\/+$/, '')}`,
     marketRegex: new RegExp(`^\\/(?:${cc}|[a-z]{2}-${cc})\\/`, 'i'),
     candidates,
   };
@@ -518,24 +583,23 @@ function shopifyMarketCandidates(merchantUrl, country = 'DE') {
 async function liveState(deal, fetchUrlImpl = fetchUrl) {
   const spec = shopifyMarketCandidates(deal.merchant_url, deal.country || 'DE');
   if (!spec) return { error: 'no-product-url' };
-  const { variantId, CC, marketRegex, candidates } = spec;
+  const { variantId, CC, originalBase, marketRegex, candidates } = spec;
 
-  // `?country=<CC>` forces the Shopify market for that country, so prices come
-  // back in the market's currency (e.g. EUR for DE) — WITHOUT it, a UK store
-  // like kuishi.com returns GBP and we'd store a GBP number as EUR.
   const q = `?country=${CC}`;
 
-  // Classify every failed attempt so the caller can tell a REMOVED product
-  // (all attempts 404 → hide it) from a flaky/blocking shop (skip, never hide).
-  let blocked = false, blockedStatus = null, any404 = false, anyTransient = false;
-  const note = (r) => {
+  let blocked = false, blockedStatus = null, authoritative404 = false, anyTransient = false;
+  const note = (r, isAuthoritativePath) => {
     if (r.status === 429 || r.status === 403) { blocked = true; blockedStatus = r.status; }
-    else if (r.status === 404) any404 = true;
-    else anyTransient = true; // network error, 5xx, bad JSON — assume temporary
+    else if (r.status === 404) {
+      if (isAuthoritativePath) authoritative404 = true;
+    } else {
+      anyTransient = true; // network error, 5xx, bad JSON — assume temporary
+    }
   };
   const inMarket = (url) => { try { return marketRegex.test(new URL(url).pathname); } catch { return false; } };
 
   for (const { base, isMarket } of candidates) {
+    const isAuthoritativePath = !isMarket || base === originalBase;
     // .js — price + stock in minor currency units (cents), in the deal's market currency
     const js = await fetchUrlImpl(`${base}.js${q}`);
     if (js.json && (!isMarket || inMarket(js.url))) {
@@ -543,7 +607,7 @@ async function liveState(deal, fetchUrlImpl = fetchUrl) {
       if (v) return toState(js.json, v, true, true);
       return { error: 'no-variant' };
     }
-    note(js);
+    note(js, isAuthoritativePath);
     // .json — price in major currency units (decimal strings); only for the base country-domain path (EUR-safe).
     if (!isMarket) {
       const jn = await fetchUrlImpl(`${base}.json${q}`);
@@ -553,12 +617,12 @@ async function liveState(deal, fetchUrlImpl = fetchUrl) {
         if (v) return toState(p, v, false, false);
         return { error: 'no-variant' };
       }
-      note(jn);
+      note(jn, true);
     }
   }
   if (blocked) return { error: 'blocked', blocked: true, httpStatus: blockedStatus };
   if (anyTransient) return { error: 'unreachable' };
-  if (any404) return { error: 'gone' };
+  if (authoritative404) return { error: 'gone' };
   return { error: 'unreachable' };
 }
 
@@ -573,15 +637,23 @@ async function liveState(deal, fetchUrlImpl = fetchUrl) {
  */
 function decide(deal, live) {
   if (live.available === false) return { hide: true, reason: 'out-of-stock' };
-  const newSale = round2(live.price);
+  const rawPrice = Number(live.price);
+  if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
+    throw new Error('decide() requires a finite positive live.price');
+  }
+  const newSale = round2(rawPrice);
+  const avail = live.available === undefined ? true : live.available;
   if (!(live.compareAt && live.compareAt > newSale && live.compareAt <= newSale * 6.67)) {
-    return { hide: false, sale: newSale, orig: newSale, disc: 0, referenceBasis: null, outcome: 'no-discount' };
+    return { hide: false, available: avail, sale: newSale, orig: newSale, disc: 0, referenceBasis: null, outcome: 'no-discount' };
   }
   const newOrig = round2(live.compareAt);
   const newDisc = Math.round(((newOrig - newSale) / newOrig) * 100);
-  if (newDisc <= 0) return { hide: false, sale: newSale, orig: newSale, disc: 0, referenceBasis: null, outcome: 'no-discount' };
+  if (newDisc <= 0) {
+    return { hide: false, available: avail, sale: newSale, orig: newSale, disc: 0, referenceBasis: null, outcome: 'no-discount' };
+  }
   return {
     hide: false,
+    available: avail,
     sale: newSale,
     orig: newOrig,
     disc: newDisc,
@@ -617,11 +689,17 @@ function decideVerifyAction(deal, want, contentFields = {}) {
   }
 
   const isCategoryDefaulted = Boolean(deal?.feed_attrs && deal.feed_attrs._category_defaulted === 'true');
+  const unknownStockAfterOos =
+    isHidden && deal?.last_verify_outcome === 'out-of-stock' && want.available === null;
 
-  if ((want.outcome === 'no-discount' && isHidden && (!deal.first_published_at || isZeroDiscountAllowlistRow(deal))) || (isHidden && isCategoryDefaulted)) {
-    // Never resurrect never-published rows, defaulted-category rows, or expired/revoked-voucher 0% allowlist
-    // rows on a regular-price sweep; track price + last_verified/outcome only.
-    const nextOutcome = want.outcome || 'ok-live';
+  if (
+    (want.outcome === 'no-discount' && isHidden && (!deal.first_published_at || isZeroDiscountAllowlistRow(deal))) ||
+    (isHidden && isCategoryDefaulted) ||
+    unknownStockAfterOos
+  ) {
+    // Never resurrect never-published rows, defaulted-category rows, expired/revoked-voucher 0% allowlist
+    // rows, or previously out-of-stock rows whose live stock is unknown (`available: null`); track price/content only.
+    const nextOutcome = unknownStockAfterOos ? 'out-of-stock' : (want.outcome || 'ok-live');
     const track = { ...contentFields };
     if (want.sale > 0) {
       if (want.sale !== Number(deal.sale_price)) track.sale_price = want.sale;

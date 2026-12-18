@@ -178,7 +178,10 @@ describe('verify-awin non-Shopify & expired-voucher allowlist regressions', () =
       const headers = (init?.headers ?? {}) as Record<string, string>;
       calls.push({ url, range: headers.Range });
       if (url.includes('ops_metrics')) {
-        return new Response(JSON.stringify([{ meta: { advertiserIds: ['998877'] } }]), { status: 200 });
+        return new Response(
+          JSON.stringify([{ recorded_at: new Date().toISOString(), meta: { advertiserIds: ['998877'] } }]),
+          { status: 200 },
+        );
       }
       return new Response(
         JSON.stringify([

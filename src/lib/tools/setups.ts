@@ -28,6 +28,7 @@ export interface ResolvedSetupItem {
   goUrl: string | null;
   cacheTtlSeconds: number;
   nextTransitionSeconds: number | null;
+  hadError?: boolean;
 }
 
 export const CURATED_SETUPS: CuratedSetup[] = [
@@ -85,6 +86,7 @@ export async function resolveSetupItems(
 ): Promise<ResolvedSetupItem[]> {
   const results = await Promise.all(
     setup.slots.map(async (slot) => {
+      let hadError = false;
       const pool = await queryDeals({
         country: 'DE',
         q: slot.query,
@@ -94,7 +96,10 @@ export async function resolveSetupItems(
         limit: 8,
         minPrice: 20,
         sort: 'discount',
-      }).catch(() => []);
+      }).catch(() => {
+        hadError = true;
+        return [];
+      });
 
       const deal = pool[0] ?? null;
       if (!deal) {
@@ -104,8 +109,9 @@ export async function resolveSetupItems(
           effectivePrice: null,
           voucherCode: null,
           goUrl: null,
-          cacheTtlSeconds: 1800,
+          cacheTtlSeconds: hadError ? 0 : 1800,
           nextTransitionSeconds: null,
+          hadError,
         };
       }
       const promos = deal.merchantId ? await getPromotionsForMerchant(deal.merchantId).catch(() => []) : [];

@@ -11,21 +11,34 @@ export async function GET(_req: Request, { params }: { params: { file: string } 
 
   if (file === 'static.xml') {
     let activeSetupSlugs: Set<string> | undefined;
+    let setupProbeFailed = false;
     if (supabaseConfigured()) {
       try {
         const base = siteUrl();
         const checks = await Promise.all(
           CURATED_SETUPS.map(async (s) => {
             const items = await resolveSetupItems(s, base, 'setup');
+            if (items.some((i) => i.hadError)) setupProbeFailed = true;
             return items.some((i) => i.deal !== null) ? s.slug : null;
           }),
         );
-        activeSetupSlugs = new Set(checks.filter((slug): slug is string => Boolean(slug)));
+        const populated = new Set(checks.filter((slug): slug is string => Boolean(slug)));
+        // Never cache an amputated static.xml that drops all /setups/* during a transient DB outage.
+        if (!setupProbeFailed && populated.size > 0) {
+          activeSetupSlugs = populated;
+        } else if (populated.size === 0) {
+          setupProbeFailed = true;
+          activeSetupSlugs = undefined;
+        }
       } catch {
+        setupProbeFailed = true;
         activeSetupSlugs = undefined;
       }
     }
-    return new Response(staticSitemap(activeSetupSlugs), { headers: XML_HEADERS });
+    const headers = setupProbeFailed
+      ? { ...XML_HEADERS, 'Cache-Control': 'private, no-store', 'CDN-Cache-Control': 'no-store' }
+      : XML_HEADERS;
+    return new Response(staticSitemap(activeSetupSlugs), { headers });
   }
 
   const m = /^deals-(\d{1,4})\.xml$/.exec(file);

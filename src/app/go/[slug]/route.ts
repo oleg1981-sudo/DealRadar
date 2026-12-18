@@ -45,7 +45,14 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
     return NextResponse.redirect(fallbackPdp, { status: 302, headers: SAFE_RESPONSE_HEADERS });
   }
 
-  const deal = await getDealBySlug(slug);
+  let deal: Awaited<ReturnType<typeof getDealBySlug>>;
+  try {
+    deal = await getDealBySlug(slug);
+  } catch (err) {
+    console.error('[go] getDealBySlug failed — falling back to canonical PDP:', err instanceof Error ? err.message : String(err));
+    const fallbackPdp = dealCanonicalUrl(siteUrl(), slug, 'DE');
+    return NextResponse.redirect(fallbackPdp, { status: 302, headers: SAFE_RESPONSE_HEADERS });
+  }
   if (!deal) {
     return NextResponse.json({ error: 'not_found' }, { status: 404, headers: SAFE_RESPONSE_HEADERS });
   }
@@ -73,23 +80,6 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
   const rawChannel = (req.nextUrl.searchParams.get('c') ?? 'web').trim().toLowerCase();
   const channel = ALLOWED_CHANNELS.has(rawChannel) ? rawChannel : 'web';
 
-  if (supabaseConfigured()) {
-    try {
-      const { error } = await supabase().from('outbound_clicks').insert({
-        click_id: crypto.randomUUID(),
-        product_id: deal.productId,
-        slug: resolvedSlug,
-        advertiser_id: deal.merchantId ?? null,
-        channel,
-      });
-      if (error) {
-        console.warn('[go] click log insert warning:', error.message);
-      }
-    } catch (err) {
-      console.warn('[go] click log failed:', err instanceof Error ? err.message : String(err));
-    }
-  }
-
   const gaSubId =
     req.nextUrl.searchParams.get('clickref3') ||
     req.nextUrl.searchParams.get('custom3') ||
@@ -114,6 +104,32 @@ export async function GET(req: NextRequest, context: { params: { slug: string } 
     }
   } catch {
     return NextResponse.redirect(canonicalUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
+  }
+
+  if (supabaseConfigured()) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const insertPromise = Promise.resolve(
+        supabase().from('outbound_clicks').insert({
+          click_id: crypto.randomUUID(),
+          product_id: deal.productId,
+          slug: resolvedSlug,
+          advertiser_id: deal.merchantId ?? null,
+          channel,
+        }),
+      );
+      const timeoutPromise = new Promise<{ error: { message: string } }>((resolve) => {
+        timer = setTimeout(() => resolve({ error: { message: 'click_log_timeout' } }), 1200);
+      });
+      const res = await Promise.race([insertPromise, timeoutPromise]);
+      if (res?.error) {
+        console.warn('[go] click log insert warning:', res.error.message);
+      }
+    } catch (err) {
+      console.warn('[go] click log failed:', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   return NextResponse.redirect(target, {

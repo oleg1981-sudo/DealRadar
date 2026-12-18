@@ -17,8 +17,8 @@ import { ACTIVE_COUNTRIES, isActiveCountry, SITEMAP_ACTIVE_COUNTRIES, SITEMAP_MA
 const TABLE = 'deals';
 
 /** PostgREST caps every read at `db-max-rows` (default 1000) WITHOUT erroring, so
- *  any unbounded scan must page explicitly or it silently truncates past 1000. */
-const REST_PAGE = 1000;
+ *  any unbounded scan must page below 1000 (900) so a full page is unambiguously below the ceiling. */
+const REST_PAGE = 900;
 
 /** Camel ⇄ snake mapping for the deals table.
  *  description_html, gallery and description are deliberately ABSENT
@@ -487,7 +487,9 @@ export async function getRelatedDealPool(
       country,
       category,
       limit: poolLimit,
-    })).filter((d) => !d.hidden).map(stripToCardDeal);
+    }))
+      .filter((d) => !d.hidden && d.salePrice >= 2 && d.discountPercent <= 85)
+      .map(stripToCardDeal);
     return prioritizeBrand(candidates, brand, limit);
   }
 
@@ -498,6 +500,8 @@ export async function getRelatedDealPool(
     .eq('country', country)
     .eq('category', category)
     .eq('hidden', false)
+    .gte('sale_price', 2)
+    .lte('discount_percent', 85)
     .order('discount_percent', { ascending: false })
     .limit(poolLimit);
 
@@ -543,8 +547,32 @@ function prioritizeBrand(deals: NormalizedDeal[], brand: string | null, limit: n
  * /api/refresh-alerts pass so feed-ingested (AWIN) deals — which never flow
  * through the per-query refresh path — still trigger price-drop alerts.
  */
+export async function countRecentlyUpdatedDeals(sinceIso: string): Promise<number> {
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('[deals.repo] Supabase is required in production');
+    }
+    return 0;
+  }
+  const { count, error } = await supabase()
+    .from(TABLE)
+    .select('product_id', { count: 'exact', head: true })
+    .in('country', ACTIVE_COUNTRIES)
+    .eq('hidden', false)
+    .gte('last_updated', sinceIso);
+  if (error) {
+    throw new Error(`[deals.repo] countRecentlyUpdatedDeals failed: ${error.message}`);
+  }
+  return count ?? 0;
+}
+
 export async function getRecentlyUpdatedDeals(sinceIso: string): Promise<NormalizedDeal[]> {
-  if (!supabaseConfigured()) return [];
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('[deals.repo] Supabase is required in production');
+    }
+    return [];
+  }
   const out: NormalizedDeal[] = [];
   // Page explicitly: a busy ingest window can update >1000 deals, which the
   // 1000-row REST cap would silently truncate — dropping alert-eligible drops.
@@ -558,8 +586,7 @@ export async function getRecentlyUpdatedDeals(sinceIso: string): Promise<Normali
       .order('last_updated', { ascending: false })
       .range(offset, offset + REST_PAGE - 1);
     if (error) {
-      console.error('[deals.repo] getRecentlyUpdatedDeals failed:', error.message);
-      return out;
+      throw new Error(`[deals.repo] getRecentlyUpdatedDeals failed: ${error.message}`);
     }
     const rows = data ?? [];
     out.push(...rows.map(fromRow));
@@ -633,7 +660,9 @@ export async function getAllDealSlugs(): Promise<SitemapDeal[]> {
 }
 
 export async function updateHistoricalLows(): Promise<boolean> {
-  if (!supabaseConfigured()) return true;
+  if (!supabaseConfigured()) {
+    return process.env.NODE_ENV !== 'production';
+  }
   try {
     const { error } = await supabase().rpc('update_historical_lows_batch');
     if (error) {

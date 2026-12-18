@@ -111,7 +111,7 @@ function unwrapTrackerUrl(u) {
 /** GET a URL following validated redirects (per-hop SSRF + DNS checks), one gentle retry on 429.
  *  Returns the final HTTP status (0 on network error or blocked redirect). */
 async function liveStatus(url, attempt = 0) {
-  const { res, error } = await safeFetch(url, { headers: HEADERS, timeoutMs: FETCH_TIMEOUT_MS });
+  const { res, error } = await safeFetch(url, { headers: HEADERS, timeoutMs: FETCH_TIMEOUT_MS, discardBody: true });
   if (!res || error) return 0;
   if (res.status === 429 && attempt < 1) {
     const ra = parseInt(res.headers.get('retry-after') || '', 10);
@@ -138,6 +138,9 @@ async function fetchNonShopifyDeals() {
 }
 
 async function hideDeal(productId) {
+  if (!/^[\w:.-]+$/.test(String(productId || ''))) {
+    throw new Error(`Invalid product_id for liveness hide: ${productId}`);
+  }
   const now = new Date().toISOString();
   const r = await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodeURIComponent(productId)}`, {
     method: 'PATCH',
@@ -145,6 +148,31 @@ async function hideDeal(productId) {
     body: JSON.stringify({ hidden: true, last_verify_outcome: 'gone', last_verified: now, last_updated: now }),
   });
   if (!r.ok) throw new Error(`hide ${productId}: HTTP ${r.status} ${await r.text()}`);
+}
+
+async function markCircuitBreakerSuppressedBatch(productIds, { baseUrl = BASE, supa = SUPA, fetchFn = fetch } = {}) {
+  const safeIds = (productIds || []).filter((id) => /^[\w:.-]+$/.test(String(id || '')));
+  if (safeIds.length === 0) return 0;
+  const now = new Date().toISOString();
+  let updated = 0;
+  for (let i = 0; i < safeIds.length; i += 80) {
+    const chunk = safeIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
+    const r = await fetchFn(`${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})`, {
+      method: 'PATCH',
+      headers: { ...supa, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+      body: JSON.stringify({ last_verify_outcome: 'fetch-error', last_verified: now }),
+    });
+    if (!r.ok) throw new Error(`circuit-breaker outcome PATCH failed: HTTP ${r.status} ${await r.text()}`);
+    updated += Math.min(80, safeIds.length - i);
+  }
+  return updated;
+}
+
+function evaluateHostLivenessBreaker({ host, hostHides, checked, minProbes = MASS_GONE_MIN_PROBES, maxRatio = MASS_GONE_RATIO }) {
+  if (hostHides.length > 0 && checked >= minProbes && hostHides.length / checked > maxRatio) {
+    return { tripped: true, toHide: [], suppressed: [...hostHides], record: { host, gone: hostHides.length, checked } };
+  }
+  return { tripped: false, toHide: [...hostHides], suppressed: [], record: null };
 }
 
 function groupByHost(items) {
@@ -161,6 +189,7 @@ async function main() {
   console.log(`[liveness] checking ${deals.length} non-Shopify deals across ${byHost.size} shops (apply=${APPLY}, ${DELAY_MS}ms/host)…`);
 
   const toHide = [];
+  const suppressedIds = [];
   const massGone = [];   // hosts whose 404 rate tripped the circuit breaker
   let alive = 0, gone = 0, skipped = 0, done = 0;
   const bySh = {};
@@ -194,11 +223,13 @@ async function main() {
     if (left > 0) { skipped += left; console.error(`\n[liveness] ${host} is blocking — skipped ${left}`); }
     // Circuit breaker (aligned with verify-awin.cjs): a host with >=10 checked pages where
     // >20% 404 is a broken signal (tracker/CDN/bot-block), not a catalog dying — hide nothing.
-    if (hostHides.length > 0 && checked >= MASS_GONE_MIN_PROBES && hostHides.length / checked > MASS_GONE_RATIO) {
-      massGone.push({ host, gone: hostHides.length, checked });
+    const verdict = evaluateHostLivenessBreaker({ host, hostHides, checked });
+    if (verdict.tripped) {
+      massGone.push(verdict.record);
+      suppressedIds.push(...verdict.suppressed);
       skipped += hostHides.length;
     } else {
-      toHide.push(...hostHides);
+      toHide.push(...verdict.toHide);
     }
   }));
   if (process.stdout.isTTY) process.stdout.write('\n');
@@ -216,7 +247,10 @@ async function main() {
   if (!APPLY) { console.log('\n[liveness] dry-run — no writes. Re-run with --apply to commit.'); }
   else {
     for (const id of toHide) await hideDeal(id);
-    console.log(`\n[liveness] applied — hid ${toHide.length} dead deals.`);
+    if (suppressedIds.length > 0) {
+      await markCircuitBreakerSuppressedBatch(suppressedIds);
+    }
+    console.log(`\n[liveness] applied — hid ${toHide.length} dead deals; stamped fetch-error on ${suppressedIds.length} circuit-breaker suppressed deals.`);
   }
   // Trip the workflow red AFTER writing the safe hides — a mass die-off needs
   // human eyes even on a dry run.
@@ -227,7 +261,12 @@ if (require.main === module) {
   main().catch((e) => { console.error('\n[liveness] FAILED:', e.message); process.exit(1); });
 }
 
-module.exports = { unwrapTrackerUrl, isShopifyProductUrl };
+module.exports = {
+  unwrapTrackerUrl,
+  isShopifyProductUrl,
+  evaluateHostLivenessBreaker,
+  markCircuitBreakerSuppressedBatch,
+};
 
 // ── tiny .env.local loader ─────────────────────────────────────────────────────
 function loadEnvLocal() {

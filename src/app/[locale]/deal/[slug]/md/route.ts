@@ -23,6 +23,23 @@ export const dynamic = 'force-dynamic';
 const DISCLOSURE =
   'DealRadar may earn a commission when you buy through links on this site — at no extra cost to you.';
 
+const BERLIN_ISO_DAY_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Europe/Berlin',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+function formatVoucherExpiryDayBerlin(endsAt: string): string {
+  const ms = Date.parse(endsAt);
+  if (!Number.isFinite(ms)) return endsAt.slice(0, 10);
+  try {
+    return BERLIN_ISO_DAY_FMT.format(new Date(ms));
+  } catch {
+    return endsAt.slice(0, 10);
+  }
+}
+
 export async function GET(req: Request, { params }: { params: { locale: string; slug: string } }) {
   // Route handlers bypass the locale layout's notFound() AND the middleware
   // matcher (dotted paths) — validate here or /en.%0A…/md reflects attacker
@@ -65,7 +82,7 @@ export async function GET(req: Request, { params }: { params: { locale: string; 
     ...(offer.verifiedAt ? [`Verified-At: ${offer.verifiedAt}`] : []),
     ...(offer.bestVoucher
       ? [
-          `Voucher: ${offer.bestVoucher.code} (${offer.bestVoucher.title}${offer.bestVoucher.endsAt ? `, valid until ${offer.bestVoucher.endsAt.slice(0, 10)}` : ''})`,
+          `Voucher: ${offer.bestVoucher.code} (${offer.bestVoucher.title}${offer.bestVoucher.endsAt ? `, valid until ${formatVoucherExpiryDayBerlin(offer.bestVoucher.endsAt)}` : ''})`,
           `Effective-Price: ${offer.effectivePrice.toFixed(2)} ${deal.currency}`,
         ]
       : []),
@@ -93,7 +110,7 @@ export async function GET(req: Request, { params }: { params: { locale: string; 
   const transition = offer.nextTransitionSeconds;
   const rawTtl = transition ?? offer.cacheTtlSeconds;
   const noStore = deal.hidden || isNegotiatedRewrite || rawTtl <= 0;
-  const ttl = noStore ? 0 : Math.min(3600, rawTtl);
+  const ttl = noStore ? 0 : Math.min(900, rawTtl);
   const swr = noStore ? 0 : (transition !== null ? Math.max(0, Math.min(300, transition - ttl)) : Math.min(ttl, 300));
   const cachePolicy = noStore
     ? 'private, no-store'

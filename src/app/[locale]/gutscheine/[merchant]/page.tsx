@@ -4,7 +4,8 @@ import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getAllActiveAndRevokedPromotions, type MerchantPromotion } from '@/lib/db/promotions.repo';
 import { distinctShops, queryDeals } from '@/lib/db/deals.repo';
-import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import { partitionMerchantVoucherPromotions } from '@/lib/offers/voucher-hub';
 import { VoucherBox } from '@/components/deals/VoucherBox';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 import { gaItemAttr } from '@/lib/analytics/items';
@@ -29,17 +30,7 @@ function matchMerchantPromos(promos: MerchantPromotion[], merchantSlug: string) 
 }
 
 function splitMerchantPromos(matched: MerchantPromotion[], nowMs: number) {
-  const revoked = matched.filter((p) => p.status === 'revoked');
-  const revokedCodes = new Set(
-    revoked.map((p) => p.code?.trim().toUpperCase()).filter((c): c is string => Boolean(c)),
-  );
-  const active = matched.filter(
-    (p) =>
-      p.status === 'active' &&
-      (!p.code || !revokedCodes.has(p.code.trim().toUpperCase())) &&
-      (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
-      (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs),
-  );
+  const { active, revoked } = partitionMerchantVoucherPromotions(matched, nowMs);
   return { active, revoked };
 }
 
@@ -174,7 +165,14 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                 />
               );
             }
-            const fallbackDeal = !promo.code ? (scopedDeals[0] ?? null) : null;
+            const fallbackDeal = !promo.code
+              ? (scopedDeals.find(
+                  (d) =>
+                    !d.hidden &&
+                    (promo.minSpend == null || d.salePrice >= promo.minSpend) &&
+                    isPromotionApplicableToDeal(d, promo),
+                ) ?? null)
+              : null;
             const fallbackGoHref = fallbackDeal
               ? `${base}/go/${encodeURIComponent(fallbackDeal.slug ?? fallbackDeal.productId)}?c=voucher`
               : null;

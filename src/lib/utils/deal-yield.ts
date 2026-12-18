@@ -2,7 +2,7 @@ import type { ProgrammeKpis } from '@/lib/db/programmes.repo';
 import type { NormalizedDeal } from '@/lib/providers/types';
 
 export const GIFT_CARD_TITLE_RE =
-  /(?:^|[^a-z0-9äöüß])(?:(?:e-?|wert|geschenk|aktions|shopping|online)[-\s]*(?:gutscheine?|karten?)|gutschein[-\s]*karten?|geschenk[-\s]*karten?|e-?gift(?:[-\s]*(?:cards?|karten?|vouchers?|certificates?))?|gift[-\s]*(?:cards?|vouchers?|certificates?)|voucher[-\s]*cards?)(?:$|[^a-z0-9äöüß])/i;
+  /(?:^|[^a-z0-9äöüß])(?:(?:(?:e-?|wert|geschenk|aktions|shopping|online|guthaben)[-\s]*(?:gutscheine?|karten?)|prepaid[-\s]*karten?|gutschein[-\s]*karten?|geschenk[-\s]*karten?|e-?gift(?:[-\s]*(?:cards?|karten?|vouchers?|certificates?))?|gift[-\s]*(?:cards?|vouchers?|certificates?)|voucher[-\s]*cards?)(?![-\s]*(?:halter\w*|box\w*|umschl(?:ag|(?:[äa]|ae)ge)|etui\w*|h(?:[üu]|ue)lle\w*|st(?:[äa]|ae)nder\w*|tasche\w*|aufbewahrung\w*))|gutscheine?\s+(?:im\s+wert\s+von\s+)?\d+(?:[.,]\d{1,2})?\s*(?:€|eur\b|euro\b))(?:$|[^a-z0-9äöüß])/i;
 
 export function isJunkOffer(
   deal: Pick<NormalizedDeal, 'salePrice' | 'discountPercent' | 'lastVerified' | 'referencePriceBasis'> & {
@@ -51,12 +51,9 @@ export function computeExpectedYieldScore(
   const lowEpcPenalty = kpiOrPct.epcEur != null && kpiOrPct.epcEur < 0.05 ? 0.35 : 1.0;
   return Number(
     (
-      exVat *
-        (Math.max(0.5, effectiveRatePct) / 100) *
-        approvalFactor *
-        weight *
-        lowEpcPenalty +
-      epcBonus
+      (exVat * (Math.max(0.5, effectiveRatePct) / 100) * approvalFactor + epcBonus) *
+      weight *
+      lowEpcPenalty
     ).toFixed(4),
   );
 }

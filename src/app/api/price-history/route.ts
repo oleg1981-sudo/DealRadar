@@ -32,12 +32,49 @@ export async function GET(req: NextRequest) {
 
   let currency = rawCurrency || undefined;
   if (!currency) {
+    let hasStateResolver = false;
     try {
-      if (typeof priceHistoryRepo.resolveProductCurrency === 'function') {
-        currency = await priceHistoryRepo.resolveProductCurrency(productId);
-      }
+      hasStateResolver = typeof priceHistoryRepo.resolveProductCurrencyState === 'function';
     } catch {
-      currency = undefined;
+      hasStateResolver = false;
+    }
+
+    if (hasStateResolver) {
+      let state: Awaited<ReturnType<typeof priceHistoryRepo.resolveProductCurrencyState>>;
+      try {
+        state = await priceHistoryRepo.resolveProductCurrencyState(productId);
+      } catch (err) {
+        state = { status: 'error', message: err instanceof Error ? err.message : String(err) };
+      }
+      if (state.status === 'found') {
+        currency = state.currency;
+      } else if (state.status === 'error') {
+        return NextResponse.json(
+          { error: 'currency_lookup_failed' },
+          { status: 503, headers: { 'Cache-Control': 'private, no-store' } },
+        );
+      } else {
+        // Missing product or unconfigured local dev DB: never run an unscoped mixed-currency query or cache empty ambiguity.
+        return NextResponse.json(
+          { points: [], cached: false },
+          { status: 200, headers: { 'Cache-Control': 'private, no-store' } },
+        );
+      }
+    } else {
+      try {
+        currency = await priceHistoryRepo.resolveProductCurrency(productId);
+      } catch {
+        return NextResponse.json(
+          { error: 'currency_lookup_failed' },
+          { status: 503, headers: { 'Cache-Control': 'private, no-store' } },
+        );
+      }
+      if (!currency) {
+        return NextResponse.json(
+          { points: [], cached: false },
+          { status: 200, headers: { 'Cache-Control': 'private, no-store' } },
+        );
+      }
     }
   }
 

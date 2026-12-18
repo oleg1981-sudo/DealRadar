@@ -128,15 +128,19 @@ alter table public.deals enable row level security;
 -- emails the subscriber once the product's sale_price first drops below
 -- target_price, then flips `notified` (see notifyPriceDrops() in alerts.repo.ts).
 create table if not exists public.price_alerts (
-  id            uuid          primary key default gen_random_uuid(),
-  email         text          not null,
-  product_id    text          not null,
-  product_name  text          not null,
-  target_price  numeric(12,2) not null check (target_price >= 0),
-  currency      char(3)       not null,
-  notified      boolean       not null default false,
-  notified_at   timestamptz,
-  created_at    timestamptz   not null default now(),
+  id                  uuid          primary key default gen_random_uuid(),
+  email               text          not null,
+  product_id          text          not null,
+  product_name        text          not null,
+  target_price        numeric(12,2) not null check (target_price >= 0),
+  currency            char(3)       not null,
+  locale              text,
+  confirmed           boolean       not null default false,
+  confirmed_at        timestamptz,
+  delivery_claimed_at timestamptz,
+  notified            boolean       not null default false,
+  notified_at         timestamptz,
+  created_at          timestamptz   not null default now(),
   unique (email, product_id)
 );
 
@@ -257,7 +261,7 @@ begin
      or (OLD.currency is distinct from NEW.currency)
   then
     insert into public.price_history (product_id, day, sale_price, original_price, currency, recorded_at)
-    values (NEW.product_id, CURRENT_DATE, NEW.sale_price, NEW.original_price, NEW.currency, now())
+    values (NEW.product_id, (now() at time zone 'UTC')::date, NEW.sale_price, NEW.original_price, NEW.currency, now())
     on conflict (product_id, day) do update set
       sale_price = EXCLUDED.sale_price,
       original_price = EXCLUDED.original_price,
@@ -282,7 +286,7 @@ as $$
   with lows as (
     select product_id, currency, min(sale_price) as min_price
     from public.price_history
-    where day >= (current_date - interval '89 days')::date
+    where day >= ((now() at time zone 'UTC')::date - interval '89 days')::date
     group by product_id, currency
   )
   update public.deals d
@@ -298,6 +302,9 @@ as $$
   where d.product_id = l.product_id
     and d.historical_low_price is distinct from l.min_price;
 $$;
+
+revoke all on function public.update_historical_lows_batch() from public, anon, authenticated;
+grant execute on function public.update_historical_lows_batch() to service_role;
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- Remediation migration (2026-06-28) — idempotent; safe to re-run.
@@ -345,9 +352,17 @@ update public.deals
  where slug is null or slug = '';
 alter table public.deals alter column slug set not null;
 
--- [R-MAIL-4 / R-LOC-3] Remember the subscriber's locale so price-drop emails
--- and the unsubscribe page render in their language.
-alter table public.price_alerts add column if not exists locale text;
+-- [R-MAIL-4 / R-LOC-3] Subscriber locale, Double-Opt-In confirmation, and
+-- delivery-claim lease columns declared BEFORE retention RPCs and triggers so
+-- both fresh empty installs and upgrades from pre-DOI schemas succeed in one pass.
+alter table public.price_alerts
+  add column if not exists locale text,
+  add column if not exists confirmed boolean not null default false,
+  add column if not exists confirmed_at timestamptz,
+  add column if not exists delivery_claimed_at timestamptz;
+
+create index if not exists price_alerts_confirmed_pending_idx
+  on public.price_alerts (product_id) where notified = false and confirmed = true;
 
 -- [R-MON-4 / S1-transactions-table] Bring transactions to integrity spec.
 alter table public.transactions add column if not exists subid3      text;
@@ -399,6 +414,9 @@ begin
   return deleted;
 end;
 $$;
+
+revoke all on function public.purge_stale_price_alerts(int, int) from public, anon, authenticated;
+grant execute on function public.purge_stale_price_alerts(int, int) to service_role;
 -- Optional in-DB schedule (requires pg_cron):
 -- select cron.schedule('purge-stale-alerts', '0 5 * * *',
 --   $$select public.purge_stale_price_alerts(365, 30)$$);
@@ -423,6 +441,9 @@ begin
   return deleted;
 end;
 $$;
+
+revoke all on function public.purge_stale_travel_signups(int, int) from public, anon, authenticated;
+grant execute on function public.purge_stale_travel_signups(int, int) to service_role;
 
 -- ── Affiliate programme state machine (AWIN advertiser discovery) ───────────
 -- Written daily by .github/workflows/awin-programmes-sync.yml via
@@ -620,13 +641,6 @@ alter table public.transactions
   add column if not exists transaction_date timestamptz,
   add column if not exists validation_date timestamptz,
   add column if not exists sync_source text not null default 'postback';
-
-alter table public.price_alerts
-  add column if not exists confirmed boolean not null default false,
-  add column if not exists confirmed_at timestamptz;
-
-create index if not exists price_alerts_confirmed_pending_idx
-  on public.price_alerts (product_id) where notified = false and confirmed = true;
 
 -- Operational anonymous click ledger (zero PII, IPs, or cookies).
 create table if not exists public.outbound_clicks (
@@ -1059,7 +1073,7 @@ begin
   with doomed as (
     select ph.product_id, ph.day
     from public.price_history ph
-    where ph.day < (current_date - v_retain_days)
+    where ph.day < ((now() at time zone 'UTC')::date - v_retain_days)
       and not exists (
         select 1
         from public.deals d

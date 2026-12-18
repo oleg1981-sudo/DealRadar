@@ -177,17 +177,27 @@ function evaluateInvitation(inv, details = null) {
   const verifiedRatePct = pctValues.length > 0 ? Math.max(...pctValues) : null;
   const hasDetails = Boolean(details && typeof details === 'object' && verifiedRatePct !== null);
 
-  const desc = `${inv.description || ''} ${details?.programmeInfo?.description || ''}`.trim();
-  const resolvedCountry =
-    inv.country ||
-    (details?.programmeInfo?.primaryRegion?.countryCode
-      ? String(details.programmeInfo.primaryRegion.countryCode).trim().toUpperCase()
-      : null);
-  const resolvedCurrency =
-    inv.currency ||
-    (details?.programmeInfo?.currencyCode
-      ? String(details.programmeInfo.currencyCode).trim().toUpperCase()
-      : null);
+  const desc = `${inv.description || ''} ${details?.programmeInfo?.description || details?.description || ''}`.trim();
+  const rawDetailCountry =
+    details?.programmeInfo?.primaryRegion?.countryCode ??
+    details?.programmeInfo?.countryCode ??
+    details?.primaryRegion?.countryCode ??
+    details?.countryCode ??
+    null;
+  const detailCountry = rawDetailCountry ? String(rawDetailCountry).trim().toUpperCase() : null;
+  const rawDetailCurrency =
+    details?.programmeInfo?.currencyCode ??
+    details?.programmeInfo?.currency ??
+    details?.currencyCode ??
+    details?.currency ??
+    details?.kpi?.currency ??
+    null;
+  const detailCurrency = rawDetailCurrency ? String(rawDetailCurrency).trim().toUpperCase() : null;
+  const countryConflict = Boolean(inv.country && detailCountry && inv.country !== detailCountry);
+  const currencyConflict = Boolean(inv.currency && detailCurrency && inv.currency !== detailCurrency);
+  const metadataConflict = countryConflict || currencyConflict;
+  const resolvedCountry = detailCountry || inv.country || null;
+  const resolvedCurrency = detailCurrency || inv.currency || null;
 
   const aovRaw = details?.kpi?.averageOrderValue;
   const apprRaw = details?.kpi?.approvalPercentage;
@@ -208,6 +218,7 @@ function evaluateInvitation(inv, details = null) {
   const econ = estimateProgrammeEconomics(candidate);
   const economicOk = Boolean(
     hasDetails &&
+      !metadataConflict &&
       !blocked &&
       resolvedCountry &&
       SCORE.country[resolvedCountry] !== undefined &&
@@ -222,6 +233,7 @@ function evaluateInvitation(inv, details = null) {
     country: resolvedCountry,
     currency: resolvedCurrency,
     detailsVerified: hasDetails,
+    metadataConflict,
     blocked,
     score,
     verdict,
@@ -234,8 +246,10 @@ function evaluateInvitation(inv, details = null) {
 
 async function fetchPendingInvitations(token = TOKEN, fetchImpl = fetch) {
   const PAGE = 50;
+  const MAX_INVITATIONS = 500;
   const seen = new Map();
-  for (let offset = 0; offset < 500; offset += PAGE) {
+  let hitCap = false;
+  for (let offset = 0; offset < MAX_INVITATIONS; offset += PAGE) {
     const url =
       offset === 0
         ? `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers?partnershipStatus=INVITE_PENDING&limit=${PAGE}`
@@ -264,17 +278,25 @@ async function fetchPendingInvitations(token = TOKEN, fetchImpl = fetch) {
       }
     }
     if (list.length < PAGE || addedOnPage === 0) break;
+    if (offset + PAGE >= MAX_INVITATIONS) hitCap = true;
+  }
+  if (hitCap) {
+    console.warn(`[awin-sync] WARNING: INVITE_PENDING pagination reached ${MAX_INVITATIONS}-record cap — additional invitations may remain queued`);
   }
   return [...seen.values()];
 }
 
 async function fetchProgrammeDetails(advertiserId, token = TOKEN, fetchImpl = fetch) {
   const url = `${API}/publishers/${PUBLISHER_ID}/programmedetails?advertiserId=${encodeURIComponent(String(advertiserId))}`;
-  const res = await fetchImpl(url, {
-    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-  });
-  if (!res.ok) return { ok: false, status: res.status, data: null };
-  return { ok: true, status: res.status, data: await res.json() };
+  try {
+    const res = await fetchImpl(url, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    });
+    if (!res.ok) return { ok: false, status: res.status, data: null };
+    return { ok: true, status: res.status, data: await res.json() };
+  } catch {
+    return { ok: false, status: 0, data: null };
+  }
 }
 
 async function probeAcceptInvitationEndpoint(advertiserId, token = TOKEN, fetchImpl = fetch) {
@@ -295,6 +317,8 @@ async function verifyInvitations({ token = TOKEN, fetchImpl = fetch } = {}) {
   const shortlist = [];
   const blocked = [];
   const rejected = [];
+  const unavailable = [];
+  let hasUpstreamError = false;
   let endpointProbe = null;
 
   for (const inv of pending) {
@@ -303,20 +327,41 @@ async function verifyInvitations({ token = TOKEN, fetchImpl = fetch } = {}) {
       continue;
     }
     const detailsRes = await fetchProgrammeDetails(inv.id, token, fetchImpl);
-    const evaluated = evaluateInvitation(inv, detailsRes.ok ? detailsRes.data : null);
     if (!endpointProbe) {
       endpointProbe = await probeAcceptInvitationEndpoint(inv.id, token, fetchImpl);
     }
+    if (!detailsRes.ok || !detailsRes.data) {
+      const entry = {
+        id: inv.id,
+        name: inv.name,
+        country: inv.country,
+        reason: 'details_unavailable',
+        httpStatus: detailsRes.status,
+      };
+      unavailable.push(entry);
+      rejected.push(entry);
+      if (!detailsRes.status || detailsRes.status >= 500 || detailsRes.status === 401 || detailsRes.status === 403 || detailsRes.status === 429) {
+        hasUpstreamError = true;
+        if (IS_MAIN) process.exitCode = 1;
+      }
+      continue;
+    }
+    const evaluated = evaluateInvitation(inv, detailsRes.data);
     if (evaluated.blocked) {
       blocked.push({ id: inv.id, name: inv.name, country: inv.country, reason: 'blocked_terms' });
     } else if (!evaluated.economicOk) {
-      rejected.push({ ...evaluated, reason: 'economic_gate_failed' });
+      rejected.push({
+        ...evaluated,
+        reason: evaluated.metadataConflict ? 'metadata_conflict' : 'economic_gate_failed',
+      });
     } else {
       shortlist.push(evaluated);
     }
   }
 
-  console.log(`[awin-sync] --verify-invitations: ${pending.length} pending · ${shortlist.length} brand-safe shortlist · ${blocked.length} blocked · ${rejected.length} economic-skip`);
+  console.log(
+    `[awin-sync] --verify-invitations: ${pending.length} pending · ${shortlist.length} brand-safe shortlist · ${blocked.length} blocked · ${unavailable.length} unavailable · ${rejected.length - unavailable.length} economic-skip`,
+  );
   if (endpointProbe) {
     console.log(`[awin-sync] OPTIONS accept-invitation probe: status=${endpointProbe.status} allow="${endpointProbe.allow}" contentType="${endpointProbe.contentType}" body="${endpointProbe.bodySnippet}"`);
   }
@@ -326,7 +371,7 @@ async function verifyInvitations({ token = TOKEN, fetchImpl = fetch } = {}) {
   for (const item of blocked) {
     console.log(`  BLOCKED   #${item.id} ${item.name} (${item.reason})`);
   }
-  return { total: pending.length, shortlist, blocked, rejected, endpointProbe };
+  return { total: pending.length, shortlist, blocked, rejected, unavailable, hasUpstreamError, endpointProbe };
 }
 
 async function acceptInvitations({ token = TOKEN, approvedIds = parseAcceptIds(process.argv), dryRun = DRY, fetchImpl = fetch } = {}) {
@@ -372,8 +417,13 @@ async function acceptInvitations({ token = TOKEN, approvedIds = parseAcceptIds(p
       continue;
     }
     if (!evaluated.economicOk) {
-      results.push({ id, name: inv.name, status: 'rejected', reason: 'economic_gate_failed' });
-      console.warn(`[awin-sync] REJECT #${id} (${inv.name}): failed economic floor or missing terms`);
+      results.push({
+        id,
+        name: inv.name,
+        status: 'rejected',
+        reason: evaluated.metadataConflict ? 'metadata_conflict' : 'economic_gate_failed',
+      });
+      console.warn(`[awin-sync] REJECT #${id} (${inv.name}): failed economic floor, metadata conflict, or missing terms`);
       continue;
     }
     const url = `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers/${encodeURIComponent(String(id))}/accept-invitation`;
@@ -561,19 +611,28 @@ const FP_RE = /<!-- watchdog-fingerprint: (.*?) -->/;
 async function ghApi(method, path, body) {
   const gh = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPOSITORY;
   if (!gh || !repo) return null;
-  const res = await fetch(`https://api.github.com/repos/${repo}${path}`, {
-    method,
-    headers: { Authorization: `Bearer ${gh}`, Accept: 'application/vnd.github+json' },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (!res.ok) { console.warn(`[awin-sync] github ${method} ${path}: HTTP ${res.status}`); return null; }
-  return res.json();
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${gh}`, Accept: 'application/vnd.github+json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!res.ok) {
+      console.warn(`[awin-sync] github ${method} ${path}: HTTP ${res.status}`);
+      return { __ghError: true, status: res.status };
+    }
+    return res.json();
+  } catch (err) {
+    console.warn(`[awin-sync] github ${method} ${path} threw: ${redactSecrets(err?.message || err)}`);
+    return { __ghError: true, status: 0 };
+  }
 }
 
 /** Create/update/close the single coverage-alert issue. Deduped by red-set
  *  fingerprint: identical reds tomorrow → no writes, no notification noise. */
 async function syncAlertIssue(coverage) {
   const open = await ghApi('GET', `/issues?labels=${ALERT_LABEL}&state=open&per_page=1`);
+  if (open && open.__ghError) return;
   const existing = Array.isArray(open) && open[0] ? open[0] : null;
   const body = `${coverage.section}\n\n_Updated ${new Date().toISOString().slice(0, 16)}Z by the coverage watchdog._\n<!-- watchdog-fingerprint: ${coverage.fingerprint} -->`;
 
@@ -589,7 +648,7 @@ async function syncAlertIssue(coverage) {
     const created = await ghApi('POST', '/issues', {
       title: `🔴 AWIN coverage alerts (${coverage.reds})`, body, labels: [ALERT_LABEL],
     });
-    if (created) console.log(`[awin-sync] opened coverage alert issue #${created.number}`);
+    if (created && !created.__ghError) console.log(`[awin-sync] opened coverage alert issue #${created.number}`);
     return;
   }
   const prevFp = (existing.body || '').match(FP_RE)?.[1];
@@ -607,13 +666,14 @@ async function syncAlertIssue(coverage) {
 async function ensureAlertTestFresh() {
   const since = new Date(Date.now() - 30 * 86400e3).toISOString();
   const recent = await ghApi('GET', `/issues?labels=alert-test&state=all&since=${since}&per_page=5`);
+  if (recent && recent.__ghError) return;
   if (Array.isArray(recent) && recent.some((i) => Date.parse(i.created_at) > Date.now() - 30 * 86400e3)) return;
   const created = await ghApi('POST', '/issues', {
     title: `alert-test ${new Date().toISOString().slice(0, 10)}`,
     body: 'Automated alert-channel test fire [EC-12, docs/specs/pdp-full-content]. Auto-closed — no action needed.',
     labels: ['alert-test'],
   });
-  if (created) {
+  if (created && !created.__ghError) {
     await ghApi('PATCH', `/issues/${created.number}`, { state: 'closed' });
     console.log(`[awin-sync] alert-test fired: issue #${created.number} (created+closed)`);
   }
@@ -625,6 +685,10 @@ async function githubIssue(title, body) {
   const gh = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPOSITORY;
   if (!gh || !repo) { console.warn('[awin-sync] no GITHUB_TOKEN/REPOSITORY — digest printed only'); return; }
   const open = await ghApi('GET', '/issues?labels=awin-join-queue&state=open&per_page=1');
+  if (open && open.__ghError) {
+    console.warn('[awin-sync] skipping digest issue creation because open-issue check failed');
+    return;
+  }
   const existing = Array.isArray(open) && open[0] ? open[0] : null;
   if (existing) {
     await ghApi('PATCH', `/issues/${existing.number}`, { title, body });
@@ -632,7 +696,7 @@ async function githubIssue(title, body) {
     return;
   }
   const created = await ghApi('POST', '/issues', { title, body, labels: ['awin-join-queue'] });
-  console.log(`[awin-sync] digest issue: ${created ? `#${created.number}` : 'failed'}`);
+  console.log(`[awin-sync] digest issue: ${created && !created.__ghError ? `#${created.number}` : 'failed'}`);
 }
 
 async function runMain(argv = process.argv) {
@@ -752,8 +816,8 @@ async function runMain(argv = process.argv) {
           (a) =>
             `- **${a.name}** (#${a.id}, ${a.country || 'UNKNOWN'}) — review in [AWIN Invitations](https://ui.awin.com/awin/affiliate/${PUBLISHER_ID}/navigation/merchants)`,
         );
-    } catch {
-      // Optional v1 endpoint — ignore failures gracefully.
+    } catch (invErr) {
+      console.warn(`[awin-sync] pending-invitations digest lookup failed: ${redactSecrets(invErr?.message || invErr)}`);
     }
     const top = newRecommendations.sort((a, b) => b.policy_score - a.policy_score);
     const recLines = top

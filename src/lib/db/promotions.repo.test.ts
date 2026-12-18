@@ -5,6 +5,7 @@ vi.mock('server-only', () => ({}));
 const h = vi.hoisted(() => ({
   failRevoked: false,
   failListPage: false,
+  revokedRowsOverride: null as Record<string, unknown>[] | null,
 }));
 
 vi.mock('./supabase', () => ({
@@ -12,6 +13,7 @@ vi.mock('./supabase', () => ({
   supabase: () => {
     const makeBuilder = () => {
       let statusFilter = '';
+      let rangeSlice: [number, number] | null = null;
       const b: any = {
         select: () => b,
         eq: (col: string, val: string) => {
@@ -21,10 +23,20 @@ vi.mock('./supabase', () => ({
         in: () => b,
         order: () => b,
         limit: () => b,
-        range: () => b,
+        range: (from: number, to: number) => {
+          rangeSlice = [from, to];
+          return b;
+        },
         then: (resolve: (r: any) => void) => {
           if (statusFilter === 'revoked' && h.failRevoked) {
             resolve({ data: null, error: { message: 'db timeout on revocations' } });
+            return;
+          }
+          if (statusFilter === 'revoked' && h.revokedRowsOverride) {
+            const slice = rangeSlice
+              ? h.revokedRowsOverride.slice(rangeSlice[0], rangeSlice[1] + 1)
+              : h.revokedRowsOverride;
+            resolve({ data: slice, error: null });
             return;
           }
           if (!statusFilter && h.failListPage) {
@@ -32,22 +44,21 @@ vi.mock('./supabase', () => ({
             return;
           }
           if (statusFilter === 'active') {
-            resolve({
-              data: [
-                {
-                  promotion_id: 'act-1',
-                  advertiser_id: '19810',
-                  advertiser_name: 'SharkNinja DE',
-                  code: 'XMAS12',
-                  title: '12% Rabatt',
-                  discount_type: 'percentage',
-                  discount_value: 12,
-                  status: 'active',
-                  source: 'awin_api',
-                },
-              ],
-              error: null,
-            });
+            const activeRows = [
+              {
+                promotion_id: 'act-1',
+                advertiser_id: '19810',
+                advertiser_name: 'SharkNinja DE',
+                code: 'XMAS12',
+                title: '12% Rabatt',
+                discount_type: 'percentage',
+                discount_value: 12,
+                status: 'active',
+                source: 'awin_api',
+              },
+            ];
+            const slice = rangeSlice ? activeRows.slice(rangeSlice[0], rangeSlice[1] + 1) : activeRows;
+            resolve({ data: slice, error: null });
             return;
           }
           resolve({ data: [], error: null });
@@ -64,6 +75,7 @@ import { getPromotionsForMerchant, getAllActiveAndRevokedPromotions } from './pr
 beforeEach(() => {
   h.failRevoked = false;
   h.failListPage = false;
+  h.revokedRowsOverride = null;
 });
 
 describe('promotions.repo fail-closed revocation safety', () => {
@@ -83,5 +95,20 @@ describe('promotions.repo fail-closed revocation safety', () => {
     h.failListPage = true;
     const promos = await getAllActiveAndRevokedPromotions();
     expect(promos).toEqual([]);
+  });
+
+  it('pages past 4,500 revocations without dropping trailing revocation tombstones', async () => {
+    h.revokedRowsOverride = Array.from({ length: 4501 }, (_, i) => ({
+      promotion_id: `rev-${String(i).padStart(5, '0')}`,
+      advertiser_id: '19810',
+      advertiser_name: 'SharkNinja DE',
+      code: i === 4500 ? 'XMAS12' : `OLD${i}`,
+      title: 'Revoked',
+      status: 'revoked',
+      source: 'gmail_awin',
+    }));
+    const promos = await getPromotionsForMerchant('19810');
+    expect(promos).toHaveLength(4502);
+    expect(promos.some((p) => p.status === 'revoked' && p.code === 'XMAS12')).toBe(true);
   });
 });

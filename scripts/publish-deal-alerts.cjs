@@ -141,80 +141,238 @@ function formatAlertMessage({ deal, promo }, siteBase = 'https://dealradar.me') 
     .join('\n');
 }
 
-async function broadcastItem(item, channels, siteBase, fetchImpl = fetch) {
+function configuredDestinationKeys(channels) {
+  const keys = [];
+  if (channels?.tgToken && channels?.tgChat) keys.push('telegram');
+  if (channels?.discordUrl) keys.push('discord');
+  if (channels?.waToken && channels?.waPhoneId && Array.isArray(channels?.waRecipients)) {
+    for (const to of channels.waRecipients) keys.push(`whatsapp:${to}`);
+  }
+  if (channels?.distributionWebhookUrl) keys.push('webhook');
+  return keys;
+}
+
+async function broadcastItemDetailed(item, channels, siteBase, fetchImpl = fetch, alreadyDeliveredSet = new Set()) {
   const text = formatAlertMessage(item, siteBase);
   const slug = item.deal.slug || item.deal.product_id;
   const base = siteBase.replace(/\/+$/, '');
   const goUrl = `${base}/go/${encodeURIComponent(slug)}?c=alert`;
   const pdpUrl = `${base}/de/deal/${encodeURIComponent(slug)}`;
-  let deliveredCount = 0;
+  const skipSet = alreadyDeliveredSet instanceof Set ? alreadyDeliveredSet : new Set(alreadyDeliveredSet || []);
+  const succeeded = [];
+  const failed = [];
+  let attemptedCount = 0;
 
-  if (channels.tgToken && channels.tgChat) {
-    const res = await fetchImpl(`https://api.telegram.org/bot${channels.tgToken}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: channels.tgChat, text, disable_web_page_preview: false }),
-    });
-    if (res.ok) deliveredCount++;
-    else console.warn(`[publish-alerts] Telegram HTTP ${res.status}`);
-  }
-
-  if (channels.discordUrl) {
-    const res = await fetchImpl(channels.discordUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: text }),
-    });
-    if (res.ok) deliveredCount++;
-    else console.warn(`[publish-alerts] Discord HTTP ${res.status}`);
-  }
-
-  if (channels.waToken && channels.waPhoneId && channels.waRecipients.length > 0) {
-    for (const to of channels.waRecipients) {
-      const res = await fetchImpl(`https://graph.facebook.com/v21.0/${encodeURIComponent(channels.waPhoneId)}/messages`, {
+  if (channels.tgToken && channels.tgChat && !skipSet.has('telegram')) {
+    attemptedCount++;
+    try {
+      const res = await fetchImpl(`https://api.telegram.org/bot${channels.tgToken}/sendMessage`, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${channels.waToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          to,
-          type: 'text',
-          text: { preview_url: true, body: text },
-        }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: channels.tgChat, text, disable_web_page_preview: false }),
       });
-      if (res.ok) deliveredCount++;
-      else console.warn(`[publish-alerts] WhatsApp (${to.slice(-4)}) HTTP ${res.status}`);
+      if (res.ok) succeeded.push('telegram');
+      else {
+        failed.push('telegram');
+        console.warn(`[publish-alerts] Telegram HTTP ${res.status}`);
+      }
+    } catch (err) {
+      failed.push('telegram');
+      console.warn(`[publish-alerts] Telegram error: ${err?.message || err}`);
     }
   }
 
-  if (channels.distributionWebhookUrl) {
-    const res = await fetchImpl(channels.distributionWebhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        channel: 'dealradar-alert',
-        disclosure: ANTI_SPAM_POLICY.requireDisclosure,
-        productId: item.deal.product_id,
-        slug,
-        productName: item.deal.product_name,
-        shopName: item.deal.shop_name,
-        salePrice: Number(item.deal.sale_price),
-        currency: item.deal.currency || 'EUR',
-        discountPercent: Number(item.deal.discount_percent || 0),
-        voucherCode: item.promo?.code || null,
-        goUrl,
-        pdpUrl,
-        text,
-        publishedAt: new Date().toISOString(),
-      }),
-    });
-    if (res.ok) deliveredCount++;
-    else console.warn(`[publish-alerts] Distribution webhook HTTP ${res.status}`);
+  if (channels.discordUrl && !skipSet.has('discord')) {
+    attemptedCount++;
+    try {
+      const res = await fetchImpl(channels.discordUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: text }),
+      });
+      if (res.ok) succeeded.push('discord');
+      else {
+        failed.push('discord');
+        console.warn(`[publish-alerts] Discord HTTP ${res.status}`);
+      }
+    } catch (err) {
+      failed.push('discord');
+      console.warn(`[publish-alerts] Discord error: ${err?.message || err}`);
+    }
   }
 
-  return deliveredCount;
+  if (channels.waToken && channels.waPhoneId && Array.isArray(channels.waRecipients) && channels.waRecipients.length > 0) {
+    for (const to of channels.waRecipients) {
+      const destKey = `whatsapp:${to}`;
+      if (skipSet.has(destKey)) continue;
+      attemptedCount++;
+      try {
+        const res = await fetchImpl(`https://graph.facebook.com/v21.0/${encodeURIComponent(channels.waPhoneId)}/messages`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${channels.waToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            to,
+            type: 'text',
+            text: { preview_url: true, body: text },
+          }),
+        });
+        if (res.ok) succeeded.push(destKey);
+        else {
+          failed.push(destKey);
+          console.warn(`[publish-alerts] WhatsApp (${to.slice(-4)}) HTTP ${res.status}`);
+        }
+      } catch (err) {
+        failed.push(destKey);
+        console.warn(`[publish-alerts] WhatsApp (${to.slice(-4)}) error: ${err?.message || err}`);
+      }
+    }
+  }
+
+  if (channels.distributionWebhookUrl && !skipSet.has('webhook')) {
+    attemptedCount++;
+    try {
+      const res = await fetchImpl(channels.distributionWebhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channel: 'dealradar-alert',
+          disclosure: ANTI_SPAM_POLICY.requireDisclosure,
+          productId: item.deal.product_id,
+          slug,
+          productName: item.deal.product_name,
+          shopName: item.deal.shop_name,
+          salePrice: Number(item.deal.sale_price),
+          currency: item.deal.currency || 'EUR',
+          discountPercent: Number(item.deal.discount_percent || 0),
+          voucherCode: item.promo?.code || null,
+          goUrl,
+          pdpUrl,
+          text,
+          publishedAt: new Date().toISOString(),
+        }),
+      });
+      if (res.ok) succeeded.push('webhook');
+      else {
+        failed.push('webhook');
+        console.warn(`[publish-alerts] Distribution webhook HTTP ${res.status}`);
+      }
+    } catch (err) {
+      failed.push('webhook');
+      console.warn(`[publish-alerts] Distribution webhook error: ${err?.message || err}`);
+    }
+  }
+
+  return {
+    deliveredCount: succeeded.length,
+    attemptedCount,
+    succeeded,
+    failed,
+  };
+}
+
+async function broadcastItem(item, channels, siteBase, fetchImpl = fetch, alreadyDeliveredSet = new Set()) {
+  const res = await broadcastItemDetailed(item, channels, siteBase, fetchImpl, alreadyDeliveredSet);
+  return res.deliveredCount;
+}
+
+async function runBroadcastCycle({
+  deals,
+  promos,
+  prevMeta = null,
+  channels,
+  siteBase = 'https://dealradar.me',
+  now = new Date(),
+  fetchImpl = fetch,
+  persistProgressFn = async () => {},
+}) {
+  const activeDestKeys = configuredDestinationKeys(channels);
+  if (activeDestKeys.length === 0) {
+    return { chosenCount: 0, broadcasted: 0, partialCount: 0, totalAttempted: 0, totalDelivered: 0, meta: prevMeta || { ids: [], byChannel: {} } };
+  }
+
+  const prevIds = Array.isArray(prevMeta?.ids) ? prevMeta.ids.map(String) : [];
+  const rawByChannel = prevMeta?.byChannel && typeof prevMeta.byChannel === 'object' ? prevMeta.byChannel : {};
+  const byChannel = {};
+  for (const [pid, list] of Object.entries(rawByChannel)) {
+    if (Array.isArray(list)) byChannel[pid] = [...new Set(list.map(String))];
+  }
+
+  const fullyCompletedSet = new Set();
+  for (const pid of prevIds) {
+    const sentDests = byChannel[pid];
+    // Legacy entries with no per-channel map or entries that already reached every currently configured destination are complete.
+    if (!sentDests || activeDestKeys.every((k) => sentDests.includes(k))) {
+      fullyCompletedSet.add(pid);
+    }
+  }
+  for (const [pid, sentDests] of Object.entries(byChannel)) {
+    if (activeDestKeys.every((k) => sentDests.includes(k))) {
+      fullyCompletedSet.add(pid);
+    }
+  }
+
+  const promoByMerchant = filterActivePromotions(promos, now);
+  const chosen = selectPublishableDeals(deals, fullyCompletedSet, promoByMerchant, MAX_BROADCASTS_PER_RUN, now);
+  if (chosen.length === 0) {
+    return { chosenCount: 0, broadcasted: 0, partialCount: 0, totalAttempted: 0, totalDelivered: 0, meta: { ids: prevIds, byChannel } };
+  }
+
+  const completedOrdered = [...fullyCompletedSet];
+  let broadcasted = 0;
+  let partialCount = 0;
+  let totalAttempted = 0;
+  let totalDelivered = 0;
+
+  const buildSnapshotMeta = () => {
+    const trimmedIds = completedOrdered.slice(-200);
+    const keepKeys = new Set([...trimmedIds, ...Object.keys(byChannel).slice(-250)]);
+    const trimmedByChannel = {};
+    for (const k of keepKeys) {
+      if (byChannel[k]) trimmedByChannel[k] = byChannel[k];
+    }
+    return { ids: trimmedIds, byChannel: trimmedByChannel };
+  };
+
+  for (const item of chosen) {
+    const pid = String(item.deal.product_id);
+    const alreadyForPid = new Set(byChannel[pid] || []);
+    const detail = await broadcastItemDetailed(item, channels, siteBase, fetchImpl, alreadyForPid);
+    totalAttempted += detail.attemptedCount;
+    totalDelivered += detail.deliveredCount;
+
+    if (detail.succeeded.length > 0) {
+      const mergedDests = [...new Set([...alreadyForPid, ...detail.succeeded])];
+      byChannel[pid] = mergedDests;
+      if (activeDestKeys.every((k) => mergedDests.includes(k))) {
+        if (!fullyCompletedSet.has(pid)) {
+          fullyCompletedSet.add(pid);
+          completedOrdered.push(pid);
+        }
+        broadcasted++;
+      } else {
+        partialCount++;
+      }
+      // Checkpoint immediately after each item with >=1 successful channel send so a later crash never causes duplicate resends.
+      await persistProgressFn(buildSnapshotMeta(), completedOrdered.length);
+    }
+  }
+
+  if (totalAttempted > 0 && totalDelivered === 0) {
+    throw new Error(`All ${totalAttempted} configured broadcast delivery attempt(s) failed`);
+  }
+
+  return {
+    chosenCount: chosen.length,
+    broadcasted,
+    partialCount,
+    totalAttempted,
+    totalDelivered,
+    meta: buildSnapshotMeta(),
+  };
 }
 
 async function main() {
@@ -268,17 +426,7 @@ async function main() {
 
   const deals = await dealsRes.json();
   const sentJson = await sentRes.json();
-  const prevIds = Array.isArray(sentJson?.[0]?.meta?.ids) ? sentJson[0].meta.ids : [];
-  const sentSet = new Set(prevIds);
-
-  const now = new Date();
-  const promoByMerchant = filterActivePromotions(promos, now);
-
-  const chosen = selectPublishableDeals(deals, sentSet, promoByMerchant, MAX_BROADCASTS_PER_RUN, now);
-  if (chosen.length === 0) {
-    console.log('[publish-alerts] 0 new qualifying deals to broadcast.');
-    return;
-  }
+  const prevMeta = sentJson?.[0]?.meta && typeof sentJson[0].meta === 'object' ? sentJson[0].meta : { ids: [] };
 
   const channels = {
     tgToken,
@@ -290,34 +438,43 @@ async function main() {
     distributionWebhookUrl,
   };
 
-  let broadcasted = 0;
-  for (const item of chosen) {
-    const delivered = await broadcastItem(item, channels, siteBase);
-    if (delivered > 0) {
-      sentSet.add(item.deal.product_id);
-      broadcasted++;
-    }
-  }
-
-  if (broadcasted > 0) {
+  const persistProgressFn = async (metaSnapshot, completedCount) => {
     const saveRes = await fetch(`${supaUrl}/rest/v1/ops_metrics?on_conflict=key`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify([
         {
           key: 'published_alert_ids',
-          value: sentSet.size,
+          value: completedCount,
           recorded_at: new Date().toISOString(),
-          meta: { ids: [...sentSet].slice(-200) },
+          meta: metaSnapshot,
         },
       ]),
     });
     if (!saveRes.ok) {
       throw new Error(`Failed to persist published_alert_ids: HTTP ${saveRes.status} ${await saveRes.text()}`);
     }
+  };
+
+  const cycle = await runBroadcastCycle({
+    deals,
+    promos,
+    prevMeta,
+    channels,
+    siteBase,
+    now: new Date(),
+    fetchImpl: fetch,
+    persistProgressFn,
+  });
+
+  if (cycle.chosenCount === 0) {
+    console.log('[publish-alerts] 0 new qualifying deals to broadcast.');
+    return;
   }
 
-  console.log(`[publish-alerts] broadcasted ${broadcasted}/${chosen.length} qualifying high-EV deals.`);
+  console.log(
+    `[publish-alerts] broadcasted ${cycle.broadcasted}/${cycle.chosenCount} complete (${cycle.partialCount} partial retry-pending).`,
+  );
 }
 
 if (IS_MAIN) {
@@ -333,5 +490,8 @@ module.exports = {
   parseRecipientList,
   selectPublishableDeals,
   formatAlertMessage,
+  configuredDestinationKeys,
   broadcastItem,
+  broadcastItemDetailed,
+  runBroadcastCycle,
 };

@@ -416,4 +416,99 @@ describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
     );
     expect((await dmRes.json()).result.structuredContent.active_count).toBe(0);
   });
+
+  it('prioritizes exact merchant names over regional suffixes, blocks bare country/legal tokens, requires resolved deal on price history, and caps streamed bodies at 32KB', async () => {
+    h.allPromos = [
+      {
+        promotionId: 'exact-shop',
+        advertiserId: '1000',
+        advertiserName: 'Shop',
+        code: 'EXACT10',
+        title: '10% auf Shop',
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        status: 'active',
+      },
+      {
+        promotionId: 'regional-shop-de',
+        advertiserId: '2002',
+        advertiserName: 'Shop DE',
+        code: 'REGIONAL20',
+        title: '20% auf Shop DE',
+        discountType: 'percentage',
+        discountValue: 20,
+        minSpend: null,
+        status: 'active',
+      },
+      {
+        promotionId: 'acme-gmbh',
+        advertiserId: '3003',
+        advertiserName: 'Acme Hardware GmbH',
+        code: 'ACME15',
+        title: '15% auf Hardware',
+        discountType: 'percentage',
+        discountValue: 15,
+        minSpend: null,
+        status: 'active',
+      },
+    ];
+
+    const exactShopRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { merchant: 'Shop' } },
+      }),
+    );
+    const exactShopJson = (await exactShopRes.json()).result.structuredContent;
+    expect(exactShopJson.active_count).toBe(1);
+    expect(exactShopJson.active_promotions[0].promotionId).toBe('exact-shop');
+
+    h.deal = null;
+    for (const genericToken of ['de', 'DE', 'GmbH']) {
+      const genericRes = await POST(
+        rpcReq({
+          jsonrpc: '2.0',
+          id: 22,
+          method: 'tools/call',
+          params: { name: 'check_voucher', arguments: { merchant: genericToken } },
+        }),
+      );
+      expect((await genericRes.json()).result.structuredContent.active_count).toBe(0);
+    }
+
+    const unresolvedHistoryRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 23,
+        method: 'tools/call',
+        params: { name: 'compare_observed_prices', arguments: { product_id: 'unknown:pid:1' } },
+      }),
+    );
+    expect((await unresolvedHistoryRes.json()).result.structuredContent).toEqual({
+      found: false,
+      points: [],
+    });
+
+    const enc = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(enc.encode('{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"pad":"'));
+        controller.enqueue(enc.encode('a'.repeat(35_000)));
+        controller.enqueue(enc.encode('"}}'));
+        controller.close();
+      },
+    });
+    const streamedReq = new NextRequest('https://dealradar.me/api/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: stream,
+      // @ts-expect-error Node fetch duplex option required for ReadableStream request bodies
+      duplex: 'half',
+    });
+    const streamedRes = await POST(streamedReq);
+    expect(streamedRes.status).toBe(413);
+  });
 });

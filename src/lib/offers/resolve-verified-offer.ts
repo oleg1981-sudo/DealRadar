@@ -47,7 +47,7 @@ const MULTI_BUY_BUNDLE_RE =
 // Conditional new-customer / first-order codes cannot honestly reduce headline
 // effective prices for all visitors or unlock 0%-discount allowlist listings.
 const NEW_CUSTOMER_ONLY_RE =
-  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|welcome\s+(?:order|offer|code|discount|voucher)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*)/i;
+  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|first[-\s]+time\s+(?:buyers?|customers?|shoppers?)\b|welcome[-\s]+(?:order|offer|code|discount|voucher|gutschein\w*|rabatt\w*|bonus\w*)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|begr(?:[üu]|ue)(?:ß|ss)ungs[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|newsletter[-\s]*(?:anmeldung|registrierung|abo\w*|gutschein\w*|rabatt\w*))/i;
 
 const GENERIC_TARGET_RE =
   /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|ihre\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
@@ -136,7 +136,9 @@ function evaluateExclusionClause(deal: NormalizedDeal, canonDealHaystack: string
 
   if (/^-\s+\S/.test(clause)) return true;
 
-  const capMatch = clause.match(/\b([üu]ber|ab|over|above|from)\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i);
+  const capMatch = clause.match(
+    /(?:^|[^a-z0-9äöüß])([üu]ber|ueber|ab|over|above|from)\b\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i,
+  );
   if (capMatch) {
     const op = capMatch[1].toLowerCase();
     const cap = Number(capMatch[2].replace(/,-$/, '').replace(',', '.'));
@@ -304,12 +306,57 @@ export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: Merchan
   return matchesTargetPhrase(targetMatch[1], deal, canonDealHaystack, dealCompact);
 }
 
+function parseCapAmountEur(raw: string): number {
+  let s = raw.trim().replace(/,-$/, '');
+  if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(s)) {
+    s = s.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(s)) {
+    s = s.replace(/,/g, '');
+  } else {
+    s = s.replace(',', '.');
+  }
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? n : NaN;
+}
+
+export function extractMaxSavingsCapEur(
+  promo: Pick<MerchantPromotion, 'title' | 'description' | 'terms'>,
+): number | null {
+  const hay = `${promo.title || ''} ${promo.description || ''} ${promo.terms || ''}`;
+  if (!hay.trim()) return null;
+  const amt = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,5}(?:[.,]\\d{1,2})?)(?:,-)?';
+  const cur = '(?:€|EUR\\b|Euro\\b)';
+  const patterns = [
+    new RegExp(
+      `(?:\\b(?:bis\\s+zu\\s+)?(?:maximal|max\\.?)\\s*(?:rabatt(?:\\s+von)?\\s*|ersparnis(?:\\s+von)?\\s*)?|\\b(?:maximaler?\\s+(?:rabatt|nachlass|abzug|ersparnis)(?:\\s+von)?|h(?:[öo]|oe)chstrabatt(?:\\s+von)?|max(?:imum)?\\s+(?:discount|savings?)(?:\\s+of)?|capped\\s+at)\\s*:?\\s*)${amt}\\s*${cur}`,
+      'gi',
+    ),
+    new RegExp(
+      `${amt}\\s*${cur}\\s*(?:maximal(?:er)?\\s*(?:rabatt|ersparnis|abzug)?|max\\.?\\s*(?:rabatt|ersparnis|discount)|h(?:[öo]|oe)chstrabatt)\\b`,
+      'gi',
+    ),
+  ];
+  const caps: number[] = [];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(hay)) !== null) {
+      const val = parseCapAmountEur(m[1]);
+      if (Number.isFinite(val) && val > 0) caps.push(val);
+    }
+  }
+  return caps.length > 0 ? Math.min(...caps) : null;
+}
+
 export function computeVoucherSavings(salePrice: number, promo: MerchantPromotion): number {
   if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
   if (promo.minSpend != null && salePrice < promo.minSpend) return 0;
   if (promo.discountType === 'percentage') {
     if (promo.discountValue > 70) return 0;
-    return Number((salePrice * (promo.discountValue / 100)).toFixed(2));
+    const rawSavings = salePrice * (promo.discountValue / 100);
+    const maxCap = extractMaxSavingsCapEur(promo);
+    const clamped = maxCap != null ? Math.min(rawSavings, maxCap) : rawSavings;
+    if (clamped >= salePrice) return 0;
+    return Number(clamped.toFixed(2));
   }
   if (promo.discountType === 'fixed') {
     if (promo.discountValue >= salePrice) return 0;

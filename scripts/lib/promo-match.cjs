@@ -24,7 +24,7 @@ const MULTI_BUY_BUNDLE_RE =
   /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st(?:[üu]|ue)ck))\b/i;
 
 const NEW_CUSTOMER_ONLY_RE =
-  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|welcome\s+(?:order|offer|code|discount|voucher)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*)/i;
+  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|first[-\s]+time\s+(?:buyers?|customers?|shoppers?)\b|welcome[-\s]+(?:order|offer|code|discount|voucher|gutschein\w*|rabatt\w*|bonus\w*)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|begr(?:[üu]|ue)(?:ß|ss)ungs[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|newsletter[-\s]*(?:anmeldung|registrierung|abo\w*|gutschein\w*|rabatt\w*))/i;
 
 const GENERIC_TARGET_RE =
   /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|ihre\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
@@ -158,7 +158,9 @@ function evaluateExclusionClause(deal, canonDealHaystack, rawClause) {
 
   if (/^-\s+\S/.test(clause)) return true;
 
-  const capMatch = clause.match(/\b([üu]ber|ab|over|above|from)\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i);
+  const capMatch = clause.match(
+    /(?:^|[^a-z0-9äöüß])([üu]ber|ueber|ab|over|above|from)\b\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i,
+  );
   if (capMatch) {
     const op = capMatch[1].toLowerCase();
     const cap = Number(capMatch[2].replace(/,-$/, '').replace(',', '.'));
@@ -318,13 +320,57 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   return matchesTargetPhrase(targetMatch[1], deal, canonDealHaystack, dealCompact);
 }
 
+function parseCapAmountEur(raw) {
+  let s = String(raw || '').trim().replace(/,-$/, '');
+  if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(s)) {
+    s = s.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(s)) {
+    s = s.replace(/,/g, '');
+  } else {
+    s = s.replace(',', '.');
+  }
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? n : NaN;
+}
+
+function extractMaxSavingsCapEur(rawPromo) {
+  const promo = rawPromo && rawPromo.title !== undefined ? rawPromo : normalizePromo(rawPromo);
+  const hay = `${promo.title || ''} ${promo.description || ''} ${promo.terms || ''}`;
+  if (!hay.trim()) return null;
+  const amt = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,5}(?:[.,]\\d{1,2})?)(?:,-)?';
+  const cur = '(?:€|EUR\\b|Euro\\b)';
+  const patterns = [
+    new RegExp(
+      `(?:\\b(?:bis\\s+zu\\s+)?(?:maximal|max\\.?)\\s*(?:rabatt(?:\\s+von)?\\s*|ersparnis(?:\\s+von)?\\s*)?|\\b(?:maximaler?\\s+(?:rabatt|nachlass|abzug|ersparnis)(?:\\s+von)?|h(?:[öo]|oe)chstrabatt(?:\\s+von)?|max(?:imum)?\\s+(?:discount|savings?)(?:\\s+of)?|capped\\s+at)\\s*:?\\s*)${amt}\\s*${cur}`,
+      'gi',
+    ),
+    new RegExp(
+      `${amt}\\s*${cur}\\s*(?:maximal(?:er)?\\s*(?:rabatt|ersparnis|abzug)?|max\\.?\\s*(?:rabatt|ersparnis|discount)|h(?:[öo]|oe)chstrabatt)\\b`,
+      'gi',
+    ),
+  ];
+  const caps = [];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(hay)) !== null) {
+      const val = parseCapAmountEur(m[1]);
+      if (Number.isFinite(val) && val > 0) caps.push(val);
+    }
+  }
+  return caps.length > 0 ? Math.min(...caps) : null;
+}
+
 function computeVoucherSavings(salePrice, rawPromo) {
   const promo = rawPromo && rawPromo.discountType !== undefined ? rawPromo : normalizePromo(rawPromo);
   if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
   if (promo.minSpend != null && salePrice < promo.minSpend) return 0;
   if (promo.discountType === 'percentage') {
     if (promo.discountValue > 70) return 0;
-    return Number((salePrice * (promo.discountValue / 100)).toFixed(2));
+    const rawSavings = salePrice * (promo.discountValue / 100);
+    const maxCap = extractMaxSavingsCapEur(promo);
+    const clamped = maxCap != null ? Math.min(rawSavings, maxCap) : rawSavings;
+    if (clamped >= salePrice) return 0;
+    return Number(clamped.toFixed(2));
   }
   if (promo.discountType === 'fixed') {
     if (promo.discountValue >= salePrice) return 0;
@@ -443,17 +489,19 @@ async function fetchPaged(baseUrl, headers, pathAndQuery, fetchFn = fetch) {
   return out;
 }
 
-async function patchVisibilityBatch(baseUrl, headers, ids, hidden, nowIso, fetchFn = fetch) {
+async function patchVisibilityBatch(baseUrl, headers, ids, hidden, _nowIso, fetchFn = fetch) {
   const safeIds = ids.filter((id) => /^[\w:.-]+$/.test(id));
   for (let i = 0; i < safeIds.length; i += 80) {
     const chunk = safeIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
     const outcomeGuard = hidden
       ? '&discount_percent=eq.0'
       : '&or=(last_verify_outcome.is.null,last_verify_outcome.in.(ok-live,no-discount))';
+    // Deliberately omit `last_updated`: `last_updated` is the feed-seen / live-verified heartbeat that
+    // ingest's 3-day stale-hide relies on; toggling visibility on a voucher change must not mask dead items.
     const res = await fetchFn(`${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})${outcomeGuard}`, {
       method: 'PATCH',
       headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-      body: JSON.stringify({ hidden, last_updated: nowIso }),
+      body: JSON.stringify({ hidden }),
     });
     if (!res.ok) throw new Error(`promo-match PATCH hidden=${hidden} failed: HTTP ${res.status} ${await res.text()}`);
   }
@@ -469,7 +517,7 @@ async function fetchStaleFeedAdvertiserIds(baseUrl, headers, fetchFn = fetch, no
     if (!meta || typeof meta !== 'object') return null;
     if (!Array.isArray(meta.advertiserIds) && !Array.isArray(meta.feeds)) return null;
     const recMs = row.recorded_at ? Date.parse(row.recorded_at) : (meta.ranAt ? Date.parse(meta.ranAt) : NaN);
-    if (!Number.isFinite(recMs) || recMs < nowMs - STALE_METRICS_MAX_AGE_MS) return null;
+    if (!Number.isFinite(recMs) || recMs < nowMs - STALE_METRICS_MAX_AGE_MS || recMs > nowMs + 300_000) return null;
     const ids = new Set();
     for (const id of meta.advertiserIds || []) ids.add(String(id));
     for (const f of meta.feeds || []) {
@@ -558,6 +606,7 @@ module.exports = {
   STALE_VERIFY_WINDOW_MS,
   extractAdvertiserId,
   extractExplicitSkuTokens,
+  extractMaxSavingsCapEur,
   isPromotionApplicableToDeal,
   computeVoucherSavings,
   filterActivePromotions,

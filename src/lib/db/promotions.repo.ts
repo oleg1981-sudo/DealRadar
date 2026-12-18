@@ -44,6 +44,7 @@ function fromPromoRow(r: Record<string, unknown>): MerchantPromotion {
 }
 
 const REST_PAGE = 900;
+const MAX_PROMOTION_ROWS = 50_000;
 
 async function backfillAdvertiserNames(promos: MerchantPromotion[]): Promise<MerchantPromotion[]> {
   if (promos.length === 0) return promos;
@@ -87,13 +88,12 @@ async function backfillAdvertiserNames(promos: MerchantPromotion[]): Promise<Mer
 
 async function fetchPagedMerchantStatus(idStr: string, status: 'active' | 'revoked'): Promise<Record<string, unknown>[] | null> {
   const out: Record<string, unknown>[] = [];
-  for (let offset = 0; offset < 4500; offset += REST_PAGE) {
+  for (let offset = 0; ; offset += REST_PAGE) {
     let q = supabase()
       .from('merchant_promotions')
       .select('*')
       .eq('advertiser_id', idStr)
       .eq('status', status)
-      .order('updated_at', { ascending: false })
       .order('promotion_id', { ascending: true });
     const hasRange = typeof (q as { range?: unknown }).range === 'function';
     q = hasRange ? q.range(offset, offset + REST_PAGE - 1) : q.limit(REST_PAGE);
@@ -105,6 +105,12 @@ async function fetchPagedMerchantStatus(idStr: string, status: 'active' | 'revok
     const page = (data ?? []) as Record<string, unknown>[];
     out.push(...page);
     if (!hasRange || page.length < REST_PAGE) break;
+    if (out.length >= MAX_PROMOTION_ROWS) {
+      console.warn(
+        `[promotions.repo] merchant ${status} query reached ${MAX_PROMOTION_ROWS}-row safety ceiling; failing closed`,
+      );
+      return null;
+    }
   }
   return out;
 }
@@ -133,12 +139,11 @@ export async function getAllActiveAndRevokedPromotions(): Promise<MerchantPromot
   if (!supabaseConfigured()) return [];
   try {
     const all: MerchantPromotion[] = [];
-    for (let offset = 0; offset < 9000; offset += REST_PAGE) {
+    for (let offset = 0; ; offset += REST_PAGE) {
       const { data, error } = await supabase()
         .from('merchant_promotions')
         .select('*')
         .in('status', ['active', 'revoked'])
-        .order('updated_at', { ascending: false })
         .order('promotion_id', { ascending: true })
         .range(offset, offset + REST_PAGE - 1);
       if (error) {
@@ -148,6 +153,12 @@ export async function getAllActiveAndRevokedPromotions(): Promise<MerchantPromot
       const rows = (data ?? []).map((r) => fromPromoRow(r as Record<string, unknown>));
       all.push(...rows);
       if (rows.length < REST_PAGE) break;
+      if (all.length >= MAX_PROMOTION_ROWS) {
+        console.warn(
+          `[promotions.repo] global promotions query reached ${MAX_PROMOTION_ROWS}-row safety ceiling; failing closed`,
+        );
+        return [];
+      }
     }
     return backfillAdvertiserNames(all);
   } catch (err) {

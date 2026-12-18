@@ -29,16 +29,18 @@ export async function GET(req: NextRequest, { params }: { params: { slug: string
       minTransition = item.nextTransitionSeconds;
     }
   }
+  const hasPopulatedDeal = items.some((i) => i.deal !== null);
+  const hadSlotError = items.some((i) => i.hadError);
   const rawTtl = minTransition !== null ? Math.min(minTtl, minTransition) : minTtl;
   const headers: Record<string, string> = {
     'X-Robots-Tag': 'noindex, nofollow',
   };
-  if (rawTtl <= 0) {
+  if (hadSlotError || !hasPopulatedDeal || rawTtl <= 0) {
     headers['Cache-Control'] = 'private, no-store';
     headers['CDN-Cache-Control'] = 'no-store';
   } else {
     const ttl = Math.min(1800, rawTtl);
-    const swr = minTransition !== null ? Math.max(0, Math.min(3600, minTransition - ttl)) : Math.min(ttl, 3600);
+    const swr = minTransition !== null ? Math.max(0, Math.min(600, minTransition - ttl)) : Math.min(ttl, 600);
     headers['Cache-Control'] = `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`;
   }
 

@@ -140,14 +140,45 @@ function rpcErr(
 
 const MAX_MCP_BODY_BYTES = 32_768;
 const MAX_ARG_LEN = 200;
+const BARE_GEO_OR_LEGAL_TOKEN_RE = /^(?:de|at|ch|eu|uk|us|gb|fr|nl|be|it|es|pl|se|dk|no|fi|cz|hu|ro|gmbh|ag|kg|inc|ltd|llc)$/i;
 
 function matchesMerchantNameWord(candidate: string | null | undefined, needleRaw: string): boolean {
   const hay = (candidate || '').trim().toLowerCase();
   const needle = needleRaw.trim().toLowerCase();
   if (!hay || !needle) return false;
   if (hay === needle) return true;
+  // Never match bare country suffixes ("DE", "AT") or legal suffixes ("GmbH") as generic word tokens across unrelated shops.
+  if (BARE_GEO_OR_LEGAL_TOKEN_RE.test(needle)) return false;
   const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?:^|[^a-z0-9äöüß])${esc}(?:$|[^a-z0-9äöüß])`, 'i').test(hay);
+}
+
+async function readBoundedUtf8Body(req: NextRequest, maxBytes: number): Promise<{ ok: true; text: string } | { ok: false }> {
+  if (!req.body) {
+    const text = await req.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) return { ok: false };
+    return { ok: true, text };
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { ok: true, text: Buffer.concat(chunks).toString('utf8') };
 }
 
 async function runTool(name: string, args: Record<string, unknown>) {
@@ -213,22 +244,23 @@ async function runTool(name: string, args: Record<string, unknown>) {
     if (!deal && rawPid && typeof getDealByProductId === 'function') {
       deal = await getDealByProductId(rawPid).catch(() => null);
     }
-    const pid = deal?.productId || rawPid;
-    if (!pid) return { found: false, points: [] };
-    const history = await queryPriceHistory(pid, 90, deal?.currency).catch(() => []);
-    if (!deal && history.length === 0) return { found: false, points: [] };
-    const offer = deal ? resolveVerifiedOffer({ deal, history, promotions: [], baseUrl: base }) : null;
+    // Require a resolved deal so history is strictly scoped to its canonical currency.
+    if (!deal) return { found: false, points: [] };
+    const pid = deal.productId;
+    const history = await queryPriceHistory(pid, 90, deal.currency).catch(() => []);
+    const offer = resolveVerifiedOffer({ deal, history, promotions: [], baseUrl: base });
     const prices = history.map((h) => h.salePrice);
     return {
       found: true,
       product_id: pid,
-      slug: deal?.slug ?? (slug || null),
+      slug: deal.slug ?? (slug || null),
+      currency: deal.currency,
       observed_days: new Set(history.map((h) => h.day)).size,
       min_observed: prices.length ? Math.min(...prices) : null,
       max_observed: prices.length ? Math.max(...prices) : null,
-      is_verified_historical_low: offer?.isVerifiedHistoricalLow ?? false,
+      is_verified_historical_low: offer.isVerifiedHistoricalLow,
       points: history.slice(-30),
-      go_url: deal && !deal.hidden ? (offer?.goUrl('mcp') ?? null) : null,
+      go_url: !deal.hidden ? offer.goUrl('mcp') : null,
       disclosure: DISCLOSURE,
     };
   }
@@ -274,35 +306,42 @@ async function runTool(name: string, args: Record<string, unknown>) {
       ? await getPromotionsForMerchant(advertiserId).catch(() => [])
       : await getAllActiveAndRevokedPromotions().catch(() => []);
     if (!advertiserId && merchantArg) {
+      const needleLower = merchantArg.toLowerCase();
       const exactAdvIds = new Set(
         promos
-          .filter((p) => (p.advertiserName || '').trim().toLowerCase() === merchantArg.toLowerCase())
+          .filter((p) => (p.advertiserName || '').trim().toLowerCase() === needleLower)
           .map((p) => p.advertiserId)
           .filter(Boolean),
       );
-      const matchedAdvIds =
-        exactAdvIds.size > 0
-          ? exactAdvIds
-          : new Set(
-              promos
-                .filter((p) => matchesMerchantNameWord(p.advertiserName, merchantArg))
-                .map((p) => p.advertiserId)
-                .filter(Boolean),
-            );
-      if (matchedAdvIds.size === 0) {
-        const shopDeals = await queryDeals({ country: 'DE', q: merchantArg, limit: 10 }).catch(() => []);
-        for (const d of shopDeals) {
-          if (matchesMerchantNameWord(d.shopName, merchantArg)) {
-            const aid = d.merchantId || extractAdvertiserId(d);
-            if (aid) matchedAdvIds.add(aid);
+      if (exactAdvIds.size > 0) {
+        // Strict exact priority: do NOT re-admit partial/word matches (e.g. "Shop DE" or "Dell Outlet") when exact "Shop" / "Dell" matched.
+        promos = promos.filter(
+          (p) =>
+            (p.advertiserId && exactAdvIds.has(p.advertiserId)) ||
+            (!p.advertiserId && (p.advertiserName || '').trim().toLowerCase() === needleLower),
+        );
+      } else {
+        const matchedAdvIds = new Set(
+          promos
+            .filter((p) => matchesMerchantNameWord(p.advertiserName, merchantArg))
+            .map((p) => p.advertiserId)
+            .filter(Boolean),
+        );
+        if (matchedAdvIds.size === 0 && !BARE_GEO_OR_LEGAL_TOKEN_RE.test(merchantArg)) {
+          const shopDeals = await queryDeals({ country: 'DE', q: merchantArg, limit: 10 }).catch(() => []);
+          for (const d of shopDeals) {
+            if (matchesMerchantNameWord(d.shopName, merchantArg)) {
+              const aid = d.merchantId || extractAdvertiserId(d);
+              if (aid) matchedAdvIds.add(aid);
+            }
           }
         }
+        promos = promos.filter(
+          (p) =>
+            (p.advertiserId && matchedAdvIds.has(p.advertiserId)) ||
+            (!p.advertiserId && matchesMerchantNameWord(p.advertiserName, merchantArg)),
+        );
       }
-      promos = promos.filter(
-        (p) =>
-          (p.advertiserId && matchedAdvIds.has(p.advertiserId)) ||
-          matchesMerchantNameWord(p.advertiserName, merchantArg),
-      );
     }
     const nowMs = Date.now();
     const revoked = promos.filter((p) => p.status === 'revoked');
@@ -326,9 +365,16 @@ async function runTool(name: string, args: Record<string, unknown>) {
                 computeVoucherSavings(deal.salePrice, p) > 0 &&
                 isPromotionApplicableToDeal(deal, p))),
         );
+    const resolvedMerchantLabel =
+      deal?.shopName ||
+      active[0]?.advertiserName ||
+      promos.find((p) => p.advertiserName)?.advertiserName ||
+      merchantArg ||
+      advertiserId ||
+      null;
     return {
       found: true,
-      merchant: merchantArg || deal?.shopName || advertiserId || null,
+      merchant: resolvedMerchantLabel,
       active_count: active.length,
       active_promotions: active.slice(0, 15),
       revoked_promotions: revoked.slice(0, 10),
@@ -436,11 +482,11 @@ export async function POST(req: NextRequest) {
 
   let parsedBody: unknown;
   try {
-    const rawBody = await req.text();
-    if (Buffer.byteLength(rawBody, 'utf8') > MAX_MCP_BODY_BYTES) {
+    const bounded = await readBoundedUtf8Body(req, MAX_MCP_BODY_BYTES);
+    if (!bounded.ok) {
       return rpcErr(null, -32600, 'Payload too large', 413, undefined, origin);
     }
-    parsedBody = JSON.parse(rawBody);
+    parsedBody = JSON.parse(bounded.text);
   } catch {
     return rpcErr(null, -32700, 'Parse error', 400, undefined, origin);
   }

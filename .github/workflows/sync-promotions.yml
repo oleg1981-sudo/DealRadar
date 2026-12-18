@@ -15,7 +15,7 @@ on:
         default: ''
 
 concurrency:
-  group: awin-data-plane
+  group: sync-promotions
   cancel-in-progress: false
 
 permissions:

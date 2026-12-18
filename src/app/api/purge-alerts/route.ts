@@ -14,6 +14,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { purgeStaleAlerts } from '@/lib/db/alerts.repo';
+import { supabaseConfigured } from '@/lib/db/supabase';
 import { purgeStaleTravelSignups } from '@/lib/db/travel-signups.repo';
 import { timingSafeEqualStr } from '@/lib/utils/crypto';
 
@@ -24,6 +25,13 @@ export async function POST(req: NextRequest) {
   const auth = req.headers.get('authorization');
   if (!secret || !auth || !timingSafeEqualStr(auth, `Bearer ${secret}`)) {
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
+  }
+
+  if (process.env.NODE_ENV === 'production' && !supabaseConfigured()) {
+    return NextResponse.json(
+      { ok: false, error: 'database_unconfigured' },
+      { status: 503, headers: { 'Cache-Control': 'private, no-store' } },
+    );
   }
 
   let retentionDays = 365;

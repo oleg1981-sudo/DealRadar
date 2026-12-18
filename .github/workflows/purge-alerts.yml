@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: awin-data-plane
+  group: purge-alerts
   cancel-in-progress: false
 
 permissions:

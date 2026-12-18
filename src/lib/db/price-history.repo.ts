@@ -24,16 +24,40 @@ function cutoffDayIso(days: number): string {
   return new Date(Date.now() - (safeDays - 1) * 86_400_000).toISOString().slice(0, 10);
 }
 
+export type ProductCurrencyResolution =
+  | { status: 'found'; currency: string }
+  | { status: 'not_found' }
+  | { status: 'unconfigured' }
+  | { status: 'error'; message: string };
+
+/** Resolve canonical currency state distinguishing missing products from database lookup errors. */
+export async function resolveProductCurrencyState(productId: string): Promise<ProductCurrencyResolution> {
+  if (!productId) return { status: 'not_found' };
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      return { status: 'error', message: 'Supabase is required in production' };
+    }
+    return { status: 'unconfigured' };
+  }
+  try {
+    const { data, error } = await supabase()
+      .from('deals')
+      .select('currency')
+      .eq('product_id', productId)
+      .maybeSingle();
+    if (error) return { status: 'error', message: error.message };
+    const cur = typeof data?.currency === 'string' ? data.currency.trim().toUpperCase() : '';
+    if (!/^[A-Z]{3}$/.test(cur)) return { status: 'not_found' };
+    return { status: 'found', currency: cur };
+  } catch (err) {
+    return { status: 'error', message: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /** Resolve the canonical currency of a deal by product_id (undefined when unconfigured or absent). */
 export async function resolveProductCurrency(productId: string): Promise<string | undefined> {
-  if (!supabaseConfigured() || !productId) return undefined;
-  const { data, error } = await supabase()
-    .from('deals')
-    .select('currency')
-    .eq('product_id', productId)
-    .maybeSingle();
-  if (error || !data?.currency) return undefined;
-  return String(data.currency).trim().toUpperCase() || undefined;
+  const res = await resolveProductCurrencyState(productId);
+  return res.status === 'found' ? res.currency : undefined;
 }
 
 /** Recorded daily prices for one product, oldest → newest, within the last `days` calendar days. */

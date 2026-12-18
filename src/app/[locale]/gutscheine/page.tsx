@@ -1,7 +1,8 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
-import { getAllActiveAndRevokedPromotions } from '@/lib/db/promotions.repo';
+import { getAllActiveAndRevokedPromotions, type MerchantPromotion } from '@/lib/db/promotions.repo';
+import { partitionMerchantVoucherPromotions } from '@/lib/offers/voucher-hub';
 import { slugify } from '@/lib/utils/slug';
 import { siteUrl } from '@/lib/utils/site-url';
 
@@ -26,25 +27,46 @@ export default async function VouchersDirectoryPage({ params }: Props) {
   const promos = await getAllActiveAndRevokedPromotions();
   const nowMs = Date.now();
 
+  const groupedPromos = new Map<string, { slug: string; name: string; rows: MerchantPromotion[] }>();
+  for (const p of promos) {
+    const key = p.advertiserId || slugify(p.advertiserName || 'merchant');
+    const existing = groupedPromos.get(key);
+    const name = p.advertiserName || existing?.name || t('merchantFallback', { id: p.advertiserId });
+    const slug = slugify(name);
+    if (existing) {
+      if (!existing.name && p.advertiserName) {
+        existing.name = p.advertiserName;
+        existing.slug = slugify(p.advertiserName);
+      }
+      existing.rows.push(p);
+    } else {
+      groupedPromos.set(key, { slug, name, rows: [p] });
+    }
+  }
+
   const byMerchant = new Map<
     string,
     { slug: string; name: string; activeCount: number; revokedCount: number; bestTitle: string }
   >();
 
-  for (const p of promos) {
-    const name = p.advertiserName || t('merchantFallback', { id: p.advertiserId });
-    const slug = slugify(name);
-    const existing = byMerchant.get(slug) ?? {
-      slug,
-      name,
-      activeCount: 0,
-      revokedCount: 0,
-      bestTitle: p.title,
-    };
-    const isExpired = p.endsAt ? Date.parse(p.endsAt) < nowMs : false;
-    if (p.status === 'active' && !isExpired) existing.activeCount++;
-    if (p.status === 'revoked') existing.revokedCount++;
-    byMerchant.set(slug, existing);
+  for (const group of groupedPromos.values()) {
+    const { active, revoked } = partitionMerchantVoucherPromotions(group.rows, nowMs);
+    if (active.length === 0 && revoked.length === 0) continue;
+    const bestTitle = active[0]?.title ?? revoked[0]?.title ?? group.name;
+    const prev = byMerchant.get(group.slug);
+    if (prev) {
+      prev.activeCount += active.length;
+      prev.revokedCount += revoked.length;
+      if (prev.activeCount > 0 && active[0]?.title) prev.bestTitle = active[0].title;
+    } else {
+      byMerchant.set(group.slug, {
+        slug: group.slug,
+        name: group.name,
+        activeCount: active.length,
+        revokedCount: revoked.length,
+        bestTitle,
+      });
+    }
   }
 
   const merchants = [...byMerchant.values()].sort(

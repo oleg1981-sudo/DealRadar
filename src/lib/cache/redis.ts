@@ -14,12 +14,15 @@ const TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 
 export const CACHE_TTL_SECONDS = 30 * 60;
 
+const REDIS_TIMEOUT_MS = 1500;
+
 async function command<T>(args: (string | number)[]): Promise<T | null> {
   if (!URL_ || !TOKEN) return null;
   try {
     const res = await fetch(`${URL_}/${args.map((a) => encodeURIComponent(String(a))).join('/')}`, {
       headers: { Authorization: `Bearer ${TOKEN}` },
       cache: 'no-store',
+      signal: AbortSignal.timeout(REDIS_TIMEOUT_MS),
     });
     if (!res.ok) return null;
     const body = (await res.json()) as { result: T };
@@ -114,12 +117,21 @@ function getLimiter(name: LimiterName): Ratelimit | null {
 async function checkRateLimit(name: LimiterName, identifier: string): Promise<{ success: boolean }> {
   const limiter = getLimiter(name);
   if (!limiter) return { success: true }; // fail-open when Redis is absent
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const { success } = await limiter.limit(identifier);
+    const timeoutPromise = new Promise<{ success: boolean }>((resolve) => {
+      timer = setTimeout(() => {
+        console.warn(`[redis] rate-limit timed out after ${REDIS_TIMEOUT_MS}ms for "${name}" (fail-open)`);
+        resolve({ success: true });
+      }, REDIS_TIMEOUT_MS);
+    });
+    const { success } = await Promise.race([limiter.limit(identifier), timeoutPromise]);
     return { success };
   } catch (e) {
     console.error(`[redis] rate-limit check failed for "${name}" (fail-open):`, e);
     return { success: true };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

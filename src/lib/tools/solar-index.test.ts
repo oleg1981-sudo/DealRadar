@@ -41,7 +41,55 @@ describe('solar €/kWh index', () => {
     expect(parseEnergyWh('Balkonspeicher 2.048 Wh (bis zu 10,24 kWh erweiterbar)')).toBe(2048);
     expect(parseEnergyWh('Solar Speicher 5,12 kWh 48V')).toBe(5120);
     expect(parseEnergyWh('Balkonkraftwerk Jahresertrag ca. 1250 kWh')).toBeNull();
+    expect(parseEnergyWh('ca. 1.250 kWh/Jahr Speicher 5 kWh')).toBe(5000);
+    expect(parseEnergyWh('2 x 2,56 kWh LiFePO4 Speicher')).toBe(5120);
+    expect(
+      parseEnergyWh(
+        'Core Mini - 12V 300Ah 3,6kWh LiFePo4 Lithium Batterie - inkl. 0% MwSt. / 7.2 kWh (2x300Ah)',
+      ),
+    ).toBe(7200);
+    expect(
+      parseEnergyWh(
+        'Core Mini - 12V 200Ah 2,4kWh LiFePo4 Lithium Batterie - inkl. 0% MwSt. / 4.8 kWh (2x200Ah)',
+      ),
+    ).toBe(4800);
+    expect(
+      parseEnergyWh(
+        'Core Mini - 12V 300Ah 3,6kWh LiFePo4 Lithium Batterie / 28.8 kWh (8x300Ah)',
+      ),
+    ).toBe(28800);
+    expect(parseEnergyWh('Renogy LiFePO4 12V 100Ah 1,28kWh - 5.12 kWh (4x100Ah)')).toBe(5120);
+    expect(parseEnergyWh('Renogy Pro 12V 4 x 200Ah Lithium Batterie')).toBe(9600);
     expect(parseEnergyWh('10m Solarkabel 6mm²')).toBeNull();
+  });
+
+  it('excludes non-EUR rows, battery-less micro-inverters, and implausible €/kWh outliers while pricing multipacks accurately', () => {
+    const rows = buildSolarIndexRows([
+      makeSolarDeal({
+        productId: 'renogy-72',
+        slug: 'renogy-72',
+        productName: 'Core Mini - 12V 300Ah 3,6kWh LiFePo4 Lithium Batterie - inkl. 0% MwSt. / 7.2 kWh (2x300Ah)',
+        salePrice: 767.59,
+      }),
+      makeSolarDeal({
+        productId: 'hoymiles-inv',
+        slug: 'hoymiles-inv',
+        productName: 'Hoymiles HMS-800W-2T Mikro-Wechselrichter',
+        description: 'Wechselrichter erzeugt 3000 Wh Solarstrom.',
+        salePrice: 90,
+      }),
+      makeSolarDeal({
+        productId: 'chf-bat',
+        slug: 'chf-bat',
+        productName: 'LiFePO4 12V 100Ah Batterie',
+        currency: 'CHF',
+        salePrice: 200,
+      }),
+    ]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].deal.slug).toBe('renogy-72');
+    expect(rows[0].capacityKwh).toBe(7.2);
+    expect(rows[0].eurPerKwh).toBe(106.61);
   });
 
   it('includes Balkonspeicher compounds and prioritizes explicit title Wh over conflicting expansion attributes', () => {

@@ -112,6 +112,16 @@ function mapGoogleCategory(pathText) {
     if (/\b(?:swaddling|sleeping\s+bags?)\b/i.test(sub)) return 'fashion';
   }
 
+  if (top === 'Business & Industrial' && sub) {
+    if (/\b(?:medical|dentistry|piercing\s*&\s*tattooing)\b/i.test(sub)) return 'health';
+  }
+
+  if (top === 'Media' && sub) {
+    if (/\b(?:dvds?\s*&\s*videos?|music\s*&\s*sound\s+recordings?|blu-?rays?|films?)\b/i.test(sub)) {
+      return 'electronics';
+    }
+  }
+
   return GOOGLE_TOP_LEVEL[top] || null;
 }
 
@@ -170,7 +180,11 @@ function normalizeEnhancedRow(g, ctx) {
   // `sale_price` (when present) is the deal price. Empty in every active feed
   // today — kept for the day advertisers start filling it.
   const sale = parseEnhancedPrice(g('sale_price'));
-  const genuine = !!sale && sale.currency === price.currency && sale.value < price.value;
+  const genuine =
+    !!sale &&
+    sale.currency === price.currency &&
+    sale.value < price.value &&
+    sale.value >= price.value * 0.15;
   const salePrice = genuine ? sale.value : price.value;
   const originalPrice = price.value;
   const discountPercent = genuine ? Math.round(((originalPrice - salePrice) / originalPrice) * 100) : 0;

@@ -83,12 +83,17 @@ function inferMinSpend(...parts) {
 
 function inferDiscount(...parts) {
   const raw = parts.filter((p) => p !== null && p !== undefined).map(String).join(' ');
-  // Strip ambiguous numeric ranges ("10-15 € sparen", "5-10%") first so "-15 €" never masquerades as a fixed coupon.
-  const withoutRanges = raw.replace(new RegExp(`\\b\\d+(?:[.,]\\d+)?\\s*[-–—]\\s*\\d+(?:[.,]\\d+)?\\s*(?:${CUR_TOKEN}|%)`, 'gi'), ' ');
+  // Strip ambiguous numeric ranges ("10-15 € sparen", "5-10%") and price-VAT disclaimers ("inkl. 19% MwSt.", "zzgl. 19 % USt.") first.
+  const withoutRanges = raw
+    .replace(new RegExp(`\\b\\d+(?:[.,]\\d+)?\\s*[-–—]\\s*\\d+(?:[.,]\\d+)?\\s*(?:${CUR_TOKEN}|%)`, 'gi'), ' ')
+    .replace(
+      /\b(?:inkl(?:usive|\.)?|zzgl\.?|zuz(?:[üu]|ue)glich|exkl(?:usive|\.)?|incl(?:uding|\.)?|excl(?:uding|\.)?)\s*(?:\d{1,2}(?:[.,]\d{1,2})?\s*%\s*)?(?:mwst\.?|mehrwertsteuer|ust\.?|umsatzsteuer|vat)\b/gi,
+      ' ',
+    );
 
   // Special-case German "19% MwSt. / Mehrwertsteuer geschenkt" promotions (true net reduction = 1 - 1/1.19 = 15.97%).
   if (
-    /\b19\s*%\s*(?:mwst\.?|mehrwertsteuer)(?:-anteil)?\s*(?:geschenkt|sparen|rabatt|erlassen)\b|\b(?:schenken|erlassen|sparen)\b[^.\n]{0,40}?\b19\s*%\s*(?:mwst\.?|mehrwertsteuer)\b/i.test(
+    /\b19\s*%\s*(?:mwst\.?|mehrwertsteuer)(?:-anteil)?\s*(?:geschenkt|sparen|rabatt|erlassen)\b|\b(?:mwst\.?|mehrwertsteuer)(?:-anteil)?\s*(?:geschenkt|sparen|rabatt|erlassen)\b[^.\n]{0,25}?\b19\s*%|\b(?:schenken|erlassen|sparen|spare)\b[^.\n]{0,40}?\b19\s*%\s*(?:mwst\.?|mehrwertsteuer)\b/i.test(
       withoutRanges,
     )
   ) {
@@ -156,7 +161,17 @@ function cleanTerms(rawTerms) {
   return s.slice(0, 2000);
 }
 
+function parseValidTimestamp(rawTs) {
+  if (rawTs == null) return { ok: true, iso: null };
+  const s = String(rawTs).trim();
+  if (!s) return { ok: true, iso: null };
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) return { ok: false, iso: null };
+  return { ok: true, iso: s };
+}
+
 function normalizePromotion(raw, nowIso = new Date().toISOString()) {
+  if (!raw || typeof raw !== 'object') return null;
   const promotionId = String(raw.promotionId ?? raw.id ?? '').trim();
   const advertiserId = String(raw.advertiser?.id ?? raw.advertiserId ?? '').trim();
   if (!promotionId || !advertiserId) return null;
@@ -166,18 +181,33 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   const title = repairMojibake(String(raw.title || '')).trim();
   if (!title) return null;
 
+  const parsedStart = parseValidTimestamp(raw.startDate ?? raw.startsAt ?? null);
+  const parsedEnd = parseValidTimestamp(raw.endDate ?? raw.endsAt ?? null);
+  if (!parsedStart.ok || !parsedEnd.ok) return null;
+
   const repairedDesc = raw.description ? repairMojibake(String(raw.description)) : null;
   const terms = cleanTerms(raw.terms ? repairMojibake(String(raw.terms)) : null);
   const fullText = `${title} ${repairedDesc || ''}`;
   const inferred = inferDiscount(fullText);
   const inferredMinSpend = inferMinSpend(`${fullText} ${terms || ''}`);
-  const endsAt = raw.endDate || raw.endsAt || null;
+  const startsAt = parsedStart.iso;
+  const endsAt = parsedEnd.iso;
   const isExpired = endsAt ? Date.parse(endsAt) < Date.parse(nowIso) : false;
   const advNameRaw = raw.advertiser?.name ?? raw.advertiserName ?? null;
   const advertiserName = advNameRaw ? repairMojibake(String(advNameRaw)).trim() : null;
 
-  let discountType = raw.discountType || inferred.type;
-  let discountValue = raw.discountValue != null ? Number(raw.discountValue) : inferred.value;
+  let discountType = null;
+  let discountValue = null;
+  if (raw.discountType && raw.discountValue != null) {
+    discountType = String(raw.discountType).trim();
+    discountValue = Number(raw.discountValue);
+  } else if (raw.discountType && inferred.type === raw.discountType) {
+    discountType = inferred.type;
+    discountValue = inferred.value;
+  } else {
+    discountType = inferred.type;
+    discountValue = inferred.value;
+  }
   if (discountType === 'percentage' && (!Number.isFinite(discountValue) || discountValue <= 0 || discountValue > 70)) {
     discountType = null;
     discountValue = null;
@@ -185,6 +215,9 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     discountType = null;
     discountValue = null;
   }
+
+  const parsedMinSpend = raw.minSpend != null ? Number(raw.minSpend) : inferredMinSpend;
+  const minSpend = parsedMinSpend != null && Number.isFinite(parsedMinSpend) && parsedMinSpend > 0 ? parsedMinSpend : null;
 
   return {
     promotion_id: promotionId,
@@ -195,12 +228,12 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     description: repairedDesc ? repairedDesc.slice(0, 2000) : null,
     discount_type: discountType,
     discount_value: discountValue,
-    min_spend: raw.minSpend != null ? Number(raw.minSpend) : inferredMinSpend,
+    min_spend: minSpend,
     currency: 'EUR',
     attributable: Boolean(raw.voucher?.attributable === true || raw.attributable === true),
     deeplink: raw.urlTracking || raw.url || null,
     terms,
-    starts_at: raw.startDate || raw.startsAt || null,
+    starts_at: startsAt,
     ends_at: endsAt,
     status: isExpired ? 'expired' : 'active',
     source: 'awin_api',
@@ -307,7 +340,16 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
     });
   }
 
-  return out;
+  // Deduplicate by promotion_id so a duplicate upstream entry never triggers Postgres 21000 in a single upsert chunk.
+  const byId = new Map();
+  for (const row of out) {
+    const pid = String(row.promotion_id);
+    const prev = byId.get(pid);
+    if (!prev || row.status === 'revoked' || prev.status !== 'revoked') {
+      byId.set(pid, prev && prev.status === 'revoked' && row.status !== 'revoked' ? prev : row);
+    }
+  }
+  return [...byId.values()];
 }
 
 const TARGET_REGIONS = new Set(['DE', 'AT', 'CH']);
@@ -344,7 +386,16 @@ async function fetchPagedRest(supaUrl, pgHeaders, pathAndQuery) {
     out.push(...page);
     if (page.length < 1000) break;
   }
-  return out;
+  // Deduplicate by promotion_id so a duplicate upstream entry never triggers Postgres 21000 in a single upsert chunk.
+  const byId = new Map();
+  for (const row of out) {
+    const pid = String(row.promotion_id);
+    const prev = byId.get(pid);
+    if (!prev || row.status === 'revoked' || prev.status !== 'revoked') {
+      byId.set(pid, prev && prev.status === 'revoked' && row.status !== 'revoked' ? prev : row);
+    }
+  }
+  return [...byId.values()];
 }
 
 async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT', 'CH'], fullRegionScope = true) {
@@ -386,8 +437,10 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
       break;
     }
     for (const item of list) all.push(item);
-    const total = Number(payload?.pagination?.total);
-    if (Number.isFinite(total) && total > 0) {
+    const rawTotal = payload?.pagination?.total;
+    const hasExplicitTotal = rawTotal !== undefined && rawTotal !== null && String(rawTotal).trim() !== '';
+    const total = hasExplicitTotal ? Number(rawTotal) : NaN;
+    if (Number.isFinite(total) && total >= 0) {
       if (all.length >= total) {
         complete = true;
         break;
@@ -396,13 +449,38 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
         complete = false;
         break;
       }
-    } else if (list.length < 200) {
-      complete = all.length > 0;
-      break;
+    } else {
+      // Without an authoritative pagination.total from AWIN, never mark the snapshot complete for retirement.
+      complete = false;
+      if (list.length < 200) {
+        break;
+      }
     }
   }
   all._complete = complete && fullRegionScope;
   return all;
+}
+
+function preparePromotionsSyncSnapshot(raw, dachIds = null, nowIso = new Date().toISOString()) {
+  const list = Array.isArray(raw) ? raw : [];
+  // Validate routing identifiers BEFORE regional filtering so records lacking advertiserId/promotionId
+  // cannot silently disappear into regional exclusion and trigger false retirement of existing rows.
+  let missingIdentityCount = 0;
+  for (const r of list) {
+    const pid = String(r?.promotionId ?? r?.id ?? '').trim();
+    const aid = String(r?.advertiser?.id ?? r?.advertiserId ?? '').trim();
+    if (!pid || !aid) missingIdentityCount++;
+  }
+  const scopedRaw = dachIds
+    ? list.filter((r) => {
+        const aid = String(r?.advertiser?.id ?? r?.advertiserId ?? '').trim();
+        return Boolean(aid && dachIds.has(aid));
+      })
+    : list;
+  const normalized = scopedRaw.map((r) => normalizePromotion(r, nowIso)).filter(Boolean);
+  const droppedInvalid = missingIdentityCount + (scopedRaw.length - normalized.length);
+  const snapshotComplete = Boolean(raw && raw._complete === true && missingIdentityCount === 0 && scopedRaw.length === normalized.length);
+  return { scopedRaw, normalized, missingIdentityCount, droppedInvalid, snapshotComplete };
 }
 
 async function main() {
@@ -429,15 +507,10 @@ async function main() {
     fetchDachJoinedAdvertiserIds(publisherId, token),
     fetchAwinPromotions(publisherId, token),
   ]);
-  const scopedRaw = dachIds
-    ? raw.filter((r) => dachIds.has(String(r.advertiser?.id ?? r.advertiserId ?? '')))
-    : raw;
-  const normalized = scopedRaw.map((r) => normalizePromotion(r, nowIso)).filter(Boolean);
-  const droppedInvalid = scopedRaw.length - normalized.length;
+  const { scopedRaw, normalized, droppedInvalid, snapshotComplete } = preparePromotionsSyncSnapshot(raw, dachIds, nowIso);
   if (droppedInvalid > 0) {
-    console.warn(`[promotions] ${droppedInvalid}/${scopedRaw.length} upstream promotion record(s) failed validation — retirement suppressed for safety`);
+    console.warn(`[promotions] ${droppedInvalid} upstream promotion record(s) failed identity/field validation (scoped=${scopedRaw.length}) — retirement suppressed for safety`);
   }
-  const snapshotComplete = Boolean(raw._complete && droppedInvalid === 0);
 
   let existingRevoked = [];
   let existingActive = [];
@@ -512,4 +585,12 @@ if (IS_MAIN) {
   });
 }
 
-module.exports = { normalizePromotion, parseGermanAmount, inferDiscount, inferMinSpend, parseRevokeArgs, mergeWithRevocations };
+module.exports = {
+  normalizePromotion,
+  parseGermanAmount,
+  inferDiscount,
+  inferMinSpend,
+  parseRevokeArgs,
+  mergeWithRevocations,
+  preparePromotionsSyncSnapshot,
+};

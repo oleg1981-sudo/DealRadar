@@ -13,10 +13,16 @@ export interface SolarIndexRow {
 }
 
 const STORAGE_KEYWORD_RE =
-  /(?:\b(?:lifepo4|speicher|batterie|akku|powerstation|solar|wechselrichter)\b|balkonspeicher|solarspeicher|stromspeicher|heimspeicher|batteriespeicher|energiespeicher|zusatzakku|solarbank)/i;
+  /(?:\b(?:lifepo4|lfp|speicher|batterie\w*|akku\w*|powerstation\w*|battery|batteries)\b|balkonspeicher|solarspeicher|stromspeicher|heimspeicher|batteriespeicher|energiespeicher|zusatzakku|erweiterungsakku|solarbank)/i;
+
+const NON_STORAGE_ACCESSORY_TITLE_RE =
+  /\b(?:mikro[-\s]*wechselrichter|micro[-\s]*inverter|solarkabel|anschlusskabel|verl[äa]ngerungskabel|halterung\w*|montageset\w*|solarhalterung\w*|laderegler|mppt[-\s]*laderegler)\b/i;
 
 const EXPANSION_CLAUSE_RE =
-  /(?:(?:erweiterbar|ausbaubar|expandable|scalable)\b[^.\n,;()]{0,60}?\d+(?:[.,]\d+)?\s*k?wh\b|\bbis\s+zu\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:erweiterbar|ausbaubar|gesamtkapazit[äa]t|max\.?\s*kapazit[äa]t)?\b|\bup\s+to\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:expandable|max(?:imum)?\s*capacity)\b)/gi;
+  /(?:(?:erweiterbar|ausbaubar|expandable|scalable)\b[^.\n,;()/]{0,60}?\d+(?:[.,]\d+)?\s*k?wh\b|\bbis\s+zu\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:erweiterbar|ausbaubar|gesamtkapazit[äa]t|max\.?\s*kapazit[äa]t)?\b|\bup\s+to\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:expandable|max(?:imum)?\s*capacity)\b)/gi;
+
+const RATE_PER_PERIOD_RE =
+  /(?:\bca\.?\s*|\betwa\s*|\brund\s*)?\d[\d.,]*\s*k?wh\s*(?:\/\s*(?:jahr|a|tag|monat|std|h)\b|\bpro\s+(?:jahr|tag|monat|stunde)\b)/gi;
 
 const POSTFIX_YIELD_CLAUSE_RE =
   /(?:\bca\.?\s*)?\d[\d.,]*\s*k?wh(?:\s*\/\s*(?:jahr|a|tag)|\s+pro\s+(?:jahr|tag))?\s*(?:jahres(?:strom)?ertrag|stromertrag|energieertrag|gesamtertrag|tagesertrag|annual\s+(?:energy\s+)?yield|daily\s+yield)\b/gi;
@@ -24,44 +30,140 @@ const POSTFIX_YIELD_CLAUSE_RE =
 const PREFIX_YIELD_CLAUSE_RE =
   /\b(?:jahres(?:strom)?ertrag|stromertrag|energieertrag|gesamtertrag|tagesertrag|ertrag(?:\s+pro\s+(?:jahr|tag))?|annual\s+(?:energy\s+)?yield|daily\s+yield)\b(?:[:\s=-]|ca\.|approx\.|max\.|bis\s+zu|von|etwa|rund){0,6}\s*\d[\d.,]*\s*k?wh\b/gi;
 
-export function parseEnergyWh(text: string): number | null {
-  const raw = String(text || '');
-  if (!raw) return null;
+const MIN_CAPACITY_WH = 100;
+const MAX_CAPACITY_WH = 100_000;
+const MIN_PLAUSIBLE_EUR_PER_KWH = 60;
+const MAX_PLAUSIBLE_EUR_PER_KWH = 2500;
 
-  // Strip maximum-expansion and annual-yield marketing clauses (both postfix "1.200 kWh Jahresertrag"
-  // and prefix "Jahresertrag ca. 1.250 kWh") before extracting battery storage capacity.
-  const s = raw
-    .replace(EXPANSION_CLAUSE_RE, ' ')
-    .replace(POSTFIX_YIELD_CLAUSE_RE, ' ')
-    .replace(PREFIX_YIELD_CLAUSE_RE, ' ')
-    .replace(/(?<![\d.,])(\d{1,2})\.(\d{3})(\s*wh\b)/gi, '$1$2$3');
+function extractNominalVoltage(text: string): number | null {
+  const m = text.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d)?)\s*v\b/i);
+  if (!m) return null;
+  const v = Number(m[1].replace(',', '.'));
+  return Number.isFinite(v) && v >= 6 && v <= 96 ? v : null;
+}
 
-  // Prefer explicit Wh first (e.g., "1280 Wh", "2048Wh") so exact Wh capacity beats coarse kWh prose.
-  const whMatch = s.match(/(?<![\d.,])(\d{3,5}(?:[.,]\d+)?)\s*wh\b/i);
+function parseSingleSegmentWh(segment: string, fallbackVoltage: number | null = null): number | null {
+  // 1. Explicit nominal rating ("9.6 kWh Nennwert", "9,6 kWh Nennkapazität")
+  const nominalMatch = segment.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d{1,3})?)\s*kwh\s*(?:nennwert|nennkapazit[äa]t)\b/i);
+  if (nominalMatch) {
+    const wh = Math.round(Number(nominalMatch[1].replace(',', '.')) * 1000);
+    if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
+  }
+
+  // 2. Multipack N x <capacity> (Wh | kWh), e.g. "2 x 2,56 kWh", "4x 1280 Wh", or "2,56 kWh x 2"
+  const multiPrefix = segment.match(/(?<![\d.,])([2-9]|1[0-6])\s*[x×*]\s*(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\b/i);
+  if (multiPrefix) {
+    const count = Number(multiPrefix[1]);
+    const unitVal = Number(multiPrefix[2].replace(',', '.'));
+    const mult = multiPrefix[3].toLowerCase() === 'kwh' ? 1000 : 1;
+    const wh = Math.round(count * unitVal * mult);
+    if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
+  }
+  const multiPostfix = segment.match(/(?<![\d.,])(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\s*[x×*]\s*([2-9]|1[0-6])\b/i);
+  if (multiPostfix) {
+    const unitVal = Number(multiPostfix[1].replace(',', '.'));
+    const mult = multiPostfix[2].toLowerCase() === 'kwh' ? 1000 : 1;
+    const count = Number(multiPostfix[3]);
+    const wh = Math.round(count * unitVal * mult);
+    if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
+  }
+
+  // 3. Explicit Wh (e.g., "1280 Wh", "2048Wh")
+  const whMatch = segment.match(/(?<![\d.,])(\d{3,5}(?:[.,]\d+)?)\s*wh\b/i);
   if (whMatch) {
     const val = Number(whMatch[1].replace(',', '.'));
-    if (Number.isFinite(val) && val >= 100 && val <= 50_000) return Math.round(val);
+    if (Number.isFinite(val) && val >= MIN_CAPACITY_WH && val <= MAX_CAPACITY_WH) return Math.round(val);
   }
 
-  // Match explicit kWh (e.g., "2.56 kWh", "5,12kWh", "1.024 kWh") — must not slice trailing digits of "1250 kWh".
-  const kwhMatch = s.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d{1,3})?)\s*kwh\b/i);
+  // 4. Explicit kWh (e.g., "2.56 kWh", "7.2 kWh", "28.8 kWh")
+  const kwhMatch = segment.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d{1,3})?)\s*kwh\b/i);
   if (kwhMatch) {
     const val = Number(kwhMatch[1].replace(',', '.')) * 1000;
-    if (Number.isFinite(val) && val >= 100 && val <= 50_000) return Math.round(val);
+    if (Number.isFinite(val) && val >= MIN_CAPACITY_WH && val <= MAX_CAPACITY_WH) return Math.round(val);
   }
 
-  // Match Volt x Ah (e.g., "12V 100Ah", "12,8V 200Ah", "24V-100Ah", "48V / 100Ah")
+  // 5. Multipack N x <Ah>Ah combined with voltage (e.g., "12V ... 4 x 200Ah" or "(2x300Ah)" with 12V base)
+  const voltage = extractNominalVoltage(segment) ?? fallbackVoltage;
+  const multiAh = segment.match(/(?<![\d.,vV])([2-9]|1[0-6])\s*[x×*]\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i);
+  if (voltage != null && multiAh) {
+    const count = Number(multiAh[1]);
+    const ah = Number(multiAh[2].replace(',', '.'));
+    const wh = Math.round(count * voltage * ah);
+    if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
+  }
+
+  // 6. Single Volt x Ah (e.g., "12V 100Ah", "12,8V 200Ah", "24V-100Ah", "48V / 100Ah")
   const vaMatch =
-    s.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d)?)\s*v\s*[-/×x*]?\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i) ??
-    s.match(/(?<![\d.,])(\d{2,4}(?:[.,]\d)?)\s*ah\s*[-/×x*]?\s*(\d{1,2}(?:[.,]\d)?)\s*v\b/i);
+    segment.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d)?)\s*v\s*[-/×x*]?\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i) ??
+    segment.match(/(?<![\d.,])(\d{2,4}(?:[.,]\d)?)\s*ah\s*[-/×x*]?\s*(\d{1,2}(?:[.,]\d)?)\s*v\b/i);
   if (vaMatch) {
     const first = Number(vaMatch[1].replace(',', '.'));
     const second = Number(vaMatch[2].replace(',', '.'));
     const wh = Math.round(first * second);
-    if (Number.isFinite(wh) && wh >= 100 && wh <= 50_000) return wh;
+    if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
   }
 
   return null;
+}
+
+export function parseEnergyWh(text: string): number | null {
+  const raw = String(text || '');
+  if (!raw) return null;
+
+  // Strip maximum-expansion and annual/daily-yield marketing clauses (including "1.250 kWh/Jahr")
+  // before extracting battery storage capacity.
+  const s = raw
+    .replace(EXPANSION_CLAUSE_RE, ' ')
+    .replace(POSTFIX_YIELD_CLAUSE_RE, ' ')
+    .replace(PREFIX_YIELD_CLAUSE_RE, ' ')
+    .replace(RATE_PER_PERIOD_RE, ' ')
+    .replace(/(?<![\d.,])(\d{1,2})\.(\d{3})(\s*wh\b)/gi, '$1$2$3');
+
+  const baseVoltage = extractNominalVoltage(s);
+
+  // Priority A: Shopify selected variant suffix after ` / ` (e.g. "Core Mini - 12V 300Ah 3,6kWh ... / 7.2 kWh (2x300Ah)").
+  if (s.includes('/')) {
+    const slashParts = s.split(/\s+\/\s+/);
+    if (slashParts.length >= 2) {
+      for (let i = slashParts.length - 1; i >= 1; i--) {
+        const variantWh = parseSingleSegmentWh(slashParts[i], baseVoltage);
+        if (variantWh !== null) return variantWh;
+      }
+    }
+  }
+
+  // Priority B: Explicit bundle-total clause with parenthesized multipack proof (e.g. "- 5.12 kWh (4x100Ah)").
+  const bundleClauseMatch = s.match(
+    /(?<![\d.,])(\d{1,2}(?:[.,]\d{1,3})?)\s*kwh\s*\(\s*(?:[2-9]|1[0-6])\s*[x×*]\s*\d{2,4}(?:[.,]\d)?\s*ah\b[^)]*\)/i,
+  );
+  if (bundleClauseMatch) {
+    const bundleWh = Math.round(Number(bundleClauseMatch[1].replace(',', '.')) * 1000);
+    if (Number.isFinite(bundleWh) && bundleWh >= MIN_CAPACITY_WH && bundleWh <= MAX_CAPACITY_WH) {
+      return bundleWh;
+    }
+  }
+
+  // Priority C: If an explicit multipack `N x <Ah>Ah` (e.g. "12V ... 4 x 200Ah" or "(2x300Ah)") appears alongside
+  // a single-unit base spec, prefer the multipack total before falling back to the first single-unit spec.
+  const multiKwhAnywhere =
+    s.match(/(?<![\d.,])([2-9]|1[0-6])\s*[x×*]\s*(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\b/i) ??
+    s.match(/(?<![\d.,])(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\s*[x×*]\s*([2-9]|1[0-6])\b/i);
+  if (multiKwhAnywhere) {
+    const multiWh = parseSingleSegmentWh(multiKwhAnywhere[0], baseVoltage);
+    if (multiWh !== null) return multiWh;
+  }
+
+  const multiAhAnywhere = s.match(/(?<![\d.,vV])([2-9]|1[0-6])\s*[x×*]\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i);
+  if (baseVoltage != null && multiAhAnywhere) {
+    const count = Number(multiAhAnywhere[1]);
+    const ah = Number(multiAhAnywhere[2].replace(',', '.'));
+    const multiWh = Math.round(count * baseVoltage * ah);
+    if (Number.isFinite(multiWh) && multiWh >= MIN_CAPACITY_WH && multiWh <= MAX_CAPACITY_WH) {
+      return multiWh;
+    }
+  }
+
+  return parseSingleSegmentWh(s, baseVoltage);
 }
 
 export function buildSolarIndexRows(
@@ -72,6 +174,10 @@ export function buildSolarIndexRows(
   const rows: SolarIndexRow[] = [];
   for (const deal of deals) {
     if (deal.hidden || deal.salePrice < 50) continue;
+    if (String(deal.currency || 'EUR').trim().toUpperCase() !== 'EUR') continue;
+    if (NON_STORAGE_ACCESSORY_TITLE_RE.test(deal.productName) && !STORAGE_KEYWORD_RE.test(deal.productName)) {
+      continue;
+    }
     const text = `${deal.productName} ${deal.description || ''}`;
     if (!STORAGE_KEYWORD_RE.test(text)) continue;
 
@@ -86,6 +192,9 @@ export function buildSolarIndexRows(
     const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl });
     const capacityKwh = Number((capacityWh / 1000).toFixed(2));
     const eurPerKwh = Number((offer.effectivePrice / (capacityWh / 1000)).toFixed(2));
+    if (!Number.isFinite(eurPerKwh) || eurPerKwh < MIN_PLAUSIBLE_EUR_PER_KWH || eurPerKwh > MAX_PLAUSIBLE_EUR_PER_KWH) {
+      continue;
+    }
 
     rows.push({
       deal,

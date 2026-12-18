@@ -83,8 +83,18 @@ function isSafePublicIpv6(ip) {
   const first = groups[0];
   if ((first & 0xfe00) === 0xfc00) return false; // fc00::/7 unique-local
   if ((first & 0xffc0) === 0xfe80) return false; // fe80::/10 link-local
+  if ((first & 0xffc0) === 0xfec0) return false; // fec0::/10 deprecated site-local
   if ((first & 0xff00) === 0xff00) return false; // ff00::/8 multicast
+  if (first === 0x2001 && groups[1] === 0x0000) return false; // 2001:0000::/32 Teredo tunneling
   if (first === 0x2001 && groups[1] === 0x0db8) return false; // 2001:db8::/32 documentation
+  if (first === 0x2002) {
+    // 2002::/16 6to4 embeds IPv4 in groups[1]..groups[2]
+    const a = (groups[1] >> 8) & 0xff;
+    const b = groups[1] & 0xff;
+    const c = (groups[2] >> 8) & 0xff;
+    const d = groups[2] & 0xff;
+    return isSafePublicIpv4(`${a}.${b}.${c}.${d}`);
+  }
   if (first === 0x0064 && groups[1] === 0xff9b) {
     // 64:ff9b::/96 NAT64 well-known prefix
     const a = (groups[6] >> 8) & 0xff;
@@ -140,13 +150,13 @@ function isSafePublicUrl(rawUrl) {
 const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
 const dnsSafetyCache = new Map(); // host -> { safe: boolean, expiresAt: number }
 
-async function isResolvedHostSafe(rawUrl, lookupFn = dns.promises.lookup) {
+async function isResolvedHostSafe(rawUrl, lookupFn = dns.promises.lookup, { bypassCache = false } = {}) {
   if (!isSafePublicUrl(rawUrl)) return false;
   const host = normalizeHostname(new URL(rawUrl).hostname);
   if (net.isIP(host)) return isSafePublicIp(host);
 
   const now = Date.now();
-  const useCache = lookupFn === dns.promises.lookup;
+  const useCache = !bypassCache && lookupFn === dns.promises.lookup;
   if (useCache) {
     const hit = dnsSafetyCache.get(host);
     if (hit && hit.expiresAt > now) return hit.safe;
@@ -160,22 +170,26 @@ async function isResolvedHostSafe(rawUrl, lookupFn = dns.promises.lookup) {
   }
   const list = Array.isArray(records) ? records : records ? [records] : [];
   const safe = list.length > 0 && list.every((r) => isSafePublicIp(typeof r === 'string' ? r : r?.address));
-  if (useCache) {
+  if (lookupFn === dns.promises.lookup) {
     dnsSafetyCache.set(host, { safe, expiresAt: now + DNS_CACHE_TTL_MS });
   }
   return safe;
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 /**
- * Fetch a URL with per-hop URL + DNS SSRF validation and bounded manual redirects.
+ * Fetch a URL with per-hop URL + DNS SSRF validation, post-connect DNS rebind
+ * re-verification, response size ceiling, and bounded manual redirects.
  * Returns `{ res, url }` on completion or `{ res: null, url, error }` when blocked/failed.
  */
 async function safeFetch(rawUrl, {
   headers = {},
   timeoutMs = 15000,
   maxRedirects = 5,
+  maxBytes = DEFAULT_MAX_RESPONSE_BYTES,
+  discardBody = false,
   fetchFn = fetch,
   lookupFn = dns.promises.lookup,
 } = {}) {
@@ -184,7 +198,7 @@ async function safeFetch(rawUrl, {
     if (!isSafePublicUrl(currentUrl)) {
       return { res: null, url: currentUrl, error: hop === 0 ? 'unsafe-url' : 'unsafe-redirect' };
     }
-    const dnsOk = await isResolvedHostSafe(currentUrl, lookupFn);
+    const dnsOk = await isResolvedHostSafe(currentUrl, lookupFn, { bypassCache: true });
     if (!dnsOk) {
       return { res: null, url: currentUrl, error: hop === 0 ? 'unsafe-dns' : 'unsafe-redirect-dns' };
     }
@@ -216,6 +230,58 @@ async function safeFetch(rawUrl, {
     if (!isSafePublicUrl(finalUrl)) {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
       return { res: null, url: finalUrl, error: 'unsafe-redirect' };
+    }
+    // Re-verify uncached DNS after connect to narrow TTL-0 DNS rebinding before body consumption.
+    const postConnectDnsOk = await isResolvedHostSafe(finalUrl, lookupFn, { bypassCache: true });
+    if (!postConnectDnsOk) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      return { res: null, url: finalUrl, error: 'unsafe-rebind-dns' };
+    }
+    const declaredLen = res.headers?.get ? Number.parseInt(res.headers.get('content-length') || '', 10) : NaN;
+    if (!discardBody && Number.isFinite(declaredLen) && maxBytes > 0 && declaredLen > maxBytes) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      return { res: null, url: finalUrl, error: 'response-too-large' };
+    }
+    if (discardBody) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      const emptyRes = new Response(null, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: res.headers,
+      });
+      Object.defineProperty(emptyRes, 'url', { value: finalUrl, configurable: true });
+      return { res: emptyRes, url: finalUrl, error: null };
+    }
+    if (maxBytes > 0 && res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            total += value.byteLength;
+            if (total > maxBytes) {
+              try { await reader.cancel(); } catch { /* ignore */ }
+              return { res: null, url: finalUrl, error: 'response-too-large' };
+            }
+            chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+          }
+        }
+      } catch (e) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        return { res: null, url: finalUrl, error: `fetch:${e.message}` };
+      } finally {
+        try { reader.releaseLock(); } catch { /* ignore */ }
+      }
+      const boundedRes = new Response(Buffer.concat(chunks), {
+        status: res.status,
+        statusText: res.statusText,
+        headers: res.headers,
+      });
+      Object.defineProperty(boundedRes, 'url', { value: finalUrl, configurable: true });
+      return { res: boundedRes, url: finalUrl, error: null };
     }
     return { res, url: finalUrl, error: null };
   }

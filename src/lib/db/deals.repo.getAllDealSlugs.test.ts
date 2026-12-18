@@ -115,7 +115,7 @@ describe('getAllDealSlugs', () => {
     // No page may ask for more than the cap allows...
     for (const [, params] of h.rpcCalls) expect(params.p_limit as number).toBeLessThanOrEqual(1000);
     // ...and the offsets must walk forward, so pages neither repeat nor skip.
-    expect(h.rpcCalls.map(([, p]) => p.p_offset)).toEqual([0, 1000]);
+    expect(h.rpcCalls.map(([, p]) => p.p_offset)).toEqual([0, 900, 1800]);
     expect(new Set(out.map((d) => d.slug)).size).toBe(SITEMAP_MAX_DEAL_URLS);
   });
 

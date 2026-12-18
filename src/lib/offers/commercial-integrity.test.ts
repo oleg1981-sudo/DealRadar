@@ -3,6 +3,11 @@ import { createRequire } from 'node:module';
 import type { NormalizedDeal } from '@/lib/providers/types';
 import type { MerchantPromotion } from '@/lib/db/promotions.repo';
 import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import {
+  isPublisherInternalNotice,
+  isShopperOfferPromotion,
+  partitionMerchantVoucherPromotions,
+} from '@/lib/offers/voucher-hub';
 import { parseEnergyWh } from '@/lib/tools/solar-index';
 import { isAutomatedBotUserAgent } from '@/lib/utils/bot-ua';
 import { isJunkOffer } from '@/lib/utils/deal-yield';
@@ -10,17 +15,34 @@ import { isJunkOffer } from '@/lib/utils/deal-yield';
 const req = createRequire(import.meta.url);
 const { classifyCategory, isGiftCardProduct, advertiserCategory } = req('../../../scripts/lib/awin-category.cjs');
 const { mapGoogleCategory, normalizeEnhancedRow } = req('../../../scripts/lib/enhanced-feed.cjs');
-const { inferDiscount, inferMinSpend, normalizePromotion } = req('../../../scripts/sync-awin-promotions.cjs');
+const {
+  inferDiscount,
+  inferMinSpend,
+  normalizePromotion,
+  preparePromotionsSyncSnapshot,
+} = req('../../../scripts/sync-awin-promotions.cjs');
 const cjsPromoMatch = req('../../../scripts/lib/promo-match.cjs');
 const {
+  planIngestMerge,
+  recordRetainedCategoryStats,
+  reportUncategorised,
+} = req('../../../scripts/ingest-awin.cjs');
+const {
   decide,
+  decideVerifyAction,
+  pickVariant,
+  toState,
   liveState,
   extractHtmlOfferState,
   fetchNonShopifyTargets,
   isSafePublicUrl,
 } = req('../../../scripts/verify-awin.cjs');
+const {
+  evaluateHostLivenessBreaker,
+  markCircuitBreakerSuppressedBatch,
+} = req('../../../scripts/verify-liveness.cjs');
 const { safeFetch } = req('../../../scripts/lib/safe-fetch.cjs');
-const { selectPublishableDeals } = req('../../../scripts/publish-deal-alerts.cjs');
+const { selectPublishableDeals, runBroadcastCycle } = req('../../../scripts/publish-deal-alerts.cjs');
 const { acceptInvitations } = req('../../../scripts/awin-programmes-sync.cjs');
 const {
   finiteOrNull,
@@ -478,9 +500,18 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     );
     expect(ledger[0]).toMatchObject({
       advertiserId: '19810',
-      approvedEur: 7,
+      approvedEur: 0,
+      undatedCount: 1,
       epcEur: 0,
       nonEurCount: 2,
+    });
+
+    const unboundedLedger = summarizeLedger([txUndated], new Map([['19810', 1]]));
+    expect(unboundedLedger[0]).toMatchObject({
+      advertiserId: '19810',
+      approvedEur: 7,
+      undatedCount: 0,
+      epcEur: 7,
     });
 
     const postBodies: unknown[] = [];
@@ -509,5 +540,511 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     );
     expect(upRes).toEqual({ committed: 0, isolatedErrors: 1 });
     expect(postBodies).toHaveLength(2);
+  });
+
+  it('disambiguates coffee capsules, supplements, craft supplies, pet toys, consoles, thermometers, medical gloves, and standalone Gutschein titles', () => {
+    expect(classifyCategory({ advertiserName: 'Coffee Shop', categoryName: 'Food', productName: 'Nespresso Kapseln 50 Stück' }).slug).toBe('food-grocery');
+    expect(classifyCategory({ advertiserName: 'Roaster DE', categoryName: '', productName: 'Kaffee Kapseln Crema Intensiv' }).slug).toBe('food-grocery');
+    expect(classifyCategory({ advertiserName: 'Drinks DE', categoryName: '', productName: 'Dolce Gusto Kapseln Latte' }).slug).toBe('food-grocery');
+    expect(classifyCategory({ advertiserName: 'Vital DE', categoryName: 'Fitness & Nutrition', productName: 'Magnesium Citrat 400mg Kapseln' }).slug).toBe('health');
+    expect(classifyCategory({ advertiserName: 'Craft Shop', categoryName: 'Electronics', productName: 'Encaustic Wachs 100g' }).slug).toBe('home-garden');
+    expect(classifyCategory({ advertiserName: 'Garden Store', categoryName: 'Electronics', productName: 'Outsunny Solar Springbrunnen mit LED' }).slug).toBe('home-garden');
+    expect(classifyCategory({ advertiserName: 'Pet World', categoryName: 'Dog Toys', productName: 'Kauknochen Plüsch' }).slug).toBe('pets');
+    expect(classifyCategory({ advertiserName: 'Outdoor DE', categoryName: 'Camping > Sleeping Bags', productName: 'Trekking Mumienmodell' }).slug).toBe('sports');
+    expect(classifyCategory({ advertiserName: 'Baby Shop', categoryName: 'Baby & Toddler', productName: 'Schlafsack Baby Baumwolle' }).slug).toBe('fashion');
+    expect(classifyCategory({ advertiserName: 'Tech Store', categoryName: 'Video Game Consoles', productName: 'Handheld Konsole' }).slug).toBe('electronics');
+    expect(classifyCategory({ advertiserName: 'Media Shop', categoryName: 'Movies', productName: 'Klassiker Edition Blu-ray' }).slug).toBe('electronics');
+    expect(classifyCategory({ advertiserName: 'Kitchen DE', categoryName: 'Kitchen > Meat Thermometers', productName: 'Digitales Bratenthermometer' }).slug).toBe('home-garden');
+    expect(classifyCategory({ advertiserName: 'Praxisbedarf', categoryName: 'Apparel', productName: 'Medizinische Handschuhe Nitril 100er' }).slug).toBe('health');
+
+    expect(mapGoogleCategory('Business & Industrial > Medical > Medical Supplies')).toBe('health');
+    expect(mapGoogleCategory('Media > DVDs & Videos')).toBe('electronics');
+
+    for (const giftTitle of ['Gutschein 50 Euro', 'Guthabenkarte 25 EUR', 'Prepaid Karte 15€']) {
+      expect(isGiftCardProduct(giftTitle), giftTitle).toBe(true);
+      expect(
+        isJunkOffer({ salePrice: 50, discountPercent: 10, lastVerified: null, referencePriceBasis: null, productName: giftTitle }),
+        giftTitle,
+      ).toBe(true);
+    }
+    expect(isGiftCardProduct('Geschenkkarten-Halter aus Holz')).toBe(false);
+
+    const glitchEnhanced = normalizeEnhancedRow(
+      (k: string) =>
+        ({
+          advertiser_id: '99999',
+          advertiser_name: 'Tech Merchant DE',
+          id: 'sku-glitch',
+          title: 'OLED Monitor 27 Zoll',
+          description: '4K OLED Gaming Monitor',
+          link: 'https://shop.de/p/oled',
+          image_link: 'https://shop.de/oled.jpg',
+          aw_deep_link: 'https://www.awin1.com/cread.php?awinmid=99999',
+          google_product_category: 'Electronics > Video > Computer Monitors',
+          availability: 'in_stock',
+          price: '100.00 EUR',
+          sale_price: '5.00 EUR',
+          condition: 'new',
+        })[k] ?? '',
+      {
+        country: 'DE',
+        allowedCurrencies: new Set(['EUR']),
+        feedDescription: (s: string) => s || null,
+        advertiserCategory,
+        fallbackCategory: () => ({ slug: 'electronics', defaulted: false }),
+      },
+    );
+    expect(glitchEnhanced?.sale_price).toBe(100);
+    expect(glitchEnhanced?.discount_percent).toBe(0);
+  });
+
+  it('enforces German über word boundaries, maximal € voucher caps, VAT disclaimer stripping, sync identity safety, and voucher hub filtering', () => {
+    const checkBoth = (deal: NormalizedDeal, promo: MerchantPromotion) => {
+      const ts = isPromotionApplicableToDeal(deal, promo);
+      const cjs = cjsPromoMatch.isPromotionApplicableToDeal(deal, promo);
+      expect(cjs).toBe(ts);
+      return ts;
+    };
+
+    const ueberTermsPromo = makePromo({ title: '10% Rabatt', terms: 'Nicht gültig für Produkte über 100 Euro' });
+    expect(checkBoth(makeDeal({ salePrice: 99 }), ueberTermsPromo)).toBe(true);
+    expect(checkBoth(makeDeal({ salePrice: 100 }), ueberTermsPromo)).toBe(true);
+    expect(checkBoth(makeDeal({ salePrice: 101 }), ueberTermsPromo)).toBe(false);
+
+    const cappedPromo = makePromo({
+      code: 'CAP20',
+      title: '10% Rabatt (maximal 20€)',
+      discountType: 'percentage',
+      discountValue: 10,
+    });
+    const resolvedCapped = resolveVerifiedOffer({
+      deal: makeDeal({ salePrice: 500, originalPrice: 500 }),
+      promotions: [cappedPromo],
+      baseUrl: 'https://dealradar.me',
+      now: new Date('2026-12-17T12:00:00Z'),
+    });
+    expect(resolvedCapped.bestVoucher?.savingsEur).toBe(20);
+    expect(resolvedCapped.effectivePrice).toBe(480);
+    expect(cjsPromoMatch.computeVoucherSavings(500, cappedPromo)).toBe(20);
+
+    for (const gatedTitle of [
+      '10% Welcome-Gutschein',
+      '15€ Begrüßungsrabatt',
+      '10% off for first-time buyers',
+      '10% Rabatt bei Newsletteranmeldung',
+    ]) {
+      expect(checkBoth(makeDeal(), makePromo({ title: gatedTitle })), gatedTitle).toBe(false);
+    }
+
+    expect(inferDiscount('MwSt. geschenkt 19%')).toEqual({ type: 'percentage', value: 15.97 });
+    expect(inferDiscount('Spare die 19 % MwSt. auf TV & Audio')).toEqual({ type: 'percentage', value: 15.97 });
+    expect(inferDiscount('Alle Preise inkl. 19% MwSt. - 10% Rabatt auf Zubehör')).toEqual({ type: 'percentage', value: 10 });
+
+    const mismatchedStructured = normalizePromotion({
+      id: 'p-mismatch',
+      advertiserId: '19810',
+      title: '20% Rabatt auf Staubsauger',
+      discountType: 'fixed',
+      discountValue: null,
+    });
+    expect(mismatchedStructured?.discount_type).toBe('percentage');
+    expect(mismatchedStructured?.discount_value).toBe(20);
+
+    const rawWithMissingAid = Object.assign(
+      [
+        { id: 'p-valid', advertiserId: '19810', title: '10% Rabatt', code: 'OK10' },
+        { id: 'p-corrupt', advertiserId: '', title: '15% Rabatt', code: 'BAD15' },
+      ],
+      { _complete: true },
+    );
+    const snap = preparePromotionsSyncSnapshot(rawWithMissingAid, new Set(['19810']), '2026-12-17T12:00:00Z');
+    expect(snap.missingIdentityCount).toBe(1);
+    expect(snap.snapshotComplete).toBe(false);
+
+    const internalNotice = makePromo({
+      promotionId: 'notice-1',
+      code: null,
+      title: 'NEW TRACKING LINK from 19.Mai 2026 on - USE THIS!',
+      discountType: null,
+      discountValue: null,
+    });
+    const codelessNewsletter = makePromo({
+      promotionId: 'nl-1',
+      code: null,
+      title: '10% Rabatt bei Newsletteranmeldung',
+      discountType: 'percentage',
+      discountValue: 10,
+    });
+    const quantifiedSale = makePromo({
+      promotionId: 'sale-1',
+      code: null,
+      title: '15% Weihnachtsrabatt auf Heißluftfritteusen',
+      discountType: 'percentage',
+      discountValue: 15,
+    });
+    const codeVoucher = makePromo({
+      promotionId: 'code-1',
+      code: 'SHARK12',
+      title: '12% Gutscheincode',
+      discountType: 'percentage',
+      discountValue: 12,
+    });
+    expect(isPublisherInternalNotice(internalNotice)).toBe(true);
+    expect(isShopperOfferPromotion(internalNotice)).toBe(false);
+    expect(isShopperOfferPromotion(codelessNewsletter)).toBe(false);
+    const partitioned = partitionMerchantVoucherPromotions(
+      [internalNotice, codelessNewsletter, quantifiedSale, codeVoucher],
+      Date.parse('2026-12-17T12:00:00Z'),
+    );
+    expect(partitioned.active.map((p) => p.promotionId)).toEqual(['code-1', 'sale-1']);
+  });
+
+  it('rejects null/malformed Shopify prices, missing variant IDs, speculative market 404s, contradictory HTML meta fallbacks, and resets stale ingest verification', async () => {
+    for (const badPrice of [null, undefined, '', 'oops', 0, -5]) {
+      expect(toState({ body_html: '', images: [] }, { id: 1, price: badPrice, available: true }, true, true)).toEqual({
+        error: 'no-price',
+      });
+    }
+
+    expect(
+      pickVariant(
+        [{ id: 222, price: '4999', available: true }],
+        { sale_price: 49.99 },
+        '111',
+        true,
+      ),
+    ).toBeNull();
+
+    const missingVariantLive = await liveState(
+      { merchant_url: 'https://shop.de/products/item?variant=111', country: 'DE', sale_price: 49.99 },
+      async (url: string) => ({
+        status: 200,
+        url,
+        json: { variants: [{ id: 222, price: 4999, available: true }] },
+      }),
+    );
+    expect(missingVariantLive).toEqual({ error: 'no-variant' });
+
+    const nonDeMarket404 = await liveState(
+      { merchant_url: 'https://globalshop.com/products/item', country: 'DE', sale_price: 49.99 },
+      async (url: string) => ({ status: 404, url, error: 'http-404' }),
+    );
+    expect(nonDeMarket404).toEqual({ error: 'unreachable' });
+
+    const oosUnchangedAction = decideVerifyAction(
+      {
+        product_id: 'awin:DE:adv1:oos',
+        hidden: true,
+        last_verify_outcome: 'out-of-stock',
+        sale_price: 99,
+        original_price: 129,
+        discount_percent: 23,
+        first_published_at: '2026-12-01T00:00:00Z',
+      },
+      { hide: false, available: null, sale: 99, orig: 129, disc: 23, outcome: 'ok-live' },
+    );
+    expect(oosUnchangedAction).toEqual({ type: 'verified-only', okInc: 1 });
+
+    const oosPriceTrackAction = decideVerifyAction(
+      {
+        product_id: 'awin:DE:adv1:oos',
+        hidden: true,
+        last_verify_outcome: 'out-of-stock',
+        sale_price: 99,
+        original_price: 129,
+        discount_percent: 23,
+        first_published_at: '2026-12-01T00:00:00Z',
+      },
+      { hide: false, available: null, sale: 89, orig: 129, disc: 31, outcome: 'ok-live' },
+    );
+    expect(oosPriceTrackAction.fields?.hidden).toBeUndefined();
+    expect(oosPriceTrackAction.fields?.sale_price).toBe(89);
+    expect(oosPriceTrackAction.outcome).toBe('out-of-stock');
+
+    const skuConflictWithMetaHtml = `
+      <meta property="product:price:amount" content="89.00" />
+      <meta property="product:price:currency" content="EUR" />
+      <script type="application/ld+json">${JSON.stringify({
+        '@type': 'Product',
+        sku: 'WRONG-SKU',
+        mpn: 'SHARED-MPN',
+        offers: { '@type': 'Offer', price: '89.00', priceCurrency: 'EUR', availability: 'https://schema.org/InStock' },
+      })}</script>`;
+    expect(
+      extractHtmlOfferState(skuConflictWithMetaHtml, {
+        merchant_sku: 'RIGHT-SKU',
+        mpn: 'SHARED-MPN',
+        sale_price: 89,
+        currency: 'EUR',
+      }),
+    ).toEqual({ error: 'no-price' });
+
+    const extremeGlitchHtml = `<script type="application/ld+json">${JSON.stringify({
+      '@type': 'Product',
+      sku: 'RIGHT-SKU',
+      offers: { '@type': 'Offer', price: '1.29', priceCurrency: 'EUR', availability: 'https://schema.org/InStock' },
+    })}</script>`;
+    expect(
+      extractHtmlOfferState(extremeGlitchHtml, {
+        merchant_sku: 'RIGHT-SKU',
+        sale_price: 1299,
+        currency: 'EUR',
+      }),
+    ).toEqual({ error: 'no-price' });
+
+    const runNow = new Date('2026-12-17T12:00:00Z');
+    const fourDaysOldIso = '2026-12-13T08:00:00Z';
+    const existingMap = new Map([
+      [
+        'awin:DE:adv19810:changed',
+        {
+          product_name: 'Airfryer XL',
+          shop_name: 'Store DE',
+          category: 'home-garden',
+          currency: 'EUR',
+          sale_price: 149,
+          original_price: 199,
+          discount_percent: 25,
+          reference_price_basis: 'uvp',
+          last_verified: fourDaysOldIso,
+          last_verify_outcome: 'ok-live',
+          gallery: null,
+          hidden: false,
+          first_published_at: '2026-12-10T00:00:00Z',
+        },
+      ],
+    ]);
+    const incomingFeedRow = {
+      product_id: 'awin:DE:adv19810:changed',
+      product_name: 'Airfryer XL',
+      shop_name: 'Store DE',
+      category: 'home-garden',
+      currency: 'EUR',
+      sale_price: 179,
+      original_price: 199,
+      discount_percent: 10,
+      reference_price_basis: 'uvp',
+      feed_attrs: {},
+    };
+    const mergePlan = planIngestMerge([incomingFeedRow], existingMap, { runNow });
+    expect(mergePlan.verificationReset).toBe(1);
+    expect(mergePlan.updatesResetVerify).toHaveLength(1);
+    expect(mergePlan.updatesResetVerify[0]).toMatchObject({
+      product_id: 'awin:DE:adv19810:changed',
+      sale_price: 179,
+      last_verified: null,
+      last_verify_outcome: null,
+    });
+    const resetDealOffer = resolveVerifiedOffer({
+      deal: makeDeal({
+        salePrice: mergePlan.updatesResetVerify[0].sale_price,
+        lastVerified: mergePlan.updatesResetVerify[0].last_verified,
+        lastVerifyOutcome: mergePlan.updatesResetVerify[0].last_verify_outcome,
+      }),
+      baseUrl: 'https://dealradar.me',
+      now: runNow,
+    });
+    expect(resetDealOffer.isLiveVerified).toBe(false);
+    expect(
+      selectPublishableDeals([
+        {
+          ...mergePlan.updatesResetVerify[0],
+          hidden: false,
+        },
+      ]),
+    ).toEqual([]);
+
+    recordRetainedCategoryStats([
+      { shop_name: 'Mystery Catalogue DE', product_name: 'Artikel A', feed_attrs: { _category_defaulted: 'true' } },
+      { shop_name: 'Mystery Catalogue DE', product_name: 'Artikel B', feed_attrs: { _category_defaulted: 'true' } },
+      { shop_name: 'Mystery Catalogue DE', product_name: 'Artikel C', feed_attrs: {} },
+    ]);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(reportUncategorised()).toBe(true);
+    } finally {
+      errSpy.mockRestore();
+      logSpy.mockRestore();
+      recordRetainedCategoryStats([]);
+    }
+  });
+
+  it('stamps liveness circuit-breaker suppressions, blocks IPv6 transition/oversized responses, checkpoints per-channel broadcasts, and guards invitation/ledger currencies', async () => {
+    const breakerVerdict = evaluateHostLivenessBreaker({
+      host: 'shop.example.de',
+      hostHides: ['awin:DE:adv1:1', 'awin:DE:adv1:2', 'awin:DE:adv1:3'],
+      checked: 10,
+    });
+    expect(breakerVerdict.tripped).toBe(true);
+    expect(breakerVerdict.toHide).toEqual([]);
+    expect(breakerVerdict.suppressed).toHaveLength(3);
+
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const stamped = await markCircuitBreakerSuppressedBatch(breakerVerdict.suppressed, {
+      baseUrl: 'https://supa.example',
+      supa: {},
+      fetchFn: async (_url: string, init?: RequestInit) => {
+        patchBodies.push(JSON.parse(String(init?.body || '{}')));
+        return new Response(null, { status: 204 });
+      },
+    });
+    expect(stamped).toBe(3);
+    expect(patchBodies[0]).toMatchObject({ last_verify_outcome: 'fetch-error' });
+    expect(patchBodies[0].last_updated).toBeUndefined();
+
+    for (const unsafeV6 of [
+      'http://[fec0::1]/',
+      'http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/',
+      'http://[2002:7f00:0001::1]/',
+    ]) {
+      expect(isSafePublicUrl(unsafeV6), unsafeV6).toBe(false);
+    }
+
+    const oversized = await safeFetch('https://shop.example.de/huge', {
+      maxBytes: 64,
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetchFn: async () => new Response('x'.repeat(512), { status: 200 }),
+    });
+    expect(oversized.res).toBeNull();
+    expect(oversized.error).toBe('response-too-large');
+
+    const candidateDeals = [
+      {
+        product_id: 'awin:DE:adv19810:alert1',
+        slug: 'shark-airfryer-1',
+        product_name: 'Shark Airfryer',
+        shop_name: 'SharkNinja DE',
+        sale_price: 149,
+        original_price: 229,
+        discount_percent: 35,
+        currency: 'EUR',
+        hidden: false,
+        last_verified: '2026-12-17T10:00:00Z',
+        last_verify_outcome: 'ok-live',
+        merchant_id: '19810',
+      },
+    ];
+    const checkpoints: unknown[] = [];
+    const attemptedUrls: string[] = [];
+    let discordOk = false;
+    const channels = {
+      tgToken: 'tg-tok',
+      tgChat: '12345',
+      discordUrl: 'https://discord.example/webhook',
+      waToken: '',
+      waPhoneId: '',
+      waRecipients: [],
+      distributionWebhookUrl: '',
+    };
+    const cycle1 = await runBroadcastCycle({
+      deals: candidateDeals,
+      promos: [],
+      prevMeta: { ids: [], byChannel: {} },
+      channels,
+      now: new Date('2026-12-17T12:00:00Z'),
+      fetchImpl: async (url: string) => {
+        attemptedUrls.push(url);
+        if (url.includes('discord.example') && !discordOk) {
+          return new Response('boom', { status: 500 });
+        }
+        return new Response('ok', { status: 200 });
+      },
+      persistProgressFn: async (meta: unknown) => {
+        checkpoints.push(meta);
+      },
+    });
+    expect(cycle1.broadcasted).toBe(0);
+    expect(cycle1.partialCount).toBe(1);
+    expect(cycle1.meta.byChannel['awin:DE:adv19810:alert1']).toEqual(['telegram']);
+    expect(checkpoints).toHaveLength(1);
+
+    attemptedUrls.length = 0;
+    discordOk = true;
+    const cycle2 = await runBroadcastCycle({
+      deals: candidateDeals,
+      promos: [],
+      prevMeta: cycle1.meta,
+      channels,
+      now: new Date('2026-12-17T12:05:00Z'),
+      fetchImpl: async (url: string) => {
+        attemptedUrls.push(url);
+        return new Response('ok', { status: 200 });
+      },
+      persistProgressFn: async (meta: unknown) => {
+        checkpoints.push(meta);
+      },
+    });
+    expect(attemptedUrls).toEqual(['https://discord.example/webhook']);
+    expect(cycle2.broadcasted).toBe(1);
+    expect(cycle2.meta.ids).toContain('awin:DE:adv19810:alert1');
+
+    await expect(
+      runBroadcastCycle({
+        deals: candidateDeals,
+        promos: [],
+        prevMeta: { ids: [], byChannel: {} },
+        channels: { ...channels, tgToken: '', tgChat: '' },
+        now: new Date('2026-12-17T12:10:00Z'),
+        fetchImpl: async () => new Response('down', { status: 503 }),
+      }),
+    ).rejects.toThrow(/failed/i);
+
+    const conflictRes = await acceptInvitations({
+      token: 'fake-token',
+      approvedIds: [77777],
+      dryRun: true,
+      fetchImpl: async (url: string) => {
+        if (url.includes('programmedetails')) {
+          return new Response(
+            JSON.stringify({
+              primaryRegion: { countryCode: 'US' },
+              currencyCode: 'USD',
+              commissionRange: [{ min: 8, max: 8, type: 'percentage' }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 77777,
+                name: 'Hardware Store',
+                primaryRegion: { countryCode: 'DE' },
+                currencyCode: 'EUR',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(conflictRes).toMatchObject([{ id: 77777, status: 'rejected', reason: 'metadata_conflict' }]);
+
+    const txTopEurWithMixedParts = normalizeAwinTransaction({
+      id: 'tx-top-mixed',
+      advertiserId: 19810,
+      commissionStatus: 'approved',
+      commissionAmount: { amount: 14, currency: 'EUR' },
+      transactionParts: [
+        { commissionAmount: { amount: 5, currency: 'EUR' }, amount: { amount: 50, currency: 'EUR' } },
+        { commissionAmount: { amount: 9, currency: 'USD' }, amount: { amount: 90, currency: 'USD' } },
+      ],
+      transactionDate: '2026-12-15T10:00:00Z',
+    });
+    expect(txTopEurWithMixedParts.currency).toBe('EUR/USD');
+
+    const txEurCommForeignSale = normalizeAwinTransaction({
+      id: 'tx-eur-comm-gbp-sale',
+      advertiserId: 19810,
+      commissionStatus: 'approved',
+      commissionAmount: { amount: 8.5, currency: 'EUR' },
+      saleAmount: { amount: 100, currency: 'GBP' },
+      transactionDate: '2026-12-15T10:00:00Z',
+    });
+    expect(txEurCommForeignSale.currency).toBe('EUR');
+    expect(txEurCommForeignSale.commission_earned).toBe(8.5);
+    expect(txEurCommForeignSale.sale_amount).toBeNull();
   });
 });

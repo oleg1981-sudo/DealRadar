@@ -6,6 +6,8 @@ const h = vi.hoisted(() => ({
   queriedId: null as string | null,
   queriedCurrency: undefined as string | undefined,
   resolvedCurrency: 'EUR' as string | undefined,
+  resolutionError: false,
+  cacheSetCalls: 0,
   lastCacheKey: null as string | null,
   rateOk: true,
 }));
@@ -16,7 +18,15 @@ vi.mock('@/lib/db/price-history.repo', () => ({
     h.queriedCurrency = currency;
     return h.points;
   }),
-  resolveProductCurrency: vi.fn(async () => h.resolvedCurrency),
+  resolveProductCurrency: vi.fn(async () => {
+    if (h.resolutionError) throw new Error('db down');
+    return h.resolvedCurrency;
+  }),
+  resolveProductCurrencyState: vi.fn(async () => {
+    if (h.resolutionError) return { status: 'error' as const, message: 'db down' };
+    if (h.resolvedCurrency) return { status: 'found' as const, currency: h.resolvedCurrency };
+    return { status: 'not_found' as const };
+  }),
 }));
 
 vi.mock('@/lib/cache/redis', () => ({
@@ -26,7 +36,9 @@ vi.mock('@/lib/cache/redis', () => ({
     return k;
   },
   cacheGet: vi.fn(async () => null),
-  cacheSet: vi.fn(async () => undefined),
+  cacheSet: vi.fn(async () => {
+    h.cacheSetCalls += 1;
+  }),
   rateLimitPublicApi: vi.fn(async () => ({ success: h.rateOk })),
 }));
 
@@ -36,6 +48,8 @@ beforeEach(() => {
   h.queriedId = null;
   h.queriedCurrency = undefined;
   h.resolvedCurrency = 'EUR';
+  h.resolutionError = false;
+  h.cacheSetCalls = 0;
   h.lastCacheKey = null;
   h.rateOk = true;
 });
@@ -95,5 +109,23 @@ describe('GET /api/price-history', () => {
     );
     expect(badCur.status).toBe(400);
     expect((await badCur.json()).error).toBe('bad_currency');
+  });
+
+  it('refuses unscoped mixed-currency queries and suppresses caching on lookup failure or absent deal', async () => {
+    h.resolutionError = true;
+    const errRes = await GET(new NextRequest('https://dealradar.me/api/price-history?productId=awin:12345'));
+    expect(errRes.status).toBe(503);
+    expect(errRes.headers.get('cache-control')).toBe('private, no-store');
+    expect(h.queriedId).toBeNull();
+    expect(h.cacheSetCalls).toBe(0);
+
+    h.resolutionError = false;
+    h.resolvedCurrency = undefined;
+    const missingRes = await GET(new NextRequest('https://dealradar.me/api/price-history?productId=awin:12345'));
+    expect(missingRes.status).toBe(200);
+    expect(missingRes.headers.get('cache-control')).toBe('private, no-store');
+    expect(await missingRes.json()).toEqual({ points: [], cached: false });
+    expect(h.queriedId).toBeNull();
+    expect(h.cacheSetCalls).toBe(0);
   });
 });

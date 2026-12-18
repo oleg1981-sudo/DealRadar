@@ -52,7 +52,12 @@ export async function createTravelSignup(s: TravelSignup): Promise<SignupResult>
  * Called by the scheduled retention workflow via /api/purge-alerts.
  */
 export async function purgeStaleTravelSignups(retentionDays = 365, notifiedDays = 30): Promise<number> {
-  if (!supabaseConfigured()) return 0;
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('[travel-signups.repo] Supabase is required in production');
+    }
+    return 0;
+  }
   const { data, error } = await supabase().rpc('purge_stale_travel_signups', {
     retention_days: retentionDays,
     notified_days: notifiedDays,

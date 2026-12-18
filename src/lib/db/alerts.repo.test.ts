@@ -12,6 +12,8 @@ const h = vi.hoisted(() => ({
   pendingRanges: [] as [number, number][],
   subscriberRanges: [] as [number, number][],
   canonicalDealsOverride: null as NormalizedDeal[] | null,
+  emailOk: true,
+  mutationAffectedRows: [{ id: 'ok' }] as any[],
 }));
 
 vi.mock('server-only', () => ({}));
@@ -46,6 +48,7 @@ vi.mock('./deals.repo', () => ({
 }));
 vi.mock('../email/send', () => ({
   sendEmail: vi.fn(async (msg: any) => {
+    if (!h.emailOk) return false;
     h.emails.push(msg);
     return true;
   }),
@@ -61,16 +64,21 @@ vi.mock('./supabase', () => ({
       _vals: undefined,
       _range: null as [number, number] | null,
       select(cols?: string) {
-        if (b._op !== 'update') {
+        if (b._op !== 'update' && b._op !== 'upsert') {
           b._op = 'select';
           b._cols = cols || '';
           b._eqs = [];
         }
         return b;
       },
-      upsert(vals: any) { h.upserts.push(vals); return Promise.resolve({ error: null }); },
+      upsert(vals: any) {
+        h.upserts.push(vals);
+        b._op = 'upsert';
+        return b;
+      },
       update(vals: any) { b._op = 'update'; b._vals = vals; b._eqs = []; return b; },
       in() { return b; },
+      or() { return b; },
       order() { return b; },
       range(from: number, to: number) {
         b._range = [from, to];
@@ -90,7 +98,7 @@ vi.mock('./supabase', () => ({
           const slice = b._range ? h.rows.slice(b._range[0], b._range[1] + 1) : h.rows;
           resolve({ data: slice, error: null });
         } else {
-          resolve({ data: [{ id: 'ok' }], error: null });
+          resolve({ data: h.mutationAffectedRows, error: null });
         }
       },
     };
@@ -143,19 +151,35 @@ beforeEach(() => {
   h.pendingRanges.length = 0;
   h.subscriberRanges.length = 0;
   h.canonicalDealsOverride = null;
+  h.emailOk = true;
+  h.mutationAffectedRows = [{ id: 'ok' }];
 });
 
 describe('notifyPriceDrops', () => {
-  it('emails exactly once for a qualifying drop and marks that alert notified', async () => {
+  it('acquires a delivery_claimed_at lease before emailing and finalizes notified=true only after successful send', async () => {
     h.rows.push({ id: 'a1', email: 'a@example.com', target_price: 100, product_id: 'p1', locale: 'de' });
     const sent = await notifyPriceDrops([deal('p1', 80)]); // 80 < 100 → qualifies
     expect(sent).toBe(1);
     expect(h.emails).toHaveLength(1);
     expect(h.emails[0].to).toBe('a@example.com');
     expect(h.emails[0].subject).toContain('Product p1');
-    expect(h.updates).toHaveLength(1);
+    expect(h.updates).toHaveLength(2);
     expect(h.updates[0].id).toBe('a1');
-    expect(h.updates[0].vals.notified).toBe(true);
+    expect(typeof h.updates[0].vals.delivery_claimed_at).toBe('string');
+    expect(h.updates[0].vals.notified).toBeUndefined();
+    expect(h.updates[1].id).toBe('a1');
+    expect(h.updates[1].vals.notified).toBe(true);
+    expect(h.updates[1].vals.delivery_claimed_at).toBeNull();
+  });
+
+  it('releases delivery_claimed_at without touching notified when sendEmail fails', async () => {
+    h.emailOk = false;
+    h.rows.push({ id: 'a-fail', email: 'a@example.com', target_price: 100, product_id: 'p1', locale: 'de' });
+    const sent = await notifyPriceDrops([deal('p1', 80)]);
+    expect(sent).toBe(0);
+    expect(h.updates).toHaveLength(2);
+    expect(typeof h.updates[0].vals.delivery_claimed_at).toBe('string');
+    expect(h.updates[1].vals).toEqual({ delivery_claimed_at: null });
   });
 
   it('does NOT email when the sale price is at or above the target (strict threshold)', async () => {
@@ -189,8 +213,8 @@ describe('notifyPendingAlerts', () => {
     }
     await notifyPendingAlerts();
     expect(h.pendingRanges).toEqual([
-      [0, 999],
-      [1000, 1999],
+      [0, 899],
+      [900, 1799],
     ]);
     expect(h.dealsByIdsCalls).toHaveLength(1);
     expect(h.dealsByIdsCalls[0]).toHaveLength(1205);

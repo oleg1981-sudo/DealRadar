@@ -93,22 +93,22 @@ function normalizeAwinTransaction(tx) {
     commCurrencies.push(
       tx.commissionAmount?.currency ? String(tx.commissionAmount.currency).trim().toUpperCase() : 'UNKNOWN',
     );
-  } else {
-    for (const p of parts) {
-      const amt = Number(p?.commissionAmount?.amount || 0);
-      const cur = p?.commissionAmount?.currency ? String(p.commissionAmount.currency).trim().toUpperCase() : '';
-      if (cur) commCurrencies.push(cur);
-      else if (amt !== 0) commCurrencies.push('UNKNOWN');
-    }
+  }
+  for (const p of parts) {
+    const hasPartComm = p?.commissionAmount?.amount !== undefined && p?.commissionAmount?.amount !== null;
+    if (!hasPartComm) continue;
+    const amt = Number(p.commissionAmount.amount || 0);
+    const cur = p?.commissionAmount?.currency ? String(p.commissionAmount.currency).trim().toUpperCase() : '';
+    if (cur) commCurrencies.push(cur);
+    else if (amt !== 0) commCurrencies.push('UNKNOWN');
   }
 
   const saleCurrencies = [];
-  if (hasTopSale) {
-    if (tx.saleAmount?.currency) saleCurrencies.push(String(tx.saleAmount.currency).trim().toUpperCase());
-  } else {
-    for (const p of parts) {
-      if (p?.amount?.currency) saleCurrencies.push(String(p.amount.currency).trim().toUpperCase());
-    }
+  if (hasTopSale && tx.saleAmount?.currency) {
+    saleCurrencies.push(String(tx.saleAmount.currency).trim().toUpperCase());
+  }
+  for (const p of parts) {
+    if (p?.amount?.currency) saleCurrencies.push(String(p.amount.currency).trim().toUpperCase());
   }
 
   const distinctComm = [...new Set(commCurrencies.filter(Boolean))];
@@ -116,6 +116,7 @@ function normalizeAwinTransaction(tx) {
   const numericCommission = Number(rawCommission || 0);
 
   let currency = null;
+  let saleCurrencyMatchesComm = true;
   if (distinctComm.includes('UNKNOWN')) {
     currency = null;
   } else if (distinctComm.length > 1) {
@@ -123,12 +124,18 @@ function normalizeAwinTransaction(tx) {
   } else if (distinctComm.length === 1) {
     const commCur = distinctComm[0];
     const saleCur = distinctSale.length > 1 ? distinctSale.sort().join('/') : (distinctSale[0] || null);
-    currency = saleCur && saleCur !== commCur ? `${commCur}/${saleCur}` : commCur;
+    if (saleCur && saleCur !== commCur) {
+      saleCurrencyMatchesComm = false;
+    }
+    // `currency` tracks the verified commission payout currency; when the shopper basket was in a foreign
+    // currency (e.g. GBP sale converted by AWIN into EUR publisher commission), keep `currency = commCur`
+    // and omit `sale_amount` rather than storing a foreign-currency basket figure under EUR.
+    currency = commCur;
   } else if (numericCommission === 0 && distinctSale.length === 1) {
     currency = distinctSale[0];
   }
 
-    const clickRefs = tx.clickRefs || {};
+  const clickRefs = tx.clickRefs || {};
   const clickref = clickRefs.clickRef ? String(clickRefs.clickRef) : null;
   const clickref2 = clickRefs.clickRef2 ? String(clickRefs.clickRef2) : null;
   const clickref4 = clickRefs.clickRef4 ? String(clickRefs.clickRef4) : null;
@@ -142,7 +149,7 @@ function normalizeAwinTransaction(tx) {
     commission_earned: Number(Math.max(0, Math.abs(numericCommission)).toFixed(2)),
     status,
     advertiser_id: tx.advertiserId != null ? String(tx.advertiserId) : null,
-    sale_amount: Number(Math.max(0, Number(rawSale || 0)).toFixed(2)),
+    sale_amount: saleCurrencyMatchesComm ? Number(Math.max(0, Number(rawSale || 0)).toFixed(2)) : null,
     currency,
     clickref,
     clickref2,
@@ -170,6 +177,7 @@ function summarizeLedger(transactions, clicksByAdvertiser = new Map(), options =
         declinedEur: 0,
         cohortWeightedEur: 0,
         nonEurCount: 0,
+        undatedCount: 0,
         count: 0,
       });
     }
@@ -189,6 +197,10 @@ function summarizeLedger(transactions, clicksByAdvertiser = new Map(), options =
     }
     const amt = Number(tx.commission_earned || 0);
     const txMs = tx.transaction_date ? Date.parse(tx.transaction_date) : NaN;
+    if (windowStartMs !== null && !Number.isFinite(txMs)) {
+      row.undatedCount++;
+      continue;
+    }
     const inClickCohort =
       windowStartMs === null || (Number.isFinite(txMs) && txMs >= windowStartMs);
 
@@ -219,6 +231,13 @@ let lastRequestAt = 0;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function resolveProgrammeEpcEur(details, prog) {
+  const rawCur = details?.programmeInfo?.currencyCode ?? prog?.currencyCode ?? null;
+  const progCur = rawCur ? String(rawCur).trim().toUpperCase() : '';
+  if (progCur !== 'EUR') return null;
+  return finiteOrNull(details?.kpi?.epc);
 }
 
 function extractCommissionBounds(details, groups) {
@@ -425,16 +444,13 @@ async function main() {
         bounds = extractCommissionBounds(details, groups);
       }
       const kpi = details?.kpi || {};
-      const progCur = String(details?.programmeInfo?.currencyCode ?? prog?.currencyCode ?? 'EUR')
-        .trim()
-        .toUpperCase();
       programmeMetrics.push({
         programme_id: prog.id,
         commission_min_pct: bounds.minPct,
         commission_max_pct: bounds.maxPct,
         validation_days: finiteOrNull(kpi.validationDays),
         approval_rate: finiteOrNull(kpi.approvalPercentage),
-        epc_eur: progCur === 'EUR' ? finiteOrNull(kpi.epc) : null,
+        epc_eur: resolveProgrammeEpcEur(details, prog),
       });
     } catch (e) {
       console.warn(`[reconcile] skipped programmedetails for ${prog.id}: ${e.message}`);
@@ -522,6 +538,7 @@ module.exports = {
   mapStatus,
   normalizeAwinTransaction,
   summarizeLedger,
+  resolveProgrammeEpcEur,
   extractCommissionBounds,
   upsertTransactionsResilient,
 };

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: awin-data-plane
+  group: publish-deal-alerts
   cancel-in-progress: false
 
 permissions:

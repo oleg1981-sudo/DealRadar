@@ -812,12 +812,13 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
     if (!pf.error) pf.taken = takenByFeed.get(pf.feed) || 0;
   }
 
-  return { rows, enhancedRows, advertiserIds, unmapped, perFeed, legacyScannedById, staleFeeds, staleFeedAdvIds, feedBytes: totalFeedBytes };
+  const preCapRows = [...bestEnhanced.map((c) => c.row), ...bestLegacy.map((c) => c.row)];
+  return { rows, enhancedRows, preCapRows, advertiserIds, unmapped, perFeed, legacyScannedById, staleFeeds, staleFeedAdvIds, feedBytes: totalFeedBytes };
 }
 
 /**
  * Persist the feed's compressed byte size to a tiny ops_metrics KV table so
- * scripts/check-budgets.mjs can compare it against the 350MB/run AWIN-egress
+ * scripts/check-budgets.mjs can compare it against the 600MB/run AWIN-egress
  * budget (NFR-COST-2) without this script and that one needing to share any
  * other state. Best-effort: a failure here must never fail the ingest run —
  * it only means one cost-guardrail check reports "unmeasured" on its next
@@ -918,6 +919,87 @@ async function fetchExistingPrices({ supaUrl = SUPABASE_URL, key = KEY, fetchFn 
   return out;
 }
 
+function planIngestMerge(retainedAll, existing, { runNow = new Date(), staleAdvIds = new Set() } = {}) {
+  const all = retainedAll || [];
+  let preserved = 0;
+  let galleriesKept = 0;
+  let verificationReset = 0;
+  const staleDiscountDemoteIds = new Set();
+  const resetVerifyIds = new Set();
+
+  for (const d of all) {
+    const e = existing && typeof existing.get === 'function' ? existing.get(d.product_id) : null;
+    if (!e) continue;
+    const verifiedMs = e.last_verified ? Date.parse(e.last_verified) : NaN;
+    const outcomeValid = e.last_verify_outcome === 'ok-live' || e.last_verify_outcome === 'no-discount';
+    const freshVerified =
+      outcomeValid &&
+      Number.isFinite(verifiedMs) &&
+      verifiedMs >= (runNow.getTime() - PRICE_FREEZE_TTL_MS) &&
+      verifiedMs <= (runNow.getTime() + 300_000);
+    const sameCurrency =
+      !e.currency || !d.currency || String(e.currency).toUpperCase() === String(d.currency).toUpperCase();
+    if (freshVerified && sameCurrency && Number.isFinite(e.sale_price)) {
+      d.sale_price = e.sale_price;
+      d.original_price = e.original_price;
+      d.discount_percent = e.discount_percent;
+      d.reference_price_basis = e.reference_price_basis ?? null;
+      preserved++;
+    } else {
+      if (Number(d.discount_percent) <= 0 && Number(e.discount_percent) > 0) {
+        staleDiscountDemoteIds.add(d.product_id);
+      }
+      const priceOrCurrencyChanged =
+        !sameCurrency ||
+        !Number.isFinite(e.sale_price) ||
+        Math.abs(Number(d.sale_price) - Number(e.sale_price)) > 0.004 ||
+        (Number.isFinite(e.original_price) && Math.abs(Number(d.original_price) - Number(e.original_price)) > 0.004);
+      if (priceOrCurrencyChanged && (e.last_verified || e.last_verify_outcome)) {
+        resetVerifyIds.add(d.product_id);
+        verificationReset++;
+      }
+    }
+    if (e.gallery && e.gallery.length > (d.gallery?.length ?? 0)) {
+      d.gallery = e.gallery;
+      galleriesKept++;
+    }
+  }
+
+  const updates = [];
+  const updatesResetVerify = [];
+  const hiddenNew = [];
+  const hiddenResetVerify = [];
+  for (const d of all) {
+    const hasExisting = Boolean(existing && typeof existing.has === 'function' && existing.has(d.product_id));
+    const mustHide =
+      isRowCategoryDefaulted(d) ||
+      (!hasExisting && shouldHideNewDeal(d, staleAdvIds)) ||
+      staleDiscountDemoteIds.has(d.product_id);
+    const mustResetVerify = resetVerifyIds.has(d.product_id);
+    if (mustHide) {
+      if (mustResetVerify) {
+        hiddenResetVerify.push({ ...d, hidden: true, last_verified: null, last_verify_outcome: null });
+      } else {
+        hiddenNew.push({ ...d, hidden: true });
+      }
+    } else if (mustResetVerify) {
+      updatesResetVerify.push({ ...d, last_verified: null, last_verify_outcome: null });
+    } else {
+      updates.push(d);
+    }
+  }
+
+  return {
+    updates,
+    updatesResetVerify,
+    hiddenNew,
+    hiddenResetVerify,
+    preserved,
+    galleriesKept,
+    verificationReset,
+  };
+}
+
 // ── main ───────────────────────────────────────────────────────────────────────
 if (IS_MAIN) {
   if (!FEED_URL) {
@@ -999,6 +1081,7 @@ async function main() {
     legacyRows = legacyRows.filter((r) => !feedListPass.advertiserIds.has(String(r.merchant_id || '')));
     excludedLegacy = before - legacyRows.length;
   }
+  const preCapCidRows = [...legacyRows];
   // Apply consistent per-merchant caps & high-EV slices on the cid pass too.
   legacyRows = applyMerchantCapsAndSlices(legacyRows);
   for (const deal of legacyRows) {
@@ -1031,65 +1114,31 @@ async function main() {
     [...legacyRows, ...(feedListPass ? feedListPass.rows : []), ...enhancedRows]
       .map((r) => [r.product_id, r]),
   ).values()];
-  recordRetainedCategoryStats(retainedAll);
+  // Evaluate Rule #1 category fall-through statistics on pre-cap deduped candidates so
+  // capSub25Rows (which prioritizes non-defaulted rows up to 1,000) can never mask a >50% defaulted merchant.
+  const preCapAll = [...new Map(
+    [...preCapCidRows, ...(feedListPass && Array.isArray(feedListPass.preCapRows) ? feedListPass.preCapRows : [])]
+      .map((r) => [r.product_id, r]),
+  ).values()];
+  recordRetainedCategoryStats(preCapAll.length > 0 ? preCapAll : retainedAll);
 
   // Upsert in batches AFTER parsing (the parser callback is synchronous).
   if (DO_UPSERT) {
-    // Dedupe by product_id: advertisers sometimes list the SAME feed twice
-    // (Lyra Pet: 102589+104303) — duplicate keys in one PostgREST payload 400.
     const all = retainedAll;
     const upsertedIds = new Set(all.map((r) => r.product_id));
-    // Preserve verified prices for products we already have; the feed price is
-    // only used for brand-new products (until the verifier first checks them).
-    let preserved = 0, galleriesKept = 0;
-    const staleDiscountDemoteIds = new Set();
-    for (const d of all) {
-      const e = existing.get(d.product_id);
-      if (!e) continue;
-      const verifiedMs = e.last_verified ? Date.parse(e.last_verified) : NaN;
-      const outcomeValid = e.last_verify_outcome === 'ok-live' || e.last_verify_outcome === 'no-discount';
-      const freshVerified =
-        outcomeValid && Number.isFinite(verifiedMs) && verifiedMs >= (runNow.getTime() - PRICE_FREEZE_TTL_MS);
-      const sameCurrency =
-        !e.currency || !d.currency || String(e.currency).toUpperCase() === String(d.currency).toUpperCase();
-      if (freshVerified && sameCurrency && Number.isFinite(e.sale_price)) {
-        d.sale_price = e.sale_price;
-        d.original_price = e.original_price;
-        d.discount_percent = e.discount_percent;
-        d.reference_price_basis = e.reference_price_basis ?? null;
-        preserved++;
-      } else if (Number(d.discount_percent) <= 0 && Number(e.discount_percent) > 0) {
-        staleDiscountDemoteIds.add(d.product_id);
-      }
-      // Keep the enriched gallery when it holds MORE images than the feed's.
-      if (e.gallery && e.gallery.length > (d.gallery?.length ?? 0)) {
-        d.gallery = e.gallery;
-        galleriesKept++;
-      }
-    }
-    // Hidden-split (ingest-v2): brand-new enhanced rows with no provable
-    // discount land HIDDEN — populated, price-tracked, verifier-visited, but
-    // not published until the live-shop verifier finds a genuine compare-at
-    // discount (it un-hides + sets prices itself). Existing rows whose
-    // verifier-only discount expired (>72h unverified) or whose category is
-    // still defaulted also stay/re-hide cleanly.
-    // Separate flushes: PostgREST needs uniform keys per request.
-    const updates = [];
-    const hiddenNew = [];
     const staleAdvIds = feedListPass?.staleFeedAdvIds ?? new Set();
-    for (const d of all) {
-      if (
-        isRowCategoryDefaulted(d) ||
-        (!existing.has(d.product_id) && shouldHideNewDeal(d, staleAdvIds)) ||
-        staleDiscountDemoteIds.has(d.product_id)
-      ) {
-        hiddenNew.push({ ...d, hidden: true });
-      } else {
-        updates.push(d);
-      }
-    }
-    const total = updates.length + hiddenNew.length;
-    for (const group of [hiddenNew, updates]) {
+    const mergePlan = planIngestMerge(all, existing, { runNow, staleAdvIds });
+    const {
+      updates,
+      updatesResetVerify,
+      hiddenNew,
+      hiddenResetVerify,
+      preserved,
+      galleriesKept,
+      verificationReset,
+    } = mergePlan;
+    const total = updates.length + updatesResetVerify.length + hiddenNew.length + hiddenResetVerify.length;
+    for (const group of [hiddenNew, hiddenResetVerify, updates, updatesResetVerify]) {
       for (let i = 0; i < group.length; i += BATCH) {
         batch = group.slice(i, i + BATCH);
         await flush();
@@ -1097,13 +1146,15 @@ async function main() {
       }
     }
     process.stdout.write('\n');
-    if (hiddenNew.length) console.log(`[awin] enhanced: ${hiddenNew.length} new products inserted HIDDEN (await verifier-proven discounts)`);
+    const totalHiddenUpserts = hiddenNew.length + hiddenResetVerify.length;
+    if (totalHiddenUpserts) console.log(`[awin] enhanced: ${totalHiddenUpserts} products upserted HIDDEN (await verifier-proven discounts)`);
+    if (verificationReset) console.log(`[awin] invalidated stale verification metadata on ${verificationReset} price-changed deal(s)`);
 
-    // Self-heal stale categories on existing visible deals outside today's feed slice (e.g. soft-membership
-    // rows kept alive by verify-awin) whenever advertiserCategory or nameOverrideCategory overrides them.
+    // Self-heal stale categories on existing deals outside today's feed slice (both visible and hidden,
+    // so verify-awin cannot later un-hide a hidden row under a stale pre-rule category).
     const recatBySlug = new Map();
     for (const [pid, e] of existing.entries()) {
-      if (e.hidden || upsertedIds.has(pid)) continue;
+      if (upsertedIds.has(pid)) continue;
       const targetCat = advertiserCategory(e.shop_name) || nameOverrideCategory(e.product_name);
       if (targetCat && targetCat !== e.category) {
         if (!recatBySlug.has(targetCat)) recatBySlug.set(targetCat, []);
@@ -1155,7 +1206,7 @@ async function main() {
           meta: {
             ranAt: new Date().toISOString(),
             scanned, kept, upserted, excludedLegacy,
-            hiddenNew: hiddenNew.length,
+            hiddenNew: hiddenNew.length + hiddenResetVerify.length,
             feeds: feedListPass ? feedListPass.perFeed : null,
             enhancedUnmapped: feedListPass ? Object.fromEntries(feedListPass.unmapped) : null,
             legacyScannedById: Object.fromEntries(legacyScannedById),
@@ -1302,6 +1353,9 @@ module.exports = {
   capSub25Rows,
   shouldHideNewDeal,
   extractStaleFeeds,
+  planIngestMerge,
+  recordRetainedCategoryStats,
+  reportUncategorised,
   HIGH_EV_LEGACY_ALLOWLIST,
   HIGH_EV_ALLOWLIST_CAPS,
   HIGH_EV_ZERO_CAP,
