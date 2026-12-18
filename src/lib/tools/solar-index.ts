@@ -18,6 +18,12 @@ const STORAGE_KEYWORD_RE =
 const NON_STORAGE_ACCESSORY_TITLE_RE =
   /\b(?:mikro[-\s]*wechselrichter|micro[-\s]*inverter|solarkabel|anschlusskabel|verl[äa]ngerungskabel|halterung\w*|montageset\w*|solarhalterung\w*|laderegler|mppt[-\s]*laderegler)\b/i;
 
+const EXPLICIT_STORAGE_BUNDLE_TITLE_RE =
+  /(?:\b(?:mit|inkl(?:usive|\.)?|including)\s+[^/,\n]{0,40}\b(?:speicher\w*|batterie\w*|akku\w*|solarbank\w*)\b|\+\s*[^/,\n]{0,30}\b(?:speicher\w*|batterie\w*|akku\w*|solarbank\w*)\b)/i;
+
+const BATTERY_FREE_OR_COMPAT_ONLY_RE =
+  /\b(?:ohne\s+(?:batterie\w*|akku\w*|speicher\w*|stromspeicher\w*)|without\s+(?:battery|batteries|storage)|kompatibel\s+mit|passend\s+f[üu]r|zubeh[öo]r\s+f[üu]r|ersatzkabel\w*|wandhalterung\w*)\b/i;
+
 const EXPANSION_CLAUSE_RE =
   /(?:(?:erweiterbar|ausbaubar|expandable|scalable)\b[^.\n,;()/]{0,60}?\d+(?:[.,]\d+)?\s*k?wh\b|\bbis\s+zu\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:erweiterbar|ausbaubar|gesamtkapazit[äa]t|max\.?\s*kapazit[äa]t)?\b|\bup\s+to\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:expandable|max(?:imum)?\s*capacity)\b)/gi;
 
@@ -42,7 +48,19 @@ function extractNominalVoltage(text: string): number | null {
   return Number.isFinite(v) && v >= 6 && v <= 96 ? v : null;
 }
 
+function extractPackCountMultiplier(text: string): number | null {
+  const m =
+    text.match(/(?<![\d.,])([2-9]|1[0-6])\s*er[-\s]*(?:set|pack|paket|bundle|packung)\b/i) ??
+    text.match(/(?<![\d.,])([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk\.?|pcs)\b/i) ??
+    text.match(/\(\s*([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk\.?|pcs)\s*\)/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isInteger(n) && n >= 2 && n <= 16 ? n : null;
+}
+
 function parseSingleSegmentWh(segment: string, fallbackVoltage: number | null = null): number | null {
+  const packMult = extractPackCountMultiplier(segment) ?? 1;
+
   // 1. Explicit nominal rating ("9.6 kWh Nennwert", "9,6 kWh Nennkapazität")
   const nominalMatch = segment.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d{1,3})?)\s*kwh\s*(?:nennwert|nennkapazit[äa]t)\b/i);
   if (nominalMatch) {
@@ -68,21 +86,33 @@ function parseSingleSegmentWh(segment: string, fallbackVoltage: number | null = 
     if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
   }
 
-  // 3. Explicit Wh (e.g., "1280 Wh", "2048Wh")
+  // 3. Multipack N x <V>V <Ah>Ah (e.g., "2x 12V 100Ah", "LiFePO4 2 x 12,8V 100Ah") — must precede single Wh/kWh/V*Ah
+  const multiVoltAh = segment.match(
+    /(?<![\d.,vV])([2-9]|1[0-6])\s*[x×*]\s*(\d{1,2}(?:[.,]\d)?)\s*v\s*[-/×x*]?\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i,
+  );
+  if (multiVoltAh) {
+    const count = Number(multiVoltAh[1]);
+    const v = Number(multiVoltAh[2].replace(',', '.'));
+    const ah = Number(multiVoltAh[3].replace(',', '.'));
+    const wh = Math.round(count * v * ah);
+    if (v >= 6 && v <= 96 && Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
+  }
+
+  // 4. Explicit Wh (e.g., "1280 Wh", "2048Wh"), scaled by explicit pack multiplier ("2er Set", "4 Stück") when present
   const whMatch = segment.match(/(?<![\d.,])(\d{3,5}(?:[.,]\d+)?)\s*wh\b/i);
   if (whMatch) {
-    const val = Number(whMatch[1].replace(',', '.'));
+    const val = Number(whMatch[1].replace(',', '.')) * packMult;
     if (Number.isFinite(val) && val >= MIN_CAPACITY_WH && val <= MAX_CAPACITY_WH) return Math.round(val);
   }
 
-  // 4. Explicit kWh (e.g., "2.56 kWh", "7.2 kWh", "28.8 kWh")
+  // 5. Explicit kWh (e.g., "2.56 kWh", "7.2 kWh", "28.8 kWh"), scaled by explicit pack multiplier when present
   const kwhMatch = segment.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d{1,3})?)\s*kwh\b/i);
   if (kwhMatch) {
-    const val = Number(kwhMatch[1].replace(',', '.')) * 1000;
+    const val = Number(kwhMatch[1].replace(',', '.')) * 1000 * packMult;
     if (Number.isFinite(val) && val >= MIN_CAPACITY_WH && val <= MAX_CAPACITY_WH) return Math.round(val);
   }
 
-  // 5. Multipack N x <Ah>Ah combined with voltage (e.g., "12V ... 4 x 200Ah" or "(2x300Ah)" with 12V base)
+  // 6. Multipack N x <Ah>Ah combined with voltage (e.g., "12V ... 4 x 200Ah" or "(2x300Ah)" with 12V base)
   const voltage = extractNominalVoltage(segment) ?? fallbackVoltage;
   const multiAh = segment.match(/(?<![\d.,vV])([2-9]|1[0-6])\s*[x×*]\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i);
   if (voltage != null && multiAh) {
@@ -92,14 +122,14 @@ function parseSingleSegmentWh(segment: string, fallbackVoltage: number | null = 
     if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
   }
 
-  // 6. Single Volt x Ah (e.g., "12V 100Ah", "12,8V 200Ah", "24V-100Ah", "48V / 100Ah")
+  // 7. Single Volt x Ah (e.g., "12V 100Ah", "12,8V 200Ah", "24V-100Ah", "48V / 100Ah"), scaled by pack multiplier ("2er Set", "4 Stück")
   const vaMatch =
     segment.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d)?)\s*v\s*[-/×x*]?\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i) ??
     segment.match(/(?<![\d.,])(\d{2,4}(?:[.,]\d)?)\s*ah\s*[-/×x*]?\s*(\d{1,2}(?:[.,]\d)?)\s*v\b/i);
   if (vaMatch) {
     const first = Number(vaMatch[1].replace(',', '.'));
     const second = Number(vaMatch[2].replace(',', '.'));
-    const wh = Math.round(first * second);
+    const wh = Math.round(first * second * packMult);
     if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
   }
 
@@ -153,6 +183,19 @@ export function parseEnergyWh(text: string): number | null {
     if (multiWh !== null) return multiWh;
   }
 
+  const multiVoltAhAnywhere = s.match(
+    /(?<![\d.,vV])([2-9]|1[0-6])\s*[x×*]\s*(\d{1,2}(?:[.,]\d)?)\s*v\s*[-/×x*]?\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i,
+  );
+  if (multiVoltAhAnywhere) {
+    const count = Number(multiVoltAhAnywhere[1]);
+    const v = Number(multiVoltAhAnywhere[2].replace(',', '.'));
+    const ah = Number(multiVoltAhAnywhere[3].replace(',', '.'));
+    const multiWh = Math.round(count * v * ah);
+    if (v >= 6 && v <= 96 && Number.isFinite(multiWh) && multiWh >= MIN_CAPACITY_WH && multiWh <= MAX_CAPACITY_WH) {
+      return multiWh;
+    }
+  }
+
   const multiAhAnywhere = s.match(/(?<![\d.,vV])([2-9]|1[0-6])\s*[x×*]\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i);
   if (baseVoltage != null && multiAhAnywhere) {
     const count = Number(multiAhAnywhere[1]);
@@ -175,7 +218,11 @@ export function buildSolarIndexRows(
   for (const deal of deals) {
     if (deal.hidden || deal.salePrice < 50) continue;
     if (String(deal.currency || 'EUR').trim().toUpperCase() !== 'EUR') continue;
-    if (NON_STORAGE_ACCESSORY_TITLE_RE.test(deal.productName) && !STORAGE_KEYWORD_RE.test(deal.productName)) {
+    if (BATTERY_FREE_OR_COMPAT_ONLY_RE.test(deal.productName)) continue;
+    if (
+      NON_STORAGE_ACCESSORY_TITLE_RE.test(deal.productName) &&
+      !EXPLICIT_STORAGE_BUNDLE_TITLE_RE.test(deal.productName)
+    ) {
       continue;
     }
     const text = `${deal.productName} ${deal.description || ''}`;

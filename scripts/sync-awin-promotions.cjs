@@ -217,7 +217,29 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   }
 
   const parsedMinSpend = raw.minSpend != null ? Number(raw.minSpend) : inferredMinSpend;
-  const minSpend = parsedMinSpend != null && Number.isFinite(parsedMinSpend) && parsedMinSpend > 0 ? parsedMinSpend : null;
+  let minSpend = parsedMinSpend != null && Number.isFinite(parsedMinSpend) && parsedMinSpend > 0 ? parsedMinSpend : null;
+
+  const explicitRawCur = raw.currency ?? raw.voucher?.currency ?? raw.amountCurrency ?? null;
+  let currency = explicitRawCur ? String(explicitRawCur).trim().toUpperCase() : null;
+  if (!currency) {
+    const hasEurMarker = /(?:€|\bEUR\b|\bEuro\b)/i.test(`${fullText} ${terms || ''}`);
+    if (!hasEurMarker) {
+      if (/(?:£|\bGBP\b)/i.test(fullText)) currency = 'GBP';
+      else if (/(?:\bCHF\b)/i.test(fullText)) currency = 'CHF';
+      else if (/(?:\$|\bUSD\b)/i.test(fullText)) currency = 'USD';
+      else if (/\bPLN\b/i.test(fullText)) currency = 'PLN';
+    }
+  }
+  if (!currency) currency = 'EUR';
+  if (currency !== 'EUR') {
+    if (discountType === 'fixed') {
+      discountType = null;
+      discountValue = null;
+    }
+    if (raw.minSpend == null) {
+      minSpend = null;
+    }
+  }
 
   return {
     promotion_id: promotionId,
@@ -229,7 +251,7 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     discount_type: discountType,
     discount_value: discountValue,
     min_spend: minSpend,
-    currency: 'EUR',
+    currency,
     attributable: Boolean(raw.voucher?.attributable === true || raw.attributable === true),
     deeplink: raw.urlTracking || raw.url || null,
     terms,
@@ -400,6 +422,9 @@ async function fetchPagedRest(supaUrl, pgHeaders, pathAndQuery) {
 
 async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT', 'CH'], fullRegionScope = true) {
   const all = [];
+  const seenPromoIds = new Set();
+  const observedTotals = new Set();
+  let hasDuplicateIds = false;
   let complete = false;
   for (let page = 1; page <= 20; page++) {
     const res = await fetch(`https://api.awin.com/publisher/${publisherId}/promotions`, {
@@ -436,16 +461,28 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
       complete = false;
       break;
     }
-    for (const item of list) all.push(item);
+    for (const item of list) {
+      all.push(item);
+      const pid = String(item?.promotionId ?? item?.id ?? '').trim();
+      if (pid) {
+        if (seenPromoIds.has(pid)) hasDuplicateIds = true;
+        seenPromoIds.add(pid);
+      }
+    }
     const rawTotal = payload?.pagination?.total;
     const hasExplicitTotal = rawTotal !== undefined && rawTotal !== null && String(rawTotal).trim() !== '';
     const total = hasExplicitTotal ? Number(rawTotal) : NaN;
     if (Number.isFinite(total) && total >= 0) {
-      if (all.length >= total) {
-        complete = true;
+      observedTotals.add(total);
+      if (observedTotals.size > 1) {
+        complete = false;
         break;
       }
-      if (list.length === 0) {
+      if (seenPromoIds.size >= total) {
+        complete = !hasDuplicateIds && all.length === total;
+        break;
+      }
+      if (list.length === 0 || all.length >= total) {
         complete = false;
         break;
       }
@@ -457,19 +494,27 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
       }
     }
   }
-  all._complete = complete && fullRegionScope;
+  all._complete = complete && fullRegionScope && !hasDuplicateIds;
   return all;
 }
 
 function preparePromotionsSyncSnapshot(raw, dachIds = null, nowIso = new Date().toISOString()) {
   const list = Array.isArray(raw) ? raw : [];
-  // Validate routing identifiers BEFORE regional filtering so records lacking advertiserId/promotionId
-  // cannot silently disappear into regional exclusion and trigger false retirement of existing rows.
+  // Validate routing identifiers and uniqueness BEFORE regional filtering so missing or duplicate IDs
+  // cannot silently disappear or masquerade as a complete upstream snapshot for retirement.
   let missingIdentityCount = 0;
+  let duplicateIdentityCount = 0;
+  const seenRawIds = new Set();
   for (const r of list) {
     const pid = String(r?.promotionId ?? r?.id ?? '').trim();
     const aid = String(r?.advertiser?.id ?? r?.advertiserId ?? '').trim();
-    if (!pid || !aid) missingIdentityCount++;
+    if (!pid || !aid) {
+      missingIdentityCount++;
+    } else if (seenRawIds.has(pid)) {
+      duplicateIdentityCount++;
+    } else {
+      seenRawIds.add(pid);
+    }
   }
   const scopedRaw = dachIds
     ? list.filter((r) => {
@@ -478,9 +523,15 @@ function preparePromotionsSyncSnapshot(raw, dachIds = null, nowIso = new Date().
       })
     : list;
   const normalized = scopedRaw.map((r) => normalizePromotion(r, nowIso)).filter(Boolean);
-  const droppedInvalid = missingIdentityCount + (scopedRaw.length - normalized.length);
-  const snapshotComplete = Boolean(raw && raw._complete === true && missingIdentityCount === 0 && scopedRaw.length === normalized.length);
-  return { scopedRaw, normalized, missingIdentityCount, droppedInvalid, snapshotComplete };
+  const droppedInvalid = missingIdentityCount + duplicateIdentityCount + (scopedRaw.length - normalized.length);
+  const snapshotComplete = Boolean(
+    raw &&
+      raw._complete === true &&
+      missingIdentityCount === 0 &&
+      duplicateIdentityCount === 0 &&
+      scopedRaw.length === normalized.length,
+  );
+  return { scopedRaw, normalized, missingIdentityCount, duplicateIdentityCount, droppedInvalid, snapshotComplete };
 }
 
 async function main() {
@@ -549,9 +600,9 @@ async function main() {
     const staleIds = existingActive
       .map((r) => String(r.promotion_id || ''))
       .filter((id) => id && !seenPromoIds.has(id) && /^[\w:.-]+$/.test(id));
-    if (existingActive.length >= 2 && staleIds.length > existingActive.length * 0.5) {
+    if (existingActive.length >= 2 && staleIds.length >= existingActive.length * 0.5) {
       console.warn(
-        `[promotions] skipping mass retirement (${staleIds.length}/${existingActive.length} > 50% drop) to guard against partial upstream response`,
+        `[promotions] skipping mass retirement (${staleIds.length}/${existingActive.length} >= 50% drop) to guard against partial upstream response`,
       );
     } else {
       for (let i = 0; i < staleIds.length; i += 80) {

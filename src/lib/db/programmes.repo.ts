@@ -19,7 +19,7 @@ export interface ProgrammeKpis {
 }
 
 const CACHE_TTL_MS = 60 * 60 * 1000;
-const REST_PAGE = 1000;
+const REST_PAGE = 900;
 
 let cachedKpis: Map<string, ProgrammeKpis> | null = null;
 let cachedAtMs = 0;

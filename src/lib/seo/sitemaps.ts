@@ -1,5 +1,6 @@
 import 'server-only';
-import { getAllDealSlugs, type SitemapDeal } from '@/lib/db/deals.repo';
+import * as dealsRepo from '@/lib/db/deals.repo';
+import type { SitemapDeal } from '@/lib/db/deals.repo';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
 import { CATEGORY_SLUGS } from '@/lib/providers/types';
 import { LOCALES, routing } from '@/i18n/routing';
@@ -79,20 +80,45 @@ export function staticSitemap(activeSetupSlugs?: ReadonlySet<string>): string {
   return URLSET_OPEN + entries.join('\n') + '\n</urlset>\n';
 }
 
-/** Deal slugs in stable (slug-ordered) chunks. */
-export async function dealChunks(): Promise<SitemapDeal[][]> {
+export interface DealChunksResult {
+  chunks: SitemapDeal[][];
+  complete: boolean;
+}
+
+/** Deal slugs in stable (slug-ordered) chunks along with database completeness status. */
+export async function dealChunksWithStatus(): Promise<DealChunksResult> {
   // The repo picks WHICH deals qualify (quality-ranked, round-robined across
   // merchants); it does not return them slug-ordered any more. Sort here so
   // chunk membership stays stable between runs — otherwise a score change
   // reshuffles every deals-N.xml and its lastmod, which teaches crawlers that
   // our lastmod means nothing.
   // Plain codepoint compare, not localeCompare — same order on every runtime.
-  const deals = (await getAllDealSlugs()).sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  let hasResultFn = false;
+  try {
+    hasResultFn = typeof dealsRepo.getAllDealSlugsResult === 'function';
+  } catch {
+    hasResultFn = false;
+  }
+  let rawDeals: SitemapDeal[] = [];
+  let complete = true;
+  if (hasResultFn) {
+    const res = await dealsRepo.getAllDealSlugsResult();
+    rawDeals = res.deals;
+    complete = res.complete;
+  } else {
+    rawDeals = await dealsRepo.getAllDealSlugs();
+  }
+  const deals = [...rawDeals].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   const chunks: SitemapDeal[][] = [];
   for (let i = 0; i < deals.length; i += DEALS_PER_SITEMAP) {
     chunks.push(deals.slice(i, i + DEALS_PER_SITEMAP));
   }
-  return chunks;
+  return { chunks, complete };
+}
+
+/** Deal slugs in stable (slug-ordered) chunks. */
+export async function dealChunks(): Promise<SitemapDeal[][]> {
+  return (await dealChunksWithStatus()).chunks;
 }
 
 /** ISO lastmod, or undefined when the time is unknown or unparseable. */
@@ -118,10 +144,10 @@ export function dealsSitemap(chunk: SitemapDeal[]): string {
   return URLSET_OPEN + entries.join('\n') + '\n</urlset>\n';
 }
 
-/** The index: static child + one entry per deal chunk, honest per-chunk lastmod. */
-export async function sitemapIndex(): Promise<string> {
+/** The index: static child + one entry per deal chunk, honest per-chunk lastmod, plus completeness status. */
+export async function sitemapIndexWithStatus(): Promise<{ xml: string; complete: boolean; chunkCount: number }> {
   const base = siteUrl();
-  const chunks = await dealChunks();
+  const { chunks, complete } = await dealChunksWithStatus();
   const children = [
     { loc: `${base}/sitemaps/static.xml`, lastmod: undefined as string | undefined },
     ...chunks.map((chunk, i) => {
@@ -135,13 +161,18 @@ export async function sitemapIndex(): Promise<string> {
       };
     }),
   ];
-  return (
+  const xml =
     '<?xml version="1.0" encoding="UTF-8"?>\n<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
     children
       .map((c) => `<sitemap><loc>${xmlEscape(c.loc)}</loc>${c.lastmod ? `<lastmod>${c.lastmod}</lastmod>` : ''}</sitemap>`)
       .join('\n') +
-    '\n</sitemapindex>\n'
-  );
+    '\n</sitemapindex>\n';
+  return { xml, complete, chunkCount: chunks.length };
+}
+
+/** The index: static child + one entry per deal chunk, honest per-chunk lastmod. */
+export async function sitemapIndex(): Promise<string> {
+  return (await sitemapIndexWithStatus()).xml;
 }
 
 export const XML_HEADERS = {

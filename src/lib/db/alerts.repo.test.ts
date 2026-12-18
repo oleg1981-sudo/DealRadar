@@ -13,6 +13,7 @@ const h = vi.hoisted(() => ({
   subscriberRanges: [] as [number, number][],
   canonicalDealsOverride: null as NormalizedDeal[] | null,
   emailOk: true,
+  failFinalize: false,
   mutationAffectedRows: [{ id: 'ok' }] as any[],
 }));
 
@@ -97,6 +98,8 @@ vi.mock('./supabase', () => ({
         if (b._op === 'select') {
           const slice = b._range ? h.rows.slice(b._range[0], b._range[1] + 1) : h.rows;
           resolve({ data: slice, error: null });
+        } else if (b._op === 'update' && h.failFinalize && b._vals?.notified === true) {
+          resolve({ data: null, error: { message: 'db connection reset during finalize' } });
         } else {
           resolve({ data: h.mutationAffectedRows, error: null });
         }
@@ -106,7 +109,13 @@ vi.mock('./supabase', () => ({
   },
 }));
 
-import { createPriceAlert, confirmPriceAlert, notifyPendingAlerts, notifyPriceDrops } from './alerts.repo';
+import {
+  createPriceAlert,
+  confirmPriceAlert,
+  notifyPendingAlerts,
+  notifyPriceDrops,
+  notifyPriceDropsWithStats,
+} from './alerts.repo';
 
 function deal(productId: string, salePrice: number): NormalizedDeal {
   return {
@@ -152,6 +161,7 @@ beforeEach(() => {
   h.subscriberRanges.length = 0;
   h.canonicalDealsOverride = null;
   h.emailOk = true;
+  h.failFinalize = false;
   h.mutationAffectedRows = [{ id: 'ok' }];
 });
 
@@ -343,5 +353,39 @@ describe('notifyPendingAlerts', () => {
     const usdDeal = { ...deal('p-usd', 90), currency: 'USD' };
     expect(await notifyPriceDrops([usdDeal])).toBe(0);
     expect(h.emails).toHaveLength(0);
+  });
+
+  it('counts post-send finalization failures as failed, quarantines the lease, and updates pending target_price on currency change', async () => {
+    h.failFinalize = true;
+    h.rows.push({ id: 'a-fin-err', email: 'a@example.com', target_price: 100, product_id: 'p1', locale: 'de' });
+    const stats = await notifyPriceDropsWithStats([deal('p1', 80)]);
+    expect(stats).toEqual({ sent: 0, failed: 1 });
+    // Claim + 3 finalize attempts + 1 long quarantine lease extension
+    const quarantineUpdate = h.updates[h.updates.length - 1];
+    expect(quarantineUpdate.id).toBe('a-fin-err');
+    expect(Date.parse(quarantineUpdate.vals.delivery_claimed_at)).toBeGreaterThan(Date.now() + 20 * 86_400_000);
+
+    h.failFinalize = false;
+    h.updates.length = 0;
+    h.emails.length = 0;
+    h.rows.length = 0;
+    h.rows.push({
+      id: 'pend-chf',
+      email: 'pending@example.de',
+      confirmed: false,
+      notified: false,
+      target_price: 300,
+      currency: 'CHF',
+    });
+    await createPriceAlert({
+      email: 'pending@example.de',
+      productId: 'awin:DE:adv127459:1',
+      productName: 'Renogy',
+      targetPrice: 250,
+      currency: 'EUR',
+      locale: 'de',
+    });
+    expect(h.emails).toHaveLength(1);
+    expect(h.emails[0].html).toContain('250');
   });
 });

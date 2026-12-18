@@ -1,5 +1,5 @@
 import { supabaseConfigured } from '@/lib/db/supabase';
-import { staticSitemap, dealChunks, dealsSitemap, XML_HEADERS } from '@/lib/seo/sitemaps';
+import { staticSitemap, dealChunksWithStatus, dealsSitemap, XML_HEADERS } from '@/lib/seo/sitemaps';
 import { CURATED_SETUPS, resolveSetupItems } from '@/lib/tools/setups';
 import { siteUrl } from '@/lib/utils/site-url';
 
@@ -43,12 +43,25 @@ export async function GET(_req: Request, { params }: { params: { file: string } 
 
   const m = /^deals-(\d{1,4})\.xml$/.exec(file);
   if (m) {
-    const chunks = await dealChunks();
+    const { chunks, complete } = await dealChunksWithStatus();
+    if (!complete) {
+      return new Response('service unavailable', {
+        status: 503,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'private, no-store',
+          'CDN-Cache-Control': 'no-store',
+        },
+      });
+    }
     const idx = Number(m[1]) - 1;
     if (idx >= 0 && idx < chunks.length) {
       return new Response(dealsSitemap(chunks[idx]), { headers: XML_HEADERS });
     }
   }
 
-  return new Response('not found', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+  return new Response('not found', {
+    status: 404,
+    headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'private, no-store' },
+  });
 }

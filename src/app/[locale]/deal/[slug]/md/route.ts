@@ -8,7 +8,7 @@
  */
 import { getDealBySlug } from '@/lib/db/deals.repo';
 import { queryPriceHistory } from '@/lib/db/price-history.repo';
-import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
+import * as promotionsRepo from '@/lib/db/promotions.repo';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { unproxyImage } from '@/lib/utils/product-details';
 import { renderableAttrs } from '@/lib/utils/renderable-attrs';
@@ -61,9 +61,38 @@ export async function GET(req: Request, { params }: { params: { locale: string; 
   const base = siteUrl();
   const canonicalUrl = dealCanonicalUrl(base, params.slug, deal.country);
   const advId = deal.merchantId || extractAdvertiserId(deal);
+  let secondaryReadFailed = false;
+  const loadPromos = async (): Promise<promotionsRepo.MerchantPromotion[]> => {
+    if (!advId) return [];
+    let hasResultFn = false;
+    try {
+      hasResultFn = typeof promotionsRepo.getPromotionsForMerchantResult === 'function';
+    } catch {
+      hasResultFn = false;
+    }
+    if (hasResultFn) {
+      try {
+        const res = await promotionsRepo.getPromotionsForMerchantResult(advId);
+        if (!res.ok) secondaryReadFailed = true;
+        return res.promotions;
+      } catch {
+        secondaryReadFailed = true;
+        return [];
+      }
+    }
+    try {
+      return await promotionsRepo.getPromotionsForMerchant(advId);
+    } catch {
+      secondaryReadFailed = true;
+      return [];
+    }
+  };
   const [history, promotions] = await Promise.all([
-    queryPriceHistory(deal.productId, 90, deal.currency).catch(() => []),
-    advId ? getPromotionsForMerchant(advId).catch(() => []) : Promise.resolve([]),
+    queryPriceHistory(deal.productId, 90, deal.currency).catch(() => {
+      secondaryReadFailed = true;
+      return [];
+    }),
+    loadPromos(),
   ]);
   const offer = resolveVerifiedOffer({ deal, history, promotions, baseUrl: base });
   const gallery = [...new Set((deal.gallery?.length ? deal.gallery : [deal.imageUrl]).filter(Boolean).map((u) => unproxyImage(u as string)))];
@@ -109,7 +138,7 @@ export async function GET(req: Request, { params }: { params: { locale: string; 
   const isNegotiatedRewrite = req.headers.get('x-dr-md-negotiated') === '1';
   const transition = offer.nextTransitionSeconds;
   const rawTtl = transition ?? offer.cacheTtlSeconds;
-  const noStore = deal.hidden || isNegotiatedRewrite || rawTtl <= 0;
+  const noStore = deal.hidden || isNegotiatedRewrite || secondaryReadFailed || rawTtl <= 0;
   const ttl = noStore ? 0 : Math.min(900, rawTtl);
   const swr = noStore ? 0 : (transition !== null ? Math.max(0, Math.min(300, transition - ttl)) : Math.min(ttl, 300));
   const cachePolicy = noStore

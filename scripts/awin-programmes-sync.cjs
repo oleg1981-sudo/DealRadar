@@ -178,26 +178,35 @@ function evaluateInvitation(inv, details = null) {
   const hasDetails = Boolean(details && typeof details === 'object' && verifiedRatePct !== null);
 
   const desc = `${inv.description || ''} ${details?.programmeInfo?.description || details?.description || ''}`.trim();
-  const rawDetailCountry =
-    details?.programmeInfo?.primaryRegion?.countryCode ??
-    details?.programmeInfo?.countryCode ??
-    details?.primaryRegion?.countryCode ??
-    details?.countryCode ??
-    null;
-  const detailCountry = rawDetailCountry ? String(rawDetailCountry).trim().toUpperCase() : null;
-  const rawDetailCurrency =
-    details?.programmeInfo?.currencyCode ??
-    details?.programmeInfo?.currency ??
-    details?.currencyCode ??
-    details?.currency ??
-    details?.kpi?.currency ??
-    null;
-  const detailCurrency = rawDetailCurrency ? String(rawDetailCurrency).trim().toUpperCase() : null;
-  const countryConflict = Boolean(inv.country && detailCountry && inv.country !== detailCountry);
-  const currencyConflict = Boolean(inv.currency && detailCurrency && inv.currency !== detailCurrency);
+  const observedCountries = new Set(
+    [
+      inv.country,
+      details?.programmeInfo?.primaryRegion?.countryCode,
+      details?.programmeInfo?.countryCode,
+      details?.primaryRegion?.countryCode,
+      details?.countryCode,
+    ]
+      .filter((v) => v != null && String(v).trim() !== '')
+      .map((v) => String(v).trim().toUpperCase()),
+  );
+  const observedCurrencies = new Set(
+    [
+      inv.currency,
+      details?.programmeInfo?.currencyCode,
+      details?.programmeInfo?.currency,
+      details?.currencyCode,
+      details?.currency,
+      details?.kpi?.currency,
+      ...rawRanges.map((r) => r?.currency),
+    ]
+      .filter((v) => v != null && String(v).trim() !== '')
+      .map((v) => String(v).trim().toUpperCase()),
+  );
+  const countryConflict = observedCountries.size > 1;
+  const currencyConflict = observedCurrencies.size > 1;
   const metadataConflict = countryConflict || currencyConflict;
-  const resolvedCountry = detailCountry || inv.country || null;
-  const resolvedCurrency = detailCurrency || inv.currency || null;
+  const resolvedCountry = observedCountries.size === 1 ? [...observedCountries][0] : null;
+  const resolvedCurrency = observedCurrencies.size === 1 ? [...observedCurrencies][0] : null;
 
   const aovRaw = details?.kpi?.averageOrderValue;
   const apprRaw = details?.kpi?.approvalPercentage;
@@ -311,6 +320,11 @@ async function probeAcceptInvitationEndpoint(advertiserId, token = TOKEN, fetchI
   return { url, status: res.status, allow, contentType, bodySnippet };
 }
 
+function isUpstreamDetailsFailureStatus(status) {
+  const code = Number(status);
+  return !code || code >= 500 || code === 401 || code === 403 || code === 429;
+}
+
 async function verifyInvitations({ token = TOKEN, fetchImpl = fetch } = {}) {
   if (!token) throw new Error('AWIN_API_TOKEN is required for --verify-invitations');
   const pending = await fetchPendingInvitations(token, fetchImpl);
@@ -340,9 +354,9 @@ async function verifyInvitations({ token = TOKEN, fetchImpl = fetch } = {}) {
       };
       unavailable.push(entry);
       rejected.push(entry);
-      if (!detailsRes.status || detailsRes.status >= 500 || detailsRes.status === 401 || detailsRes.status === 403 || detailsRes.status === 429) {
+      if (isUpstreamDetailsFailureStatus(detailsRes.status)) {
         hasUpstreamError = true;
-        if (IS_MAIN) process.exitCode = 1;
+        process.exitCode = 1;
       }
       continue;
     }
@@ -405,7 +419,7 @@ async function acceptInvitations({ token = TOKEN, approvedIds = parseAcceptIds(p
         httpStatus: detailsRes.status,
       });
       console.warn(`[awin-sync] REJECT #${id} (${inv.name}): programmedetails unavailable (HTTP ${detailsRes.status})`);
-      if (IS_MAIN && (!detailsRes.status || detailsRes.status >= 500 || detailsRes.status === 401 || detailsRes.status === 403)) {
+      if (isUpstreamDetailsFailureStatus(detailsRes.status)) {
         process.exitCode = 1;
       }
       continue;

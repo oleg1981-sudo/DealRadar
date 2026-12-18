@@ -24,7 +24,7 @@ const MULTI_BUY_BUNDLE_RE =
   /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st(?:[üu]|ue)ck))\b/i;
 
 const NEW_CUSTOMER_ONLY_RE =
-  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|first[-\s]+time\s+(?:buyers?|customers?|shoppers?)\b|welcome[-\s]+(?:order|offer|code|discount|voucher|gutschein\w*|rabatt\w*|bonus\w*)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|begr(?:[üu]|ue)(?:ß|ss)ungs[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|newsletter[-\s]*(?:anmeldung|registrierung|abo\w*|gutschein\w*|rabatt\w*))/i;
+  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|first[-\s]+time\s+(?:buyers?|customers?|shoppers?)\b|welcome[-\s]+(?:order|offer|code|discount|voucher|gutschein\w*|rabatt\w*|bonus\w*)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|begr(?:[üu]|ue)(?:ß|ss)ungs[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|newsletter[-\s]*(?:anmeldung|registrierung|abo\w*|gutschein\w*|rabatt\w*|bonus\w*|code\w*)|(?:bei\s+)?(?:anmeldung|registrierung|eintragung)\s+(?:zum|f[üu]r\s+den|beim)\s+newsletter\b|sign[-\s]*up\s+(?:for|to)\s+(?:our\s+|the\s+)?newsletter\b|newsletter\s+sign[-\s]*up\b)/i;
 
 const GENERIC_TARGET_RE =
   /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|ihre\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
@@ -82,6 +82,7 @@ function normalizeDeal(d) {
     mpn: String(d?.mpn ?? ''),
     modelNumber: String(d?.model_number ?? d?.modelNumber ?? ''),
     merchantId: d?.merchant_id != null ? String(d.merchant_id) : (d?.merchantId != null ? String(d.merchantId) : null),
+    currency: d?.currency ? String(d.currency).trim().toUpperCase() : 'EUR',
     salePrice: Number(d?.sale_price ?? d?.salePrice ?? 0),
     originalPrice: Number(d?.original_price ?? d?.originalPrice ?? 0),
     discountPercent: Number(d?.discount_percent ?? d?.discountPercent ?? 0),
@@ -106,6 +107,7 @@ function normalizePromo(p) {
     discountType: p?.discount_type ?? p?.discountType ?? null,
     discountValue: (p?.discount_value ?? p?.discountValue) != null ? Number(p.discount_value ?? p.discountValue) : null,
     minSpend: (p?.min_spend ?? p?.minSpend) != null ? Number(p.min_spend ?? p.minSpend) : null,
+    currency: p?.currency ? String(p.currency).trim().toUpperCase() : 'EUR',
     attributable: Boolean(p?.attributable),
     startsAt: p?.starts_at ?? p?.startsAt ?? null,
     endsAt: p?.ends_at ?? p?.endsAt ?? null,
@@ -159,7 +161,7 @@ function evaluateExclusionClause(deal, canonDealHaystack, rawClause) {
   if (/^-\s+\S/.test(clause)) return true;
 
   const capMatch = clause.match(
-    /(?:^|[^a-z0-9äöüß])([üu]ber|ueber|ab|over|above|from)\b\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i,
+    /(?:^|[^a-z0-9äöüß])([üu]ber|ueber|ab|over|above|from)(?:\b|(?=\d))\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i,
   );
   if (capMatch) {
     const op = capMatch[1].toLowerCase();
@@ -268,6 +270,10 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   if (MULTI_BUY_BUNDLE_RE.test(fullPromoText)) return false;
   if (NEW_CUSTOMER_ONLY_RE.test(fullPromoText)) return false;
 
+  if (promo.currency !== deal.currency && (promo.discountType === 'fixed' || promo.minSpend != null)) {
+    return false;
+  }
+
   if (promo.discountType === 'fixed' && promo.discountValue != null) {
     if (deal.salePrice <= 0 || promo.discountValue >= deal.salePrice) return false;
   }
@@ -360,9 +366,12 @@ function extractMaxSavingsCapEur(rawPromo) {
   return caps.length > 0 ? Math.min(...caps) : null;
 }
 
-function computeVoucherSavings(salePrice, rawPromo) {
+function computeVoucherSavings(salePrice, rawPromo, dealCurrency = 'EUR') {
   const promo = rawPromo && rawPromo.discountType !== undefined ? rawPromo : normalizePromo(rawPromo);
   if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
+  const promoCur = String(promo.currency || 'EUR').trim().toUpperCase();
+  const targetCur = String(dealCurrency || 'EUR').trim().toUpperCase();
+  if (promoCur !== targetCur && (promo.discountType === 'fixed' || promo.minSpend != null)) return 0;
   if (promo.minSpend != null && salePrice < promo.minSpend) return 0;
   if (promo.discountType === 'percentage') {
     if (promo.discountValue > 70) return 0;
@@ -433,7 +442,7 @@ function evaluateAllowlistLifecycle(deals, promotions, {
     const hasDesc = Boolean((d.descriptionHtml && String(d.descriptionHtml).trim()) || (d.description && String(d.description).trim()));
     const activePromos = activeByAdv.get(advId) || [];
     const hasMatch = activePromos.some(
-      (p) => Boolean(p.code) && computeVoucherSavings(d.salePrice, p) > 0 && isPromotionApplicableToDeal(d, p),
+      (p) => Boolean(p.code) && computeVoucherSavings(d.salePrice, p, d.currency) > 0 && isPromotionApplicableToDeal(d, p),
     );
 
     if (hasMatch) matched++;
@@ -561,7 +570,7 @@ async function matchAndUnlockAllowlistDeals({
   const promotions = await fetchPaged(
     baseUrl,
     headers,
-    'merchant_promotions?status=in.(active,revoked)&select=promotion_id,advertiser_id,code,title,description,terms,discount_type,discount_value,min_spend,attributable,starts_at,ends_at,status&order=promotion_id.asc',
+    'merchant_promotions?status=in.(active,revoked)&select=promotion_id,advertiser_id,code,title,description,terms,discount_type,discount_value,min_spend,currency,attributable,starts_at,ends_at,status&order=promotion_id.asc',
     fetchFn,
   );
 

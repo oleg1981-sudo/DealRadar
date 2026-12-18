@@ -126,10 +126,25 @@ async function fetchPageHtml(url, attempt = 0) {
   try { return { html: await res.text(), status: res.status }; } catch { return { html: null, status: res.status }; }
 }
 
-/** Convert Shopify price fields: `.js` endpoints report minor units (cents), `.json` endpoints report major-unit decimal strings. */
+/** Convert Shopify price fields: `.js` endpoints report integer minor units (cents), `.json` endpoints report major-unit decimal strings. */
 function parseShopifyPrice(val, inCents = true) {
-  if (val == null || val === '') return null;
-  const n = Number(val);
+  let n;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val) || val <= 0) return null;
+    if (inCents && !Number.isInteger(val)) return null;
+    n = val;
+  } else if (typeof val === 'string') {
+    const s = val.trim();
+    if (!s) return null;
+    if (inCents) {
+      if (!/^\d+$/.test(s)) return null;
+    } else if (!/^\d+(?:\.\d{1,4})?$/.test(s)) {
+      return null;
+    }
+    n = Number(s);
+  } else {
+    return null;
+  }
   if (!Number.isFinite(n) || n <= 0) return null;
   return inCents ? n / 100 : n;
 }
@@ -166,9 +181,15 @@ function toState(obj, v, hasStock, inCents = true) {
   if (price == null || !Number.isFinite(price) || price <= 0) {
     return { error: 'no-price' };
   }
+  const explicitAvail =
+    typeof v?.available === 'boolean'
+      ? v.available
+      : typeof obj?.available === 'boolean'
+        ? obj.available
+        : null;
   return {
     ok: true,
-    available: hasStock ? (v.available ?? obj.available ?? true) : null,
+    available: hasStock ? explicitAvail : null,
     price,
     compareAt: parseShopifyPrice(v?.compare_at_price, inCents),
     // The merchant's full rendered product description — the same rich HTML the
@@ -230,6 +251,11 @@ function readMetaAttribute(html, key, attrName = 'content') {
   return null;
 }
 
+function normalizeJsonLdType(t) {
+  if (typeof t !== 'string') return '';
+  return t.trim().replace(/^https?:\/\/(?:www\.)?schema\.org\//i, '');
+}
+
 function collectJsonLdOffers(node, out = [], inherited = {}) {
   if (!node || typeof node !== 'object') return out;
   if (Array.isArray(node)) {
@@ -241,7 +267,8 @@ function collectJsonLdOffers(node, out = [], inherited = {}) {
     mpn: node.mpn ?? inherited.mpn ?? null,
     priceCurrency: node.priceCurrency ?? inherited.priceCurrency ?? null,
   };
-  const types = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
+  const rawTypes = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
+  const types = rawTypes.map(normalizeJsonLdType).filter(Boolean);
   if (types.includes('Offer') || types.includes('AggregateOffer')) {
     if (Array.isArray(node.offers)) {
       collectJsonLdOffers(node.offers, out, nextInherited);

@@ -5,8 +5,11 @@ const h = vi.hoisted(() => ({
   rows: [] as any[],
   updates: [] as { id: unknown; vals: any }[],
   deletes: [] as { col: string; val: unknown }[],
+  ranges: [] as [number, number][],
   emails: [] as any[],
   sendOk: true,
+  updateError: null as { message: string } | null,
+  updateEmpty: false,
 }));
 
 vi.mock('server-only', () => ({}));
@@ -31,20 +34,39 @@ vi.mock('./supabase', () => ({
     const b: any = {
       _op: 'select',
       _vals: undefined,
-      select() { b._op = 'select'; return b; },
+      _range: null as [number, number] | null,
+      _updatedId: null as unknown,
+      select() { if (b._op !== 'update' && b._op !== 'insert') b._op = 'select'; return b; },
       update(vals: any) { b._op = 'update'; b._vals = vals; return b; },
       delete() { b._op = 'delete'; return b; },
       insert() { b._op = 'insert'; return b; },
       in() { return b; },
       order() { return b; },
       limit() { return b; },
+      range(from: number, to: number) { b._range = [from, to]; h.ranges.push([from, to]); return b; },
       eq(col: string, val: unknown) {
-        if (b._op === 'update' && col === 'id') h.updates.push({ id: val, vals: b._vals });
+        if (b._op === 'update' && col === 'id') {
+          b._updatedId = val;
+          h.updates.push({ id: val, vals: b._vals });
+        }
         if (b._op === 'delete') h.deletes.push({ col, val });
         return b;
       },
       then(resolve: (r: any) => void) {
-        resolve(b._op === 'select' ? { data: h.rows, error: null } : { error: null });
+        if (b._op === 'select') {
+          const slice = b._range ? h.rows.slice(b._range[0], b._range[1] + 1) : h.rows;
+          resolve({ data: slice, error: null });
+          return;
+        }
+        if (b._op === 'update') {
+          if (h.updateError) {
+            resolve({ data: null, error: h.updateError });
+            return;
+          }
+          resolve({ data: h.updateEmpty ? [] : [{ id: b._updatedId }], error: null });
+          return;
+        }
+        resolve({ error: null });
       },
     };
     return { from: () => b };
@@ -67,8 +89,11 @@ beforeEach(() => {
   h.rows = [];
   h.updates = [];
   h.deletes = [];
+  h.ranges = [];
   h.emails = [];
   h.sendOk = true;
+  h.updateError = null;
+  h.updateEmpty = false;
 });
 
 describe('notifyTravelLaunch — dry run', () => {
@@ -146,6 +171,27 @@ describe('notifyTravelLaunch — real send', () => {
 
     expect(h.emails[0].html).toContain('/de/traveldeal/cruises');
     expect(h.emails[0].html).not.toContain('not-a-real-slug');
+  });
+
+  it('pages pending signups in 900-row chunks past PostgREST max-rows and counts post-send DB update failures', async () => {
+    h.rows = Array.from({ length: 1205 }, (_, i) => row(String(i + 1), `u${i + 1}@example.com`, 'de'));
+    const dryRes = await notifyTravelLaunch({ dryRun: true, limit: 1205 });
+    expect(dryRes.recipients).toBe(1205);
+    expect(h.ranges).toEqual([
+      [0, 899],
+      [900, 1204],
+    ]);
+
+    h.rows = [row('1', 'a@example.com', 'de')];
+    h.updateEmpty = true;
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const zeroAffected = await notifyTravelLaunch({ dryRun: false });
+      expect(zeroAffected.sent).toBe(0);
+      expect(zeroAffected.failed).toBe(1);
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 

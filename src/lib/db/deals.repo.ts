@@ -610,14 +610,22 @@ export interface SitemapDeal {
   lastmod: string | null;
 }
 
-export async function getAllDealSlugs(): Promise<SitemapDeal[]> {
+export interface SitemapDealsResult {
+  deals: SitemapDeal[];
+  complete: boolean;
+}
+
+export async function getAllDealSlugsResult(): Promise<SitemapDealsResult> {
   if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      return { deals: [], complete: false };
+    }
     const results: SitemapDeal[] = [];
     for (const country of SITEMAP_ACTIVE_COUNTRIES) {
       const deals = await fetchDealsAcrossProviders({ country, limit: 200 });
       results.push(...deals.map((d) => ({ slug: d.slug || slugify(d.productName), country, lastmod: d.lastUpdated })));
     }
-    return results;
+    return { deals: results, complete: true };
   }
   // Quality-gated + capped, via the `sitemap_deals` SQL function: it ranks
   // eligible deals by content depth / uniqueness / discount / price history and
@@ -637,15 +645,22 @@ export async function getAllDealSlugs(): Promise<SitemapDeal[]> {
   const seenSlugs = new Set<string>();
   for (let offset = 0; offset < SITEMAP_MAX_DEAL_URLS; offset += REST_PAGE) {
     const pageSize = Math.min(REST_PAGE, SITEMAP_MAX_DEAL_URLS - offset);
-    const { data, error } = await supabase().rpc('sitemap_deals', {
-      p_limit: pageSize,
-      p_countries: SITEMAP_ACTIVE_COUNTRIES,
-      p_offset: offset,
-    });
+    let data: unknown = null;
+    let error: { message: string } | null = null;
+    try {
+      const rpcRes = await supabase().rpc('sitemap_deals', {
+        p_limit: pageSize,
+        p_countries: SITEMAP_ACTIVE_COUNTRIES,
+        p_offset: offset,
+      });
+      data = rpcRes.data;
+      error = rpcRes.error;
+    } catch (err) {
+      error = { message: err instanceof Error ? err.message : String(err) };
+    }
     if (error) {
-      // A short sitemap beats a 500 on /sitemap.xml, so keep what we have.
       console.error('[deals.repo] getAllDealSlugs failed:', error.message);
-      return out;
+      return { deals: out, complete: false };
     }
     const rows = (data ?? []) as { slug: string; country: string; lastmod: string | null }[];
     for (const r of rows) {
@@ -656,7 +671,11 @@ export async function getAllDealSlugs(): Promise<SitemapDeal[]> {
     }
     if (rows.length < pageSize) break; // catalogue smaller than the cap
   }
-  return out;
+  return { deals: out, complete: true };
+}
+
+export async function getAllDealSlugs(): Promise<SitemapDeal[]> {
+  return (await getAllDealSlugsResult()).deals;
 }
 
 export async function updateHistoricalLows(): Promise<boolean> {

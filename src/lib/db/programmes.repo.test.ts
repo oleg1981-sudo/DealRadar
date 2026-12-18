@@ -24,7 +24,7 @@ vi.mock('@supabase/supabase-js', () => ({
             resolve({ data: null, error: h.error });
             return;
           }
-          const pageIdx = Math.floor(rangeStart / 1000);
+          const pageIdx = Math.floor(rangeStart / 900);
           resolve({ data: h.pages[pageIdx] ?? [], error: null });
         },
       };

@@ -90,6 +90,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ points, ...(currency ? { currency } : {}), cached: false });
   } catch (e) {
     console.error('[api/price-history]', e);
-    return NextResponse.json({ error: 'internal' }, { status: 500 });
+    return NextResponse.json(
+      { error: 'internal' },
+      { status: 503, headers: { 'Cache-Control': 'private, no-store' } },
+    );
   }
 }

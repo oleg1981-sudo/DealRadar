@@ -35,18 +35,22 @@ export function isShopperOfferPromotion(p: MerchantPromotion): boolean {
 
 export function partitionMerchantVoucherPromotions(matched: MerchantPromotion[], nowMs: number) {
   const revoked = matched.filter((p) => p.status === 'revoked' && !isPublisherInternalNotice(p));
-  const revokedCodes = new Set(
-    revoked.map((p) => p.code?.trim().toUpperCase()).filter((c): c is string => Boolean(c)),
+  // Scope revocations by advertiserId:CODE so two advertisers sharing a slug never suppress each other's active codes.
+  const revokedKeys = new Set(
+    revoked
+      .filter((p) => Boolean(p.code && p.code.trim()))
+      .map((p) => `${p.advertiserId || ''}:${p.code!.trim().toUpperCase()}`),
   );
   const active = matched.filter(
     (p) =>
       p.status === 'active' &&
       isShopperOfferPromotion(p) &&
-      (!p.code || !revokedCodes.has(p.code.trim().toUpperCase())) &&
+      (p.currency || 'EUR').trim().toUpperCase() === 'EUR' &&
+      (!p.code || !revokedKeys.has(`${p.advertiserId || ''}:${p.code.trim().toUpperCase()}`)) &&
       (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
       (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs),
   );
   // Put redeemable code vouchers ahead of code-less editorial sale campaigns.
   active.sort((a, b) => Number(Boolean(b.code?.trim())) - Number(Boolean(a.code?.trim())));
-  return { active, revoked, revokedCodes };
+  return { active, revoked, revokedCodes: revokedKeys };
 }

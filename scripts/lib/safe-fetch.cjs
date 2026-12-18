@@ -4,6 +4,9 @@
 
 const net = require('node:net');
 const dns = require('node:dns');
+const http = require('node:http');
+const https = require('node:https');
+const zlib = require('node:zlib');
 
 const BLOCKED_HOST_SUFFIXES = [
   '.localhost',
@@ -150,38 +153,226 @@ function isSafePublicUrl(rawUrl) {
 const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
 const dnsSafetyCache = new Map(); // host -> { safe: boolean, expiresAt: number }
 
-async function isResolvedHostSafe(rawUrl, lookupFn = dns.promises.lookup, { bypassCache = false } = {}) {
-  if (!isSafePublicUrl(rawUrl)) return false;
+async function resolvePinnedPublicAddress(rawUrl, lookupFn = dns.promises.lookup, { bypassCache = false } = {}) {
+  if (!isSafePublicUrl(rawUrl)) return { safe: false, address: null, family: null, isIpLiteral: false };
   const host = normalizeHostname(new URL(rawUrl).hostname);
-  if (net.isIP(host)) return isSafePublicIp(host);
+  const ipVer = net.isIP(host);
+  if (ipVer) {
+    const ok = isSafePublicIp(host);
+    return { safe: ok, address: ok ? host : null, family: ok ? ipVer : null, isIpLiteral: true };
+  }
 
   const now = Date.now();
   const useCache = !bypassCache && lookupFn === dns.promises.lookup;
   if (useCache) {
     const hit = dnsSafetyCache.get(host);
-    if (hit && hit.expiresAt > now) return hit.safe;
+    if (hit && hit.expiresAt > now) {
+      return { safe: hit.safe, address: hit.address || null, family: hit.family || null, isIpLiteral: false };
+    }
   }
 
   let records;
   try {
     records = await lookupFn(host, { all: true });
   } catch {
-    return false;
+    return { safe: false, address: null, family: null, isIpLiteral: false };
   }
   const list = Array.isArray(records) ? records : records ? [records] : [];
-  const safe = list.length > 0 && list.every((r) => isSafePublicIp(typeof r === 'string' ? r : r?.address));
+  const normalized = list
+    .map((r) => {
+      const addr = typeof r === 'string' ? r : r?.address;
+      const fam = typeof r === 'object' && r?.family ? Number(r.family) : net.isIP(String(addr || ''));
+      return { address: addr ? String(addr).trim() : '', family: fam === 6 ? 6 : 4 };
+    })
+    .filter((r) => Boolean(r.address));
+  const safe = normalized.length > 0 && normalized.every((r) => isSafePublicIp(r.address));
+  const primary = safe ? normalized[0] : null;
   if (lookupFn === dns.promises.lookup) {
-    dnsSafetyCache.set(host, { safe, expiresAt: now + DNS_CACHE_TTL_MS });
+    dnsSafetyCache.set(host, {
+      safe,
+      address: primary?.address ?? null,
+      family: primary?.family ?? null,
+      expiresAt: now + DNS_CACHE_TTL_MS,
+    });
   }
-  return safe;
+  return {
+    safe,
+    address: primary?.address ?? null,
+    family: primary?.family ?? null,
+    isIpLiteral: false,
+  };
+}
+
+async function isResolvedHostSafe(rawUrl, lookupFn = dns.promises.lookup, opts = {}) {
+  const res = await resolvePinnedPublicAddress(rawUrl, lookupFn, opts);
+  return res.safe;
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
+function decompressBufferBounded(rawBuf, encoding, maxBytes) {
+  const enc = String(encoding || '').trim().toLowerCase();
+  if (!enc || enc === 'identity') return { ok: true, buffer: rawBuf };
+  return new Promise((resolve) => {
+    let stream;
+    if (enc === 'gzip' || enc === 'x-gzip') stream = zlib.createGunzip();
+    else if (enc === 'deflate') stream = zlib.createInflate();
+    else if (enc === 'br') stream = zlib.createBrotliDecompress();
+    else {
+      resolve({ ok: true, buffer: rawBuf });
+      return;
+    }
+    const out = [];
+    let total = 0;
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    stream.on('data', (chunk) => {
+      total += chunk.length;
+      if (maxBytes > 0 && total > maxBytes) {
+        stream.destroy();
+        finish({ ok: false, error: 'response-too-large' });
+        return;
+      }
+      out.push(chunk);
+    });
+    stream.on('end', () => finish({ ok: true, buffer: Buffer.concat(out) }));
+    stream.on('error', (err) => finish({ ok: false, error: `decompress:${err.message}` }));
+    stream.end(rawBuf);
+  });
+}
+
+function requestWithPinnedAddress(targetUrl, pinned, { headers = {}, timeoutMs = 15000, maxBytes = DEFAULT_MAX_RESPONSE_BYTES, discardBody = false } = {}) {
+  return new Promise((resolve) => {
+    const u = new URL(targetUrl);
+    const isHttps = u.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const hostHeader = u.host;
+    const sniHost = normalizeHostname(u.hostname);
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+
+    const pinnedLookup = (_hostname, opts, cb) => {
+      const actualOpts = typeof opts === 'function' ? {} : (opts || {});
+      const callback = typeof opts === 'function' ? opts : cb;
+      if (actualOpts.all) {
+        callback(null, [{ address: pinned.address, family: pinned.family }]);
+      } else {
+        callback(null, pinned.address, pinned.family);
+      }
+    };
+
+    const reqHeaders = {
+      'Accept-Encoding': 'gzip, deflate, br',
+      ...headers,
+      Host: hostHeader,
+    };
+
+    const req = mod.request(
+      {
+        protocol: u.protocol,
+        hostname: sniHost,
+        port: u.port || (isHttps ? 443 : 80),
+        path: `${u.pathname}${u.search}`,
+        method: 'GET',
+        headers: reqHeaders,
+        lookup: pinned.isIpLiteral ? undefined : pinnedLookup,
+        servername: isHttps && !pinned.isIpLiteral ? sniHost : undefined,
+        agent: false,
+      },
+      (incoming) => {
+        const status = incoming.statusCode || 0;
+        const resHeaders = new Headers();
+        for (const [k, v] of Object.entries(incoming.headers || {})) {
+          if (v === undefined) continue;
+          if (Array.isArray(v)) {
+            for (const item of v) resHeaders.append(k, item);
+          } else {
+            resHeaders.set(k, String(v));
+          }
+        }
+
+        if (REDIRECT_STATUSES.has(status) || discardBody) {
+          incoming.resume();
+          incoming.destroy();
+          const emptyRes = new Response(null, { status, headers: resHeaders });
+          Object.defineProperty(emptyRes, 'url', { value: targetUrl, configurable: true });
+          finish({ res: emptyRes, error: null });
+          return;
+        }
+
+        const declaredLen = Number.parseInt(resHeaders.get('content-length') || '', 10);
+        if (Number.isFinite(declaredLen) && maxBytes > 0 && declaredLen > maxBytes) {
+          incoming.destroy();
+          finish({ res: null, error: 'response-too-large' });
+          return;
+        }
+
+        const chunks = [];
+        let wireTotal = 0;
+        incoming.on('data', (chunk) => {
+          wireTotal += chunk.length;
+          if (maxBytes > 0 && wireTotal > maxBytes) {
+            incoming.destroy();
+            req.destroy();
+            finish({ res: null, error: 'response-too-large' });
+            return;
+          }
+          chunks.push(chunk);
+        });
+        incoming.on('end', async () => {
+          const wireBuf = Buffer.concat(chunks);
+          const contentEncoding = resHeaders.get('content-encoding') || '';
+          const decomp = await decompressBufferBounded(wireBuf, contentEncoding, maxBytes);
+          if (!decomp.ok) {
+            finish({ res: null, error: decomp.error });
+            return;
+          }
+          if (contentEncoding) {
+            resHeaders.delete('content-encoding');
+            resHeaders.delete('content-length');
+          }
+          const finalRes = new Response(decomp.buffer, { status, headers: resHeaders });
+          Object.defineProperty(finalRes, 'url', { value: targetUrl, configurable: true });
+          finish({ res: finalRes, error: null });
+        });
+        incoming.on('error', (err) => finish({ res: null, error: `fetch:${err.message}` }));
+      },
+    );
+
+    req.on('socket', (sock) => {
+      sock.on('connect', () => {
+        if (sock.remoteAddress && !isSafePublicIp(sock.remoteAddress)) {
+          req.destroy();
+          finish({ res: null, error: 'unsafe-socket-ip' });
+        }
+      });
+    });
+
+    req.on('error', (err) => finish({ res: null, error: `fetch:${err.message}` }));
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish({ res: null, error: 'fetch:timeout' });
+    }, timeoutMs);
+
+    req.end();
+  });
+}
+
 /**
- * Fetch a URL with per-hop URL + DNS SSRF validation, post-connect DNS rebind
- * re-verification, response size ceiling, and bounded manual redirects.
+ * Fetch a URL with per-hop URL + DNS SSRF validation, socket-pinned DNS IP
+ * connection (eliminating TTL-0 DNS rebinding), response size ceiling, and
+ * bounded manual redirects.
  * Returns `{ res, url }` on completion or `{ res: null, url, error }` when blocked/failed.
  */
 async function safeFetch(rawUrl, {
@@ -194,13 +385,37 @@ async function safeFetch(rawUrl, {
   lookupFn = dns.promises.lookup,
 } = {}) {
   let currentUrl = String(rawUrl || '');
+  const usePinnedTransport = fetchFn === fetch;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     if (!isSafePublicUrl(currentUrl)) {
       return { res: null, url: currentUrl, error: hop === 0 ? 'unsafe-url' : 'unsafe-redirect' };
     }
-    const dnsOk = await isResolvedHostSafe(currentUrl, lookupFn, { bypassCache: true });
-    if (!dnsOk) {
+    const pinned = await resolvePinnedPublicAddress(currentUrl, lookupFn, { bypassCache: true });
+    if (!pinned.safe || !pinned.address) {
       return { res: null, url: currentUrl, error: hop === 0 ? 'unsafe-dns' : 'unsafe-redirect-dns' };
+    }
+
+    if (usePinnedTransport) {
+      const { res, error } = await requestWithPinnedAddress(currentUrl, pinned, {
+        headers,
+        timeoutMs,
+        maxBytes,
+        discardBody,
+      });
+      if (!res || error) {
+        return { res: null, url: currentUrl, error: error || 'fetch:failed' };
+      }
+      if (REDIRECT_STATUSES.has(res.status)) {
+        const loc = res.headers.get('location');
+        if (!loc) return { res: null, url: currentUrl, error: 'empty-redirect' };
+        try {
+          currentUrl = new URL(loc, currentUrl).toString();
+        } catch {
+          return { res: null, url: currentUrl, error: 'bad-redirect-url' };
+        }
+        continue;
+      }
+      return { res, url: currentUrl, error: null };
     }
 
     let res;
@@ -230,12 +445,6 @@ async function safeFetch(rawUrl, {
     if (!isSafePublicUrl(finalUrl)) {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
       return { res: null, url: finalUrl, error: 'unsafe-redirect' };
-    }
-    // Re-verify uncached DNS after connect to narrow TTL-0 DNS rebinding before body consumption.
-    const postConnectDnsOk = await isResolvedHostSafe(finalUrl, lookupFn, { bypassCache: true });
-    if (!postConnectDnsOk) {
-      try { await res.body?.cancel?.(); } catch { /* ignore */ }
-      return { res: null, url: finalUrl, error: 'unsafe-rebind-dns' };
     }
     const declaredLen = res.headers?.get ? Number.parseInt(res.headers.get('content-length') || '', 10) : NaN;
     if (!discardBody && Number.isFinite(declaredLen) && maxBytes > 0 && declaredLen > maxBytes) {
@@ -292,5 +501,8 @@ module.exports = {
   isSafePublicIp,
   isSafePublicUrl,
   isResolvedHostSafe,
+  resolvePinnedPublicAddress,
+  decompressBufferBounded,
+  requestWithPinnedAddress,
   safeFetch,
 };

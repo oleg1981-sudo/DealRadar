@@ -104,11 +104,23 @@ function normalizeAwinTransaction(tx) {
   }
 
   const saleCurrencies = [];
-  if (hasTopSale && tx.saleAmount?.currency) {
-    saleCurrencies.push(String(tx.saleAmount.currency).trim().toUpperCase());
+  if (hasTopSale) {
+    const topSaleAmt = Number(tx.saleAmount?.amount || 0);
+    if (tx.saleAmount?.currency) {
+      saleCurrencies.push(String(tx.saleAmount.currency).trim().toUpperCase());
+    } else if (topSaleAmt !== 0) {
+      saleCurrencies.push('UNKNOWN');
+    }
   }
   for (const p of parts) {
-    if (p?.amount?.currency) saleCurrencies.push(String(p.amount.currency).trim().toUpperCase());
+    const hasPartSale = p?.amount?.amount !== undefined && p?.amount?.amount !== null;
+    if (!hasPartSale) continue;
+    const partSaleAmt = Number(p.amount.amount || 0);
+    if (p?.amount?.currency) {
+      saleCurrencies.push(String(p.amount.currency).trim().toUpperCase());
+    } else if (partSaleAmt !== 0) {
+      saleCurrencies.push('UNKNOWN');
+    }
   }
 
   const distinctComm = [...new Set(commCurrencies.filter(Boolean))];
@@ -119,20 +131,30 @@ function normalizeAwinTransaction(tx) {
   let saleCurrencyMatchesComm = true;
   if (distinctComm.includes('UNKNOWN')) {
     currency = null;
+    saleCurrencyMatchesComm = false;
   } else if (distinctComm.length > 1) {
     currency = distinctComm.sort().join('/');
+    saleCurrencyMatchesComm = false;
   } else if (distinctComm.length === 1) {
     const commCur = distinctComm[0];
-    const saleCur = distinctSale.length > 1 ? distinctSale.sort().join('/') : (distinctSale[0] || null);
-    if (saleCur && saleCur !== commCur) {
+    if (distinctSale.includes('UNKNOWN') || distinctSale.length > 1) {
       saleCurrencyMatchesComm = false;
+    } else {
+      const saleCur = distinctSale[0] || null;
+      if (saleCur && saleCur !== commCur) {
+        saleCurrencyMatchesComm = false;
+      }
+      if (!saleCur && Number(rawSale || 0) !== 0) {
+        saleCurrencyMatchesComm = false;
+      }
     }
     // `currency` tracks the verified commission payout currency; when the shopper basket was in a foreign
-    // currency (e.g. GBP sale converted by AWIN into EUR publisher commission), keep `currency = commCur`
-    // and omit `sale_amount` rather than storing a foreign-currency basket figure under EUR.
+    // or ambiguous currency, keep `currency = commCur` and omit `sale_amount`.
     currency = commCur;
-  } else if (numericCommission === 0 && distinctSale.length === 1) {
+  } else if (numericCommission === 0 && distinctSale.length === 1 && !distinctSale.includes('UNKNOWN')) {
     currency = distinctSale[0];
+  } else {
+    saleCurrencyMatchesComm = false;
   }
 
   const clickRefs = tx.clickRefs || {};
@@ -234,10 +256,27 @@ function sleep(ms) {
 }
 
 function resolveProgrammeEpcEur(details, prog) {
-  const rawCur = details?.programmeInfo?.currencyCode ?? prog?.currencyCode ?? null;
-  const progCur = rawCur ? String(rawCur).trim().toUpperCase() : '';
-  if (progCur !== 'EUR') return null;
-  return finiteOrNull(details?.kpi?.epc);
+  const epcField = details?.kpi?.epc;
+  const observedCurrencies = new Set(
+    [
+      typeof epcField === 'object' && epcField !== null ? epcField.currency : null,
+      details?.kpi?.currency,
+      details?.kpi?.currencyCode,
+      details?.programmeInfo?.currencyCode,
+      details?.programmeInfo?.currency,
+      details?.currencyCode,
+      details?.currency,
+      prog?.currencyCode,
+    ]
+      .filter((v) => v != null && String(v).trim() !== '')
+      .map((v) => String(v).trim().toUpperCase()),
+  );
+  if (observedCurrencies.size !== 1 || !observedCurrencies.has('EUR')) return null;
+  const rawVal =
+    typeof epcField === 'object' && epcField !== null
+      ? (epcField.amount ?? epcField.value ?? null)
+      : epcField;
+  return finiteOrNull(rawVal);
 }
 
 function extractCommissionBounds(details, groups) {

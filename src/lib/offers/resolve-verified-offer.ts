@@ -44,10 +44,10 @@ const LIVE_VERIFY_FRESH_MS = 7 * 24 * 3600 * 1000;
 const MULTI_BUY_BUNDLE_RE =
   /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st(?:[üu]|ue)ck))\b/i;
 
-// Conditional new-customer / first-order codes cannot honestly reduce headline
+// Conditional new-customer / first-order / newsletter-signup codes cannot honestly reduce headline
 // effective prices for all visitors or unlock 0%-discount allowlist listings.
 const NEW_CUSTOMER_ONLY_RE =
-  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|first[-\s]+time\s+(?:buyers?|customers?|shoppers?)\b|welcome[-\s]+(?:order|offer|code|discount|voucher|gutschein\w*|rabatt\w*|bonus\w*)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|begr(?:[üu]|ue)(?:ß|ss)ungs[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|newsletter[-\s]*(?:anmeldung|registrierung|abo\w*|gutschein\w*|rabatt\w*))/i;
+  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|first[-\s]+time\s+(?:buyers?|customers?|shoppers?)\b|welcome[-\s]+(?:order|offer|code|discount|voucher|gutschein\w*|rabatt\w*|bonus\w*)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|begr(?:[üu]|ue)(?:ß|ss)ungs[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|newsletter[-\s]*(?:anmeldung|registrierung|abo\w*|gutschein\w*|rabatt\w*|bonus\w*|code\w*)|(?:bei\s+)?(?:anmeldung|registrierung|eintragung)\s+(?:zum|f[üu]r\s+den|beim)\s+newsletter\b|sign[-\s]*up\s+(?:for|to)\s+(?:our\s+|the\s+)?newsletter\b|newsletter\s+sign[-\s]*up\b)/i;
 
 const GENERIC_TARGET_RE =
   /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|ihre\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
@@ -137,7 +137,7 @@ function evaluateExclusionClause(deal: NormalizedDeal, canonDealHaystack: string
   if (/^-\s+\S/.test(clause)) return true;
 
   const capMatch = clause.match(
-    /(?:^|[^a-z0-9äöüß])([üu]ber|ueber|ab|over|above|from)\b\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i,
+    /(?:^|[^a-z0-9äöüß])([üu]ber|ueber|ab|over|above|from)(?:\b|(?=\d))\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i,
   );
   if (capMatch) {
     const op = capMatch[1].toLowerCase();
@@ -251,6 +251,12 @@ export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: Merchan
   if (MULTI_BUY_BUNDLE_RE.test(fullPromoText)) return false;
   if (NEW_CUSTOMER_ONLY_RE.test(fullPromoText)) return false;
 
+  const promoCur = (promo.currency || 'EUR').trim().toUpperCase();
+  const dealCur = (deal.currency || 'EUR').trim().toUpperCase();
+  if (promoCur !== dealCur && (promo.discountType === 'fixed' || promo.minSpend != null)) {
+    return false;
+  }
+
   // Financial sanity check applies before AND after SKU matching: a fixed discount >= salePrice is never valid.
   if (promo.discountType === 'fixed' && promo.discountValue != null) {
     if (deal.salePrice <= 0 || promo.discountValue >= deal.salePrice) return false;
@@ -347,8 +353,11 @@ export function extractMaxSavingsCapEur(
   return caps.length > 0 ? Math.min(...caps) : null;
 }
 
-export function computeVoucherSavings(salePrice: number, promo: MerchantPromotion): number {
+export function computeVoucherSavings(salePrice: number, promo: MerchantPromotion, dealCurrency = 'EUR'): number {
   if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
+  const promoCur = (promo.currency || 'EUR').trim().toUpperCase();
+  const targetCur = (dealCurrency || 'EUR').trim().toUpperCase();
+  if (promoCur !== targetCur && (promo.discountType === 'fixed' || promo.minSpend != null)) return 0;
   if (promo.minSpend != null && salePrice < promo.minSpend) return 0;
   if (promo.discountType === 'percentage') {
     if (promo.discountValue > 70) return 0;
@@ -376,9 +385,16 @@ export function resolveVerifiedOffer(input: {
   const nowMs = now.getTime();
   const observedDays = new Set(history.map((p) => p.day).filter(Boolean)).size;
 
+  const dealAdvId =
+    (deal.merchantId || '').trim() ||
+    (/^awin:[A-Z]{2}:adv(\d+):/i.exec(deal.productId || '')?.[1] ?? '');
+  const merchantPromos = dealAdvId
+    ? promotions.filter((p) => !p.advertiserId || !p.advertiserId.trim() || p.advertiserId.trim() === dealAdvId)
+    : promotions;
+
   const revokedCodes = new Set<string>();
   const revokedPromotions: MerchantPromotion[] = [];
-  for (const p of promotions) {
+  for (const p of merchantPromos) {
     if (p.status === 'revoked') {
       revokedPromotions.push(p);
       if (p.code) revokedCodes.add(p.code.trim().toUpperCase());
@@ -388,7 +404,7 @@ export function resolveVerifiedOffer(input: {
   const activePromotions: MerchantPromotion[] = [];
   let minRemainingSeconds = 3600;
   let nextTransitionSeconds: number | null = null;
-  for (const p of promotions) {
+  for (const p of merchantPromos) {
     if (p.status !== 'active') continue;
     if (p.code && revokedCodes.has(p.code.trim().toUpperCase())) continue;
     if (p.startsAt && Number.isFinite(Date.parse(p.startsAt))) {
@@ -419,7 +435,7 @@ export function resolveVerifiedOffer(input: {
     for (const p of activePromotions) {
       if (!p.code) continue;
       if (!isPromotionApplicableToDeal(deal, p)) continue;
-      const savingsEur = computeVoucherSavings(deal.salePrice, p);
+      const savingsEur = computeVoucherSavings(deal.salePrice, p, deal.currency);
       if (savingsEur <= 0) continue;
       const discountedPrice = Number(Math.max(0.01, deal.salePrice - savingsEur).toFixed(2));
       if (

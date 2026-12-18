@@ -106,7 +106,7 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
 
   const existingRes = await supabase()
     .from(TABLE)
-    .select('id, confirmed, confirmed_at, notified, target_price')
+    .select('id, confirmed, confirmed_at, notified, target_price, currency')
     .eq('email', normalizedEmail)
     .eq('product_id', canonicalDeal.productId);
 
@@ -121,6 +121,7 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
         confirmed_at?: string | null;
         notified?: boolean;
         target_price?: number | string | null;
+        currency?: string | null;
       }
     | undefined;
   const activeConfirmed = existingRow?.confirmed === true && existingRow?.notified !== true;
@@ -137,8 +138,15 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
     Number.isFinite(a.targetPrice) && a.targetPrice > 0
       ? Math.min(a.targetPrice, canonicalDeal.salePrice)
       : canonicalDeal.salePrice;
+  const existingPendingCurrencyMatches =
+    !existingRow?.currency ||
+    String(existingRow.currency).trim().toUpperCase() === String(resolvedCurrency).trim().toUpperCase();
   const existingPendingTarget =
-    existingRow?.confirmed === false && Number.isFinite(Number(existingRow.target_price)) && Number(existingRow.target_price) > 0
+    existingRow?.confirmed === false &&
+    existingPendingCurrencyMatches &&
+    Number.isFinite(Number(existingRow.target_price)) &&
+    Number(existingRow.target_price) > 0 &&
+    Number(existingRow.target_price) <= canonicalDeal.salePrice
       ? Number(existingRow.target_price)
       : null;
   const resolvedTargetPrice = existingPendingTarget ?? requestedTargetPrice;
@@ -251,13 +259,16 @@ export async function purgeStaleAlerts(retentionDays = 365, notifiedDays = 30): 
   return Number(data ?? 0);
 }
 
-async function releaseDeliveryClaim(alertId: unknown): Promise<void> {
+const FINALIZE_QUARANTINE_TTL_MS = 30 * 24 * 3600_000;
+
+async function releaseDeliveryClaim(alertId: unknown, claimIso: string): Promise<void> {
   try {
     const relRes = await supabase()
       .from(TABLE)
       .update({ delivery_claimed_at: null })
       .eq('id', alertId)
-      .eq('notified', false);
+      .eq('notified', false)
+      .eq('delivery_claimed_at', claimIso);
     if (relRes?.error) {
       console.error(`[alerts.repo] failed to release delivery claim for ${String(alertId)}: ${relRes.error.message}`);
     }
@@ -267,6 +278,48 @@ async function releaseDeliveryClaim(alertId: unknown): Promise<void> {
       err instanceof Error ? err.message : String(err),
     );
   }
+}
+
+async function finalizeDeliveredAlert(alertId: unknown, claimIso: string): Promise<boolean> {
+  let lastMessage = 'unknown error';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const doneQ = supabase()
+        .from(TABLE)
+        .update({ notified: true, notified_at: new Date().toISOString(), delivery_claimed_at: null })
+        .eq('id', alertId)
+        .eq('notified', false)
+        .eq('delivery_claimed_at', claimIso);
+      const doneRes =
+        typeof (doneQ as { select?: unknown }).select === 'function' ? await doneQ.select('id') : await doneQ;
+      if (!doneRes?.error) {
+        const affected = (doneRes as { data?: unknown[] }).data;
+        if (!Array.isArray(affected) || affected.length > 0) {
+          return true;
+        }
+        lastMessage = '0 rows updated (lease lost or already finalized)';
+        break;
+      }
+      lastMessage = doneRes.error.message;
+    } catch (err) {
+      lastMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  console.error(`[alerts.repo] sent alert ${String(alertId)} but failed to finalize notified=true: ${lastMessage}`);
+  // Quarantine the lease far into the future so an unfinalized delivered email cannot re-send 15 minutes later.
+  try {
+    const quarantineIso = new Date(Date.now() + FINALIZE_QUARANTINE_TTL_MS).toISOString();
+    await supabase()
+      .from(TABLE)
+      .update({ delivery_claimed_at: quarantineIso })
+      .eq('id', alertId)
+      .eq('notified', false)
+      .eq('delivery_claimed_at', claimIso);
+  } catch {
+    // Best-effort quarantine extension.
+  }
+  return false;
 }
 
 /**
@@ -293,13 +346,14 @@ export async function notifyPriceDropsWithStats(deals: NormalizedDeal[]): Promis
     currency?: unknown;
     product_id: unknown;
     locale: unknown;
+    created_at?: unknown;
   }[] = [];
   for (let i = 0; i < ids.length; i += IN_CHUNK) {
     const idSlice = ids.slice(i, i + IN_CHUNK);
     for (let offset = 0; ; offset += SUB_PAGE) {
       let q = supabase()
         .from(TABLE)
-        .select('id, email, target_price, currency, product_id, locale')
+        .select('id, email, target_price, currency, product_id, locale, created_at')
         .in('product_id', idSlice)
         .eq('confirmed', true)
         .eq('notified', false)
@@ -376,6 +430,7 @@ export async function notifyPriceDropsWithStats(deals: NormalizedDeal[]): Promis
         to: recipientEmail,
         subject: t('dropSubject', { productName: deal.productName }),
         html: priceDropEmail(deal, targetPrice, unsubUrl, ctaUrl, locale, t),
+        idempotencyKey: `price-alert:${String(row.id)}:${String(row.created_at ?? '')}`,
         headers: unsubUrl
           ? { 'List-Unsubscribe': `<${unsubUrl}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }
           : undefined,
@@ -389,19 +444,15 @@ export async function notifyPriceDropsWithStats(deals: NormalizedDeal[]): Promis
     }
 
     if (ok) {
-      const doneRes = await supabase()
-        .from(TABLE)
-        .update({ notified: true, notified_at: new Date().toISOString(), delivery_claimed_at: null })
-        .eq('id', row.id);
-      if (doneRes?.error) {
-        console.error(
-          `[alerts.repo] sent alert ${String(row.id)} but failed to finalize notified=true: ${doneRes.error.message}`,
-        );
+      const finalized = await finalizeDeliveredAlert(row.id, claimIso);
+      if (finalized) {
+        sent++;
+      } else {
+        failed++;
       }
-      sent++;
     } else {
       failed++;
-      await releaseDeliveryClaim(row.id);
+      await releaseDeliveryClaim(row.id, claimIso);
     }
   }
   return { sent, failed };

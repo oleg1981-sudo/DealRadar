@@ -76,6 +76,7 @@ export const TRAVEL_LAUNCH_SCOPE = 'travel-launch';
 
 /** Cap on rows handled in a single dispatch, so one run cannot be unbounded. */
 const DEFAULT_LIMIT = 500;
+const REST_PAGE = 900;
 
 export interface LaunchDispatch {
   dryRun: boolean;
@@ -121,15 +122,25 @@ export async function notifyTravelLaunch(
   };
   if (!supabaseConfigured()) return out;
 
-  const { data, error } = await supabase()
-    .from(TABLE)
-    .select('id, email, locale, source_slug')
-    .eq('notified', false)
-    .order('created_at', { ascending: true })
-    .limit(limit);
-  if (error) throw new Error(`[travel-signups.repo] pending query failed: ${error.message}`);
+  const rows: Record<string, unknown>[] = [];
+  for (let offset = 0; offset < limit; offset += REST_PAGE) {
+    const pageSize = Math.min(REST_PAGE, limit - offset);
+    const q = supabase()
+      .from(TABLE)
+      .select('id, email, locale, source_slug')
+      .eq('notified', false)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true });
+    const hasRange = typeof (q as { range?: unknown }).range === 'function';
+    const { data, error } = hasRange
+      ? await q.range(offset, offset + pageSize - 1)
+      : await q.limit(pageSize);
+    if (error) throw new Error(`[travel-signups.repo] pending query failed: ${error.message}`);
+    const page = data ?? [];
+    rows.push(...page);
+    if (!hasRange || page.length < pageSize) break;
+  }
 
-  const rows = data ?? [];
   out.recipients = rows.length;
   const sampled = new Set<string>();
 
@@ -166,11 +177,23 @@ export async function notifyTravelLaunch(
     });
 
     if (ok) {
-      await supabase()
+      const updQ = supabase()
         .from(TABLE)
         .update({ notified: true, notified_at: new Date().toISOString() })
-        .eq('id', row.id);
-      out.sent++;
+        .eq('id', row.id)
+        .eq('notified', false);
+      const updRes =
+        typeof (updQ as { select?: unknown }).select === 'function' ? await updQ.select('id') : await updQ;
+      const affected = (updRes as { data?: unknown[] }).data;
+      if (updRes?.error || (Array.isArray(affected) && affected.length === 0)) {
+        console.error(
+          `[travel-signups.repo] sent email for ${String(row.id)} but failed to mark notified=true:`,
+          updRes?.error?.message ?? '0 rows updated',
+        );
+        out.failed++;
+      } else {
+        out.sent++;
+      }
     } else {
       out.failed++;
     }

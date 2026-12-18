@@ -66,7 +66,12 @@ export async function queryPriceHistory(
   days = 90,
   currency?: string,
 ): Promise<PricePoint[]> {
-  if (!supabaseConfigured()) return [];
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('[price-history.repo] Supabase is required in production');
+    }
+    return [];
+  }
   let q = supabase()
     .from('price_history')
     .select('day, sale_price, original_price, currency')
@@ -97,7 +102,13 @@ export async function queryPriceHistoryBatch(
 ): Promise<Map<string, PricePoint[]>> {
   const out = new Map<string, PricePoint[]>();
   const uniqueIds = [...new Set(productIds.filter(Boolean))];
-  if (!supabaseConfigured() || uniqueIds.length === 0) return out;
+  if (uniqueIds.length === 0) return out;
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('[price-history.repo] Supabase is required in production');
+    }
+    return out;
+  }
 
   const safeDays = Math.max(1, Math.floor(days));
   const cutoff = cutoffDayIso(safeDays);

@@ -13,6 +13,8 @@ export interface EmailMessage {
   html: string;
   /** Extra SMTP headers, e.g. List-Unsubscribe (passed through to Resend). */
   headers?: Record<string, string>;
+  /** Optional provider idempotency key to prevent duplicate sends across retries. */
+  idempotencyKey?: string;
 }
 
 export async function sendEmail(msg: EmailMessage): Promise<boolean> {
@@ -25,10 +27,18 @@ export async function sendEmail(msg: EmailMessage): Promise<boolean> {
     return false;
   }
 
+  const reqHeaders: Record<string, string> = {
+    Authorization: `Bearer ${key}`,
+    'Content-Type': 'application/json',
+  };
+  if (msg.idempotencyKey) {
+    reqHeaders['Idempotency-Key'] = msg.idempotencyKey;
+  }
+
   try {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      headers: reqHeaders,
       body: JSON.stringify({ from, to: msg.to, subject: msg.subject, html: msg.html, headers: msg.headers }),
     });
     if (!res.ok) {

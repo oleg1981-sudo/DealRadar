@@ -597,7 +597,7 @@ create policy deals_public_read on public.deals for select to anon using (true);
 drop policy if exists price_history_public_read on public.price_history;
 create policy price_history_public_read on public.price_history for select to anon using (true);
 drop policy if exists ops_metrics_public_read on public.ops_metrics;
-create policy ops_metrics_public_read on public.ops_metrics for select to anon using (true);
+create policy ops_metrics_public_read on public.ops_metrics for select to anon using (key <> 'published_alert_ids');
 drop policy if exists fetch_outcomes_public_read on public.fetch_outcomes;
 create policy fetch_outcomes_public_read on public.fetch_outcomes for select to anon using (true);
 

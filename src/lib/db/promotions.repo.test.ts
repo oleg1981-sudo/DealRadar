@@ -70,7 +70,11 @@ vi.mock('./supabase', () => ({
   },
 }));
 
-import { getPromotionsForMerchant, getAllActiveAndRevokedPromotions } from './promotions.repo';
+import {
+  getPromotionsForMerchant,
+  getPromotionsForMerchantResult,
+  getAllActiveAndRevokedPromotions,
+} from './promotions.repo';
 
 beforeEach(() => {
   h.failRevoked = false;
@@ -110,5 +114,17 @@ describe('promotions.repo fail-closed revocation safety', () => {
     const promos = await getPromotionsForMerchant('19810');
     expect(promos).toHaveLength(4502);
     expect(promos.some((p) => p.status === 'revoked' && p.code === 'XMAS12')).toBe(true);
+  });
+
+  it('fails closed when reaching the 50,000-row safety ceiling even on a short final page', async () => {
+    h.revokedRowsOverride = Array.from({ length: 50_000 }, (_, i) => ({
+      promotion_id: `rev-cap-${i}`,
+      advertiser_id: '19810',
+      code: `C${i}`,
+      title: 'Revoked',
+      status: 'revoked',
+    }));
+    const res = await getPromotionsForMerchantResult('19810');
+    expect(res).toEqual({ promotions: [], ok: false });
   });
 });

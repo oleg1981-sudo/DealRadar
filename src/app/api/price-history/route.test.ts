@@ -7,6 +7,7 @@ const h = vi.hoisted(() => ({
   queriedCurrency: undefined as string | undefined,
   resolvedCurrency: 'EUR' as string | undefined,
   resolutionError: false,
+  historyQueryError: false,
   cacheSetCalls: 0,
   lastCacheKey: null as string | null,
   rateOk: true,
@@ -16,6 +17,7 @@ vi.mock('@/lib/db/price-history.repo', () => ({
   queryPriceHistory: vi.fn(async (productId: string, _days?: number, currency?: string) => {
     h.queriedId = productId;
     h.queriedCurrency = currency;
+    if (h.historyQueryError) throw new Error('supabase unavailable');
     return h.points;
   }),
   resolveProductCurrency: vi.fn(async () => {
@@ -49,6 +51,7 @@ beforeEach(() => {
   h.queriedCurrency = undefined;
   h.resolvedCurrency = 'EUR';
   h.resolutionError = false;
+  h.historyQueryError = false;
   h.cacheSetCalls = 0;
   h.lastCacheKey = null;
   h.rateOk = true;
@@ -127,5 +130,19 @@ describe('GET /api/price-history', () => {
     expect(await missingRes.json()).toEqual({ points: [], cached: false });
     expect(h.queriedId).toBeNull();
     expect(h.cacheSetCalls).toBe(0);
+
+    h.resolvedCurrency = 'EUR';
+    h.historyQueryError = true;
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const queryFailRes = await GET(
+        new NextRequest('https://dealradar.me/api/price-history?productId=awin:12345&currency=EUR'),
+      );
+      expect(queryFailRes.status).toBe(503);
+      expect(queryFailRes.headers.get('cache-control')).toBe('private, no-store');
+      expect(h.cacheSetCalls).toBe(0);
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });

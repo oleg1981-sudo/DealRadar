@@ -1,7 +1,31 @@
 import { queryDeals } from '@/lib/db/deals.repo';
-import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
+import * as promotionsRepo from '@/lib/db/promotions.repo';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import type { NormalizedDeal } from '@/lib/providers/types';
+
+async function loadMerchantPromosWithStatus(merchantId: string): Promise<{
+  promotions: promotionsRepo.MerchantPromotion[];
+  ok: boolean;
+}> {
+  let hasResultFn = false;
+  try {
+    hasResultFn = typeof promotionsRepo.getPromotionsForMerchantResult === 'function';
+  } catch {
+    hasResultFn = false;
+  }
+  if (hasResultFn) {
+    try {
+      return await promotionsRepo.getPromotionsForMerchantResult(merchantId);
+    } catch {
+      return { promotions: [], ok: false };
+    }
+  }
+  try {
+    return { promotions: await promotionsRepo.getPromotionsForMerchant(merchantId), ok: true };
+  } catch {
+    return { promotions: [], ok: false };
+  }
+}
 
 export interface SetupSlot {
   role: string;
@@ -114,7 +138,12 @@ export async function resolveSetupItems(
           hadError,
         };
       }
-      const promos = deal.merchantId ? await getPromotionsForMerchant(deal.merchantId).catch(() => []) : [];
+      let promos: promotionsRepo.MerchantPromotion[] = [];
+      if (deal.merchantId) {
+        const promoRes = await loadMerchantPromosWithStatus(deal.merchantId);
+        promos = promoRes.promotions;
+        if (!promoRes.ok) hadError = true;
+      }
       const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl });
       return {
         role: slot.role,
@@ -122,8 +151,9 @@ export async function resolveSetupItems(
         effectivePrice: offer.effectivePrice,
         voucherCode: offer.bestVoucher?.code ?? null,
         goUrl: offer.goUrl(channel),
-        cacheTtlSeconds: offer.cacheTtlSeconds,
+        cacheTtlSeconds: hadError ? 0 : offer.cacheTtlSeconds,
         nextTransitionSeconds: offer.nextTransitionSeconds,
+        hadError,
       };
     }),
   );

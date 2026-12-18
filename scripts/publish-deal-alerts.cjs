@@ -13,6 +13,7 @@
  */
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
@@ -23,6 +24,7 @@ const {
 
 const IS_MAIN = require.main === module;
 const MAX_BROADCASTS_PER_RUN = 3;
+const MAX_CHANNEL_ATTEMPTS = 3;
 const ANTI_SPAM_POLICY = Object.freeze({
   maxBroadcastsPerRun: MAX_BROADCASTS_PER_RUN,
   maxPerMerchantPerRun: 1,
@@ -141,15 +143,39 @@ function formatAlertMessage({ deal, promo }, siteBase = 'https://dealradar.me') 
     .join('\n');
 }
 
+function whatsappDestinationKey(recipient, channels) {
+  const clean = String(recipient || '').trim().replace(/[^\d+]/g, '').replace(/^\+/, '');
+  const salt =
+    channels?.waToken ||
+    process.env.WHATSAPP_ACCESS_TOKEN ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    'dealradar-whatsapp-destination';
+  const digest = crypto.createHmac('sha256', String(salt)).update(clean).digest('hex').slice(0, 16);
+  return `whatsapp:h_${digest}`;
+}
+
+function sanitizeDestinationKey(rawKey, channels) {
+  const s = String(rawKey || '').trim();
+  if (!s.startsWith('whatsapp:')) return s;
+  const rest = s.slice('whatsapp:'.length);
+  if (rest.startsWith('h_') && /^h_[0-9a-f]{16}$/i.test(rest)) return s;
+  return whatsappDestinationKey(rest, channels);
+}
+
 function configuredDestinationKeys(channels) {
   const keys = [];
   if (channels?.tgToken && channels?.tgChat) keys.push('telegram');
   if (channels?.discordUrl) keys.push('discord');
   if (channels?.waToken && channels?.waPhoneId && Array.isArray(channels?.waRecipients)) {
-    for (const to of channels.waRecipients) keys.push(`whatsapp:${to}`);
+    for (const to of channels.waRecipients) keys.push(whatsappDestinationKey(to, channels));
   }
   if (channels?.distributionWebhookUrl) keys.push('webhook');
   return keys;
+}
+
+function isPermanentHttpFailure(status) {
+  const code = Number(status);
+  return Number.isFinite(code) && code >= 400 && code < 500 && code !== 408 && code !== 429;
 }
 
 async function broadcastItemDetailed(item, channels, siteBase, fetchImpl = fetch, alreadyDeliveredSet = new Set()) {
@@ -161,6 +187,7 @@ async function broadcastItemDetailed(item, channels, siteBase, fetchImpl = fetch
   const skipSet = alreadyDeliveredSet instanceof Set ? alreadyDeliveredSet : new Set(alreadyDeliveredSet || []);
   const succeeded = [];
   const failed = [];
+  const permanentFailed = [];
   let attemptedCount = 0;
 
   if (channels.tgToken && channels.tgChat && !skipSet.has('telegram')) {
@@ -174,6 +201,7 @@ async function broadcastItemDetailed(item, channels, siteBase, fetchImpl = fetch
       if (res.ok) succeeded.push('telegram');
       else {
         failed.push('telegram');
+        if (isPermanentHttpFailure(res.status)) permanentFailed.push('telegram');
         console.warn(`[publish-alerts] Telegram HTTP ${res.status}`);
       }
     } catch (err) {
@@ -193,6 +221,7 @@ async function broadcastItemDetailed(item, channels, siteBase, fetchImpl = fetch
       if (res.ok) succeeded.push('discord');
       else {
         failed.push('discord');
+        if (isPermanentHttpFailure(res.status)) permanentFailed.push('discord');
         console.warn(`[publish-alerts] Discord HTTP ${res.status}`);
       }
     } catch (err) {
@@ -203,7 +232,7 @@ async function broadcastItemDetailed(item, channels, siteBase, fetchImpl = fetch
 
   if (channels.waToken && channels.waPhoneId && Array.isArray(channels.waRecipients) && channels.waRecipients.length > 0) {
     for (const to of channels.waRecipients) {
-      const destKey = `whatsapp:${to}`;
+      const destKey = whatsappDestinationKey(to, channels);
       if (skipSet.has(destKey)) continue;
       attemptedCount++;
       try {
@@ -223,6 +252,7 @@ async function broadcastItemDetailed(item, channels, siteBase, fetchImpl = fetch
         if (res.ok) succeeded.push(destKey);
         else {
           failed.push(destKey);
+          if (isPermanentHttpFailure(res.status)) permanentFailed.push(destKey);
           console.warn(`[publish-alerts] WhatsApp (${to.slice(-4)}) HTTP ${res.status}`);
         }
       } catch (err) {
@@ -258,6 +288,7 @@ async function broadcastItemDetailed(item, channels, siteBase, fetchImpl = fetch
       if (res.ok) succeeded.push('webhook');
       else {
         failed.push('webhook');
+        if (isPermanentHttpFailure(res.status)) permanentFailed.push('webhook');
         console.warn(`[publish-alerts] Distribution webhook HTTP ${res.status}`);
       }
     } catch (err) {
@@ -271,6 +302,7 @@ async function broadcastItemDetailed(item, channels, siteBase, fetchImpl = fetch
     attemptedCount,
     succeeded,
     failed,
+    permanentFailed,
   };
 }
 
@@ -296,29 +328,84 @@ async function runBroadcastCycle({
 
   const prevIds = Array.isArray(prevMeta?.ids) ? prevMeta.ids.map(String) : [];
   const rawByChannel = prevMeta?.byChannel && typeof prevMeta.byChannel === 'object' ? prevMeta.byChannel : {};
+  const rawAttempts = prevMeta?.attempts && typeof prevMeta.attempts === 'object' ? prevMeta.attempts : {};
+  const rawAbandoned = prevMeta?.abandoned && typeof prevMeta.abandoned === 'object' ? prevMeta.abandoned : {};
   const byChannel = {};
+  const attempts = {};
+  const abandoned = {};
   for (const [pid, list] of Object.entries(rawByChannel)) {
-    if (Array.isArray(list)) byChannel[pid] = [...new Set(list.map(String))];
-  }
-
-  const fullyCompletedSet = new Set();
-  for (const pid of prevIds) {
-    const sentDests = byChannel[pid];
-    // Legacy entries with no per-channel map or entries that already reached every currently configured destination are complete.
-    if (!sentDests || activeDestKeys.every((k) => sentDests.includes(k))) {
-      fullyCompletedSet.add(pid);
+    if (Array.isArray(list)) {
+      byChannel[pid] = [...new Set(list.map((k) => sanitizeDestinationKey(k, channels)))];
     }
   }
-  for (const [pid, sentDests] of Object.entries(byChannel)) {
-    if (activeDestKeys.every((k) => sentDests.includes(k))) {
+  for (const [pid, mapObj] of Object.entries(rawAttempts)) {
+    if (mapObj && typeof mapObj === 'object' && !Array.isArray(mapObj)) {
+      attempts[pid] = {};
+      for (const [rawDest, count] of Object.entries(mapObj)) {
+        const cleanDest = sanitizeDestinationKey(rawDest, channels);
+        const n = Math.max(0, Math.floor(Number(count) || 0));
+        if (n > 0) attempts[pid][cleanDest] = Math.max(attempts[pid][cleanDest] || 0, n);
+      }
+    }
+  }
+  for (const [pid, list] of Object.entries(rawAbandoned)) {
+    if (Array.isArray(list)) {
+      abandoned[pid] = [...new Set(list.map((k) => sanitizeDestinationKey(k, channels)))];
+    }
+  }
+
+  const isDoneForDest = (pid, dest) => {
+    if (prevIds.includes(pid) && !byChannel[pid] && !abandoned[pid]) return true;
+    const sentList = byChannel[pid] || [];
+    if (sentList.includes(dest)) return true;
+    const abList = abandoned[pid] || [];
+    if (abList.includes(dest)) return true;
+    const prevTries = attempts[pid]?.[dest] || 0;
+    if (prevTries >= MAX_CHANNEL_ATTEMPTS) return true;
+    return false;
+  };
+
+  const fullyCompletedSet = new Set();
+  const candidateHistoryPids = new Set([...prevIds, ...Object.keys(byChannel), ...Object.keys(abandoned)]);
+  for (const pid of candidateHistoryPids) {
+    if (activeDestKeys.every((k) => isDoneForDest(pid, k))) {
       fullyCompletedSet.add(pid);
     }
   }
 
   const promoByMerchant = filterActivePromotions(promos, now);
-  const chosen = selectPublishableDeals(deals, fullyCompletedSet, promoByMerchant, MAX_BROADCASTS_PER_RUN, now);
-  if (chosen.length === 0) {
-    return { chosenCount: 0, broadcasted: 0, partialCount: 0, totalAttempted: 0, totalDelivered: 0, meta: { ids: prevIds, byChannel } };
+  // Select up to MAX_BROADCASTS_PER_RUN per active destination independently so a failing
+  // destination never starves healthy destinations from broadcasting fresh deals, while strictly
+  // preserving <= 3 messages per destination per run and <= 1 per merchant per destination.
+  const workByPid = new Map(); // pid -> { item, targetDests: Set<string> }
+  for (const dest of activeDestKeys) {
+    const doneForThisDest = new Set();
+    for (const d of deals || []) {
+      const pid = String(d?.product_id || '');
+      if (pid && isDoneForDest(pid, dest)) doneForThisDest.add(pid);
+    }
+    const destChosen = selectPublishableDeals(deals, doneForThisDest, promoByMerchant, MAX_BROADCASTS_PER_RUN, now);
+    for (const item of destChosen) {
+      const pid = String(item.deal.product_id);
+      const existing = workByPid.get(pid);
+      if (existing) {
+        existing.targetDests.add(dest);
+      } else {
+        workByPid.set(pid, { item, targetDests: new Set([dest]) });
+      }
+    }
+  }
+
+  const chosenEntries = [...workByPid.values()];
+  if (chosenEntries.length === 0) {
+    return {
+      chosenCount: 0,
+      broadcasted: 0,
+      partialCount: 0,
+      totalAttempted: 0,
+      totalDelivered: 0,
+      meta: { ids: [...fullyCompletedSet].slice(-200), byChannel, attempts, abandoned },
+    };
   }
 
   const completedOrdered = [...fullyCompletedSet];
@@ -329,34 +416,76 @@ async function runBroadcastCycle({
 
   const buildSnapshotMeta = () => {
     const trimmedIds = completedOrdered.slice(-200);
-    const keepKeys = new Set([...trimmedIds, ...Object.keys(byChannel).slice(-250)]);
+    const keepKeys = new Set([
+      ...trimmedIds,
+      ...Object.keys(byChannel).slice(-250),
+      ...Object.keys(attempts).slice(-250),
+      ...Object.keys(abandoned).slice(-250),
+    ]);
     const trimmedByChannel = {};
+    const trimmedAttempts = {};
+    const trimmedAbandoned = {};
     for (const k of keepKeys) {
-      if (byChannel[k]) trimmedByChannel[k] = byChannel[k];
+      if (byChannel[k]?.length) trimmedByChannel[k] = byChannel[k];
+      if (attempts[k] && Object.keys(attempts[k]).length) trimmedAttempts[k] = attempts[k];
+      if (abandoned[k]?.length) trimmedAbandoned[k] = abandoned[k];
     }
-    return { ids: trimmedIds, byChannel: trimmedByChannel };
+    return {
+      ids: trimmedIds,
+      byChannel: trimmedByChannel,
+      attempts: trimmedAttempts,
+      abandoned: trimmedAbandoned,
+    };
   };
 
-  for (const item of chosen) {
+  for (const { item, targetDests } of chosenEntries) {
     const pid = String(item.deal.product_id);
-    const alreadyForPid = new Set(byChannel[pid] || []);
-    const detail = await broadcastItemDetailed(item, channels, siteBase, fetchImpl, alreadyForPid);
+    // Skip any destination outside this item's per-destination selection (e.g., already delivered or capped).
+    const skipForThisItem = new Set(activeDestKeys.filter((k) => !targetDests.has(k)));
+    const detail = await broadcastItemDetailed(item, channels, siteBase, fetchImpl, skipForThisItem);
     totalAttempted += detail.attemptedCount;
     totalDelivered += detail.deliveredCount;
 
+    let stateChanged = false;
     if (detail.succeeded.length > 0) {
-      const mergedDests = [...new Set([...alreadyForPid, ...detail.succeeded])];
+      const mergedDests = [...new Set([...(byChannel[pid] || []), ...detail.succeeded])];
       byChannel[pid] = mergedDests;
-      if (activeDestKeys.every((k) => mergedDests.includes(k))) {
+      stateChanged = true;
+    }
+    if (detail.failed.length > 0) {
+      if (!attempts[pid]) attempts[pid] = {};
+      for (const failedDest of detail.failed) {
+        const nextTries = (attempts[pid][failedDest] || 0) + 1;
+        attempts[pid][failedDest] = nextTries;
+        if (detail.permanentFailed.includes(failedDest) || nextTries >= MAX_CHANNEL_ATTEMPTS) {
+          abandoned[pid] = [...new Set([...(abandoned[pid] || []), failedDest])];
+        }
+      }
+      stateChanged = true;
+    }
+
+    const nowComplete = activeDestKeys.every((k) => isDoneForDest(pid, k));
+    if (detail.succeeded.length > 0) {
+      if (nowComplete && (byChannel[pid] || []).length === activeDestKeys.length) {
         if (!fullyCompletedSet.has(pid)) {
           fullyCompletedSet.add(pid);
           completedOrdered.push(pid);
         }
         broadcasted++;
       } else {
+        if (nowComplete && !fullyCompletedSet.has(pid)) {
+          fullyCompletedSet.add(pid);
+          completedOrdered.push(pid);
+        }
         partialCount++;
       }
-      // Checkpoint immediately after each item with >=1 successful channel send so a later crash never causes duplicate resends.
+    } else if (nowComplete && !fullyCompletedSet.has(pid)) {
+      fullyCompletedSet.add(pid);
+      completedOrdered.push(pid);
+    }
+
+    if (stateChanged) {
+      // Checkpoint immediately after each item so a later crash never causes duplicate resends or unbounded retry loops.
       await persistProgressFn(buildSnapshotMeta(), completedOrdered.length);
     }
   }
@@ -366,7 +495,7 @@ async function runBroadcastCycle({
   }
 
   return {
-    chosenCount: chosen.length,
+    chosenCount: chosenEntries.length,
     broadcasted,
     partialCount,
     totalAttempted,
@@ -487,7 +616,9 @@ if (IS_MAIN) {
 module.exports = {
   ANTI_SPAM_POLICY,
   MAX_BROADCASTS_PER_RUN,
+  MAX_CHANNEL_ATTEMPTS,
   parseRecipientList,
+  whatsappDestinationKey,
   selectPublishableDeals,
   formatAlertMessage,
   configuredDestinationKeys,

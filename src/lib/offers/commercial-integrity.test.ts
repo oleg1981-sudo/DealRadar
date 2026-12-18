@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createRequire } from 'node:module';
+import http from 'node:http';
+import zlib from 'node:zlib';
 import type { NormalizedDeal } from '@/lib/providers/types';
 import type { MerchantPromotion } from '@/lib/db/promotions.repo';
 import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
@@ -8,7 +10,7 @@ import {
   isShopperOfferPromotion,
   partitionMerchantVoucherPromotions,
 } from '@/lib/offers/voucher-hub';
-import { parseEnergyWh } from '@/lib/tools/solar-index';
+import { buildSolarIndexRows, parseEnergyWh } from '@/lib/tools/solar-index';
 import { isAutomatedBotUserAgent } from '@/lib/utils/bot-ua';
 import { isJunkOffer } from '@/lib/utils/deal-yield';
 
@@ -31,6 +33,7 @@ const {
   decide,
   decideVerifyAction,
   pickVariant,
+  parseShopifyPrice,
   toState,
   liveState,
   extractHtmlOfferState,
@@ -41,13 +44,22 @@ const {
   evaluateHostLivenessBreaker,
   markCircuitBreakerSuppressedBatch,
 } = req('../../../scripts/verify-liveness.cjs');
-const { safeFetch } = req('../../../scripts/lib/safe-fetch.cjs');
-const { selectPublishableDeals, runBroadcastCycle } = req('../../../scripts/publish-deal-alerts.cjs');
+const {
+  safeFetch,
+  decompressBufferBounded,
+  requestWithPinnedAddress,
+} = req('../../../scripts/lib/safe-fetch.cjs');
+const {
+  selectPublishableDeals,
+  configuredDestinationKeys,
+  runBroadcastCycle,
+} = req('../../../scripts/publish-deal-alerts.cjs');
 const { acceptInvitations } = req('../../../scripts/awin-programmes-sync.cjs');
 const {
   finiteOrNull,
   normalizeAwinTransaction,
   summarizeLedger,
+  resolveProgrammeEpcEur,
   upsertTransactionsResilient,
 } = req('../../../scripts/awin-reconcile.cjs');
 
@@ -1053,5 +1065,360 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     expect(txEurCommForeignSale.currency).toBe('EUR');
     expect(txEurCommForeignSale.commission_earned).toBe(8.5);
     expect(txEurCommForeignSale.sale_amount).toBeNull();
+  });
+
+  it('preserves out-of-stock evidence across ingest price changes, keeps coffee machines in home-garden, rejects coerced Shopify/Schema.org fallbacks, hashes WhatsApp checkpoints, prevents channel starvation, and enforces multipack/currency invariants', async () => {
+    // 1. Out-of-stock evidence survives ingest price changes & blocks premature promo/JSON un-hide
+    const runNow = new Date('2026-12-17T12:00:00Z');
+    const oosExisting = new Map([
+      [
+        'awin:DE:adv19810:oos-item',
+        {
+          product_name: 'Shark Staubsauger',
+          shop_name: 'SharkNinja DE',
+          category: 'home-garden',
+          currency: 'EUR',
+          sale_price: 120,
+          original_price: 120,
+          discount_percent: 0,
+          reference_price_basis: null,
+          last_verified: '2026-12-12T08:00:00Z',
+          last_verify_outcome: 'out-of-stock',
+          gallery: null,
+          hidden: true,
+          first_published_at: '2026-12-01T00:00:00Z',
+        },
+      ],
+    ]);
+    const oosIncoming = {
+      product_id: 'awin:DE:adv19810:oos-item',
+      product_name: 'Shark Staubsauger',
+      shop_name: 'SharkNinja DE',
+      merchant_id: '19810',
+      category: 'home-garden',
+      currency: 'EUR',
+      sale_price: 130,
+      original_price: 130,
+      discount_percent: 0,
+      description: 'Kabelloser Staubsauger',
+      last_updated: '2026-12-17T12:00:00Z',
+      feed_attrs: {},
+    };
+    const oosMerge = planIngestMerge([oosIncoming], oosExisting, { runNow });
+    expect(oosMerge.verificationReset).toBe(0);
+    expect(oosMerge.hiddenResetVerify).toHaveLength(0);
+    expect(oosMerge.hiddenNew).toHaveLength(1);
+    expect(oosMerge.hiddenNew[0].hidden).toBe(true);
+    expect(oosMerge.hiddenNew[0].last_verify_outcome).toBeUndefined();
+
+    const simulatedPersistedOos = {
+      ...oosMerge.hiddenNew[0],
+      last_verified: '2026-12-12T08:00:00Z',
+      last_verify_outcome: 'out-of-stock',
+    };
+    const promoEval = cjsPromoMatch.evaluateAllowlistLifecycle(
+      [simulatedPersistedOos],
+      [makePromo({ advertiserId: '19810', code: 'SHARK10', title: '10% auf alles', discountType: 'percentage', discountValue: 10 })],
+      { now: runNow },
+    );
+    expect(promoEval.unlockIds).toEqual([]);
+
+    const missingJsAvail = toState({ body_html: '', images: [] }, { id: 1, price: 13000 }, true, true);
+    expect(missingJsAvail).toMatchObject({ ok: true, price: 130, available: null });
+
+    // 2. Coffee machines, frothers & drinkware stay in home-garden while capsules/pods stay in food-grocery
+    for (const applianceTitle of [
+      'Philips Senseo Select Kaffeepadmaschine',
+      'Krups Dolce Gusto Piccolo XS',
+      'Bosch Tassimo Suny Kapselmaschine',
+      'DeLonghi Nespresso Vertuo Kaffeemaschine',
+      'Nespresso Aeroccino Milchaufschäumer',
+      'Nespresso Tassen Set',
+    ]) {
+      expect(
+        classifyCategory({ advertiserName: 'Appliance Shop', categoryName: 'Coffee Makers', productName: applianceTitle }).slug,
+        applianceTitle,
+      ).toBe('home-garden');
+    }
+    expect(
+      classifyCategory({ advertiserName: 'Roaster DE', categoryName: 'Drinks', productName: 'Nespresso Kapseln Lungo 50er' }).slug,
+    ).toBe('food-grocery');
+
+    // 3. Strict Shopify price types & full Schema.org JSON-LD URI recognition
+    for (const coerced of [true, false, ['21500'], '0x2710', '1e5', '49.99']) {
+      expect(parseShopifyPrice(coerced, true), String(coerced)).toBeNull();
+    }
+    expect(parseShopifyPrice('4999', true)).toBe(49.99);
+    expect(parseShopifyPrice('49.99', false)).toBe(49.99);
+
+    const expandedSchemaUriHtml = `
+      <meta property="product:price:amount" content="104.00" />
+      <meta property="product:price:currency" content="EUR" />
+      <script type="application/ld+json">${JSON.stringify({
+        '@type': 'https://schema.org/Product',
+        sku: 'OTHER-SKU',
+        offers: {
+          '@type': 'https://schema.org/Offer',
+          price: '104.00',
+          priceCurrency: 'EUR',
+          availability: 'https://schema.org/InStock',
+        },
+      })}</script>`;
+    expect(
+      extractHtmlOfferState(expandedSchemaUriHtml, { merchant_sku: 'TARGET-SKU', sale_price: 104, currency: 'EUR' }),
+    ).toEqual({ error: 'no-price' });
+
+    // 4. Duplicate upstream promotion IDs suppress retirement completeness; foreign fixed vouchers are stripped
+    const dupRaw = Object.assign(
+      [
+        { id: 'promo-A', advertiserId: '19810', title: '10% Rabatt', code: 'CODEA' },
+        { id: 'promo-A', advertiserId: '19810', title: '10% Rabatt', code: 'CODEA' },
+      ],
+      { _complete: true },
+    );
+    const dupSnap = preparePromotionsSyncSnapshot(dupRaw, new Set(['19810']), '2026-12-17T12:00:00Z');
+    expect(dupSnap.duplicateIdentityCount).toBe(1);
+    expect(dupSnap.snapshotComplete).toBe(false);
+
+    const gbpFixedPromo = normalizePromotion({
+      id: 'p-gbp',
+      advertiserId: '19810',
+      title: 'Save £20 off orders',
+      code: 'UK20',
+      discountType: 'fixed',
+      discountValue: 20,
+      currency: 'GBP',
+    });
+    expect(gbpFixedPromo?.currency).toBe('GBP');
+    expect(gbpFixedPromo?.discount_value).toBeNull();
+
+    // 5. Newsletter phrasing, spaceless über100€/ab100€, and multi-advertiser slug isolation
+    const nlAnmeldung = makePromo({ title: '10% Rabatt bei Anmeldung zum Newsletter', code: 'NL10' });
+    expect(isPromotionApplicableToDeal(makeDeal(), nlAnmeldung)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(makeDeal(), nlAnmeldung)).toBe(false);
+
+    const spacelessUeber = makePromo({ title: '10% Rabatt', terms: 'Nicht gültig für Produkte über100€' });
+    expect(isPromotionApplicableToDeal(makeDeal({ salePrice: 100 }), spacelessUeber)).toBe(true);
+    expect(isPromotionApplicableToDeal(makeDeal({ salePrice: 101 }), spacelessUeber)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(makeDeal({ salePrice: 101 }), spacelessUeber)).toBe(false);
+
+    const adv10Revoked = makePromo({ promotionId: 'a10-rev', advertiserId: '10', advertiserName: 'Shop DE', code: 'SAVE10', status: 'revoked' });
+    const adv10Active = makePromo({ promotionId: 'a10-act', advertiserId: '10', advertiserName: 'Shop DE', code: 'TEN5', discountValue: 5, status: 'active' });
+    const adv11ActiveSameCode = makePromo({ promotionId: 'a11-act', advertiserId: '11', advertiserName: 'Shop DE', code: 'SAVE10', discountValue: 20, status: 'active' });
+    const sharedSlugPartition = partitionMerchantVoucherPromotions(
+      [adv10Revoked, adv10Active, adv11ActiveSameCode],
+      Date.parse('2026-12-17T12:00:00Z'),
+    );
+    expect(sharedSlugPartition.active.map((p) => p.promotionId)).toEqual(['a10-act', 'a11-act']);
+
+    const dealAdv10 = makeDeal({ productId: 'awin:DE:adv10:1', merchantId: '10', salePrice: 200, originalPrice: 200 });
+    const crossAdvResolved = resolveVerifiedOffer({
+      deal: dealAdv10,
+      promotions: [adv11ActiveSameCode],
+      baseUrl: 'https://dealradar.me',
+      now: runNow,
+    });
+    expect(crossAdvResolved.bestVoucher).toBeNull();
+    expect(crossAdvResolved.effectivePrice).toBe(200);
+
+    // 6. Solar multipack voltage*Ah / Set / Stück multipliers and battery-free micro-inverter exclusion
+    expect(parseEnergyWh('LiFePO4 2 x 12V 100Ah Batterie')).toBe(2400);
+    expect(parseEnergyWh('2x 12V 100Ah LiFePO4 Akku Set')).toBe(2400);
+    expect(parseEnergyWh('12V 100Ah LiFePO4 2er Set')).toBe(2400);
+    expect(parseEnergyWh('4 Stück LiFePO4 12V 100Ah')).toBe(4800);
+    expect(parseEnergyWh('12V 100Ah LiFePO4 (2 Stück)')).toBe(2400);
+
+    const solarRows = buildSolarIndexRows([
+      makeDeal({
+        productId: 'awin:DE:adv1:inverter-no-bat',
+        productName: 'Solar Speicher 2 kWh Mikro-Wechselrichter ohne Batterie',
+        salePrice: 500,
+      }),
+    ]);
+    expect(solarRows).toEqual([]);
+
+    // 7. Hashed WhatsApp checkpoint keys (zero raw phone PII) & anti-starvation when one channel returns permanent 404
+    const waChannels = {
+      tgToken: 'tg-tok',
+      tgChat: '111',
+      discordUrl: 'https://discord.example/dead',
+      waToken: 'wa-secret',
+      waPhoneId: 'phone-id-1',
+      waRecipients: ['4915123456789'],
+      distributionWebhookUrl: '',
+    };
+    const destKeys = configuredDestinationKeys(waChannels);
+    expect(destKeys.some((k: string) => k.includes('4915123456789'))).toBe(false);
+    expect(destKeys.some((k: string) => /^whatsapp:h_[0-9a-f]{16}$/.test(k))).toBe(true);
+
+    const sixDeals = Array.from({ length: 6 }, (_, idx) => ({
+      product_id: `awin:DE:adv${100 + idx}:item`,
+      slug: `deal-${idx + 1}`,
+      product_name: `Hardware Deal ${idx + 1}`,
+      shop_name: `Merchant ${idx + 1}`,
+      merchant_id: String(100 + idx),
+      sale_price: 200,
+      original_price: 300,
+      discount_percent: 33 - idx,
+      currency: 'EUR',
+      hidden: false,
+      last_verified: '2026-12-17T10:00:00Z',
+      last_verify_outcome: 'ok-live',
+    }));
+    const tgTextsRun1: string[] = [];
+    const tgTextsRun2: string[] = [];
+    const run1 = await runBroadcastCycle({
+      deals: sixDeals,
+      promos: [],
+      prevMeta: { ids: [], byChannel: { 'legacy-pid': ['whatsapp:4915123456789'] } },
+      channels: { ...waChannels, waToken: '', waPhoneId: '', waRecipients: [] },
+      now: runNow,
+      fetchImpl: async (url: string, init?: RequestInit) => {
+        if (url.includes('api.telegram.org')) {
+          tgTextsRun1.push(JSON.parse(String(init?.body || '{}')).text);
+          return new Response('ok', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    expect(tgTextsRun1).toHaveLength(3);
+    expect(JSON.stringify(run1.meta)).not.toContain('4915123456789');
+
+    const run2 = await runBroadcastCycle({
+      deals: sixDeals,
+      promos: [],
+      prevMeta: run1.meta,
+      channels: { ...waChannels, waToken: '', waPhoneId: '', waRecipients: [] },
+      now: new Date('2026-12-17T12:15:00Z'),
+      fetchImpl: async (url: string, init?: RequestInit) => {
+        if (url.includes('api.telegram.org')) {
+          tgTextsRun2.push(JSON.parse(String(init?.body || '{}')).text);
+          return new Response('ok', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    // Telegram receives the remaining 3 fresh deals (4..6) instead of being starved by the dead 404 Discord webhook!
+    expect(tgTextsRun2).toHaveLength(3);
+    expect(tgTextsRun2[0]).toContain('Hardware Deal 4');
+    expect(run2.totalDelivered).toBe(3);
+
+    // 8. Simultaneous contradictory nested + top-level invitation metadata, 429 exit status, and unlabelled sale parts / conflicting KPI currencies
+    const internalConflict = await acceptInvitations({
+      token: 'fake-token',
+      approvedIds: [88888],
+      dryRun: true,
+      fetchImpl: async (url: string) => {
+        if (url.includes('programmedetails')) {
+          return new Response(
+            JSON.stringify({
+              programmeInfo: { primaryRegion: { countryCode: 'DE' }, currencyCode: 'EUR' },
+              primaryRegion: { countryCode: 'US' },
+              currencyCode: 'USD',
+              commissionRange: [{ min: 6, max: 6, type: 'percentage' }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            results: [{ id: 88888, name: 'Dual Metadata Store', primaryRegion: { countryCode: 'DE' }, currencyCode: 'EUR' }],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(internalConflict).toMatchObject([{ id: 88888, status: 'rejected', reason: 'metadata_conflict' }]);
+
+    const prevExitCode = process.exitCode;
+    try {
+      process.exitCode = 0;
+      const rateLimitedAccept = await acceptInvitations({
+        token: 'fake-token',
+        approvedIds: [88889],
+        dryRun: true,
+        fetchImpl: async (url: string) => {
+          if (url.includes('programmedetails')) {
+            return new Response('rate limit', { status: 429 });
+          }
+          return new Response(
+            JSON.stringify({
+              results: [{ id: 88889, name: 'Rate Limited Store', primaryRegion: { countryCode: 'DE' }, currencyCode: 'EUR' }],
+            }),
+            { status: 200 },
+          );
+        },
+      });
+      expect(rateLimitedAccept).toMatchObject([{ id: 88889, status: 'rejected', reason: 'details_unavailable', httpStatus: 429 }]);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = prevExitCode;
+    }
+
+    const txPartialSaleCurrency = normalizeAwinTransaction({
+      id: 'tx-partial-sale-cur',
+      advertiserId: 19810,
+      commissionStatus: 'approved',
+      transactionParts: [
+        { commissionAmount: { amount: 5, currency: 'EUR' }, amount: { amount: 50, currency: 'EUR' } },
+        { commissionAmount: { amount: 9, currency: 'EUR' }, amount: { amount: 90 } },
+      ],
+      transactionDate: '2026-12-15T10:00:00Z',
+    });
+    expect(txPartialSaleCurrency.currency).toBe('EUR');
+    expect(txPartialSaleCurrency.commission_earned).toBe(14);
+    expect(txPartialSaleCurrency.sale_amount).toBeNull();
+
+    expect(
+      resolveProgrammeEpcEur(
+        { kpi: { epc: 2.0, currency: 'USD' }, programmeInfo: { currencyCode: 'EUR' } },
+        { currencyCode: 'EUR' },
+      ),
+    ).toBeNull();
+    expect(
+      resolveProgrammeEpcEur(
+        { kpi: { epc: 1.45, currency: 'EUR' }, programmeInfo: { currencyCode: 'EUR' } },
+        { currencyCode: 'EUR' },
+      ),
+    ).toBe(1.45);
+
+    // 9. Socket-pinned safe-fetch transport: blocks unsafe remote socket IP on connect, rejects dual-record DNS rebinding, and aborts gzip decompression bombs
+    const compressedBomb = zlib.gzipSync(Buffer.alloc(4096, 0x41));
+    expect(compressedBomb.length).toBeLessThan(128);
+    const bombRes = await decompressBufferBounded(compressedBomb, 'gzip', 256);
+    expect(bombRes).toEqual({ ok: false, error: 'response-too-large' });
+
+    let lookupCount = 0;
+    const rebindRes = await safeFetch('https://shop.example.de/item', {
+      lookupFn: async () => {
+        lookupCount++;
+        return [
+          { address: '93.184.216.34', family: 4 },
+          { address: '127.0.0.1', family: 4 },
+        ];
+      },
+    });
+    expect(lookupCount).toBe(1);
+    expect(rebindRes.res).toBeNull();
+    expect(rebindRes.error).toBe('unsafe-dns');
+
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('secret-loopback-payload');
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const pinnedLoopback = await requestWithPinnedAddress(
+        `http://rebind.example.de:${port}/secret`,
+        { address: '127.0.0.1', family: 4, isIpLiteral: false },
+        { timeoutMs: 3000 },
+      );
+      expect(pinnedLoopback.res).toBeNull();
+      expect(pinnedLoopback.error).toBe('unsafe-socket-ip');
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 });

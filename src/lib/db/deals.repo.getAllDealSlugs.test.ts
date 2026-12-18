@@ -17,6 +17,7 @@ const h = vi.hoisted(() => ({
   // PostgREST does — so the paging loop is genuinely exercised.
   rpcRows: [] as { slug: string; country: string; lastmod: string | null }[],
   rpcError: null as null | { message: string },
+  failFromOffset: null as null | number,
 }));
 
 // Bypass Next.js server-only guard.
@@ -37,13 +38,18 @@ vi.mock('./supabase', () => ({
       h.rpcCalls.push([name, params]);
       if (h.rpcError) return { data: null, error: h.rpcError };
       const offset = (params.p_offset as number) ?? 0;
+      if (h.failFromOffset !== null && offset >= h.failFromOffset) {
+        return { data: null, error: { message: 'mid-page rpc timeout' } };
+      }
       const limit = (params.p_limit as number) ?? h.rpcRows.length;
       return { data: h.rpcRows.slice(offset, offset + limit), error: null };
     },
   }),
 }));
 
-import { getAllDealSlugs } from './deals.repo';
+import { getAllDealSlugs, getAllDealSlugsResult } from './deals.repo';
+import { GET as getSitemapIndex } from '@/app/sitemap.xml/route';
+import { GET as getChildSitemap } from '@/app/sitemaps/[file]/route';
 import { SITEMAP_ACTIVE_COUNTRIES, SITEMAP_MAX_DEAL_URLS } from '../geo/countries';
 
 beforeEach(() => {
@@ -52,6 +58,7 @@ beforeEach(() => {
   h.rpcCalls.length = 0;
   h.rpcRows = [];
   h.rpcError = null;
+  h.failFromOffset = null;
 });
 
 /** `n` distinct rows, enough to fill the cap and then some. */
@@ -150,5 +157,29 @@ describe('getAllDealSlugs', () => {
     await expect(getAllDealSlugs()).resolves.toEqual([]);
     expect(spy).toHaveBeenCalled(); // and it is logged, not swallowed silently
     spy.mockRestore();
+  });
+
+  it('marks mid-pagination RPC failures as incomplete and returns 503 private, no-store on /sitemap.xml and /sitemaps/deals-N.xml', async () => {
+    h.configured = true;
+    h.rpcRows = rows(1500);
+    h.failFromOffset = 900;
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const status = await getAllDealSlugsResult();
+      expect(status.deals).toHaveLength(900);
+      expect(status.complete).toBe(false);
+
+      const indexRes = await getSitemapIndex();
+      expect(indexRes.status).toBe(503);
+      expect(indexRes.headers.get('cache-control')).toBe('private, no-store');
+
+      const chunkRes = await getChildSitemap(new Request('https://dealradar.me/sitemaps/deals-2.xml'), {
+        params: { file: 'deals-2.xml' },
+      });
+      expect(chunkRes.status).toBe(503);
+      expect(chunkRes.headers.get('cache-control')).toBe('private, no-store');
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

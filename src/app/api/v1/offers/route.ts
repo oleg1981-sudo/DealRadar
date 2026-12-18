@@ -4,7 +4,8 @@ import { getDealBySlug, queryDeals } from '@/lib/db/deals.repo';
 import { lookupDealsByGtin } from '@/lib/db/gtin';
 import { queryPriceHistory, queryPriceHistoryBatch, type PricePoint } from '@/lib/db/price-history.repo';
 import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
-import { getPromotionsForMerchant, type MerchantPromotion } from '@/lib/db/promotions.repo';
+import * as promotionsRepo from '@/lib/db/promotions.repo';
+import type { MerchantPromotion } from '@/lib/db/promotions.repo';
 import { rateLimitPublicApi } from '@/lib/cache/redis';
 import { isActiveCountry } from '@/lib/geo/countries';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
@@ -48,6 +49,8 @@ function problemJson(
       headers: {
         ...STANDARD_API_HEADERS,
         'Content-Type': 'application/problem+json; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+        'CDN-Cache-Control': 'no-store',
         ...extraHeaders,
       },
     },
@@ -111,6 +114,7 @@ export async function GET(req: NextRequest) {
   let promoMap = new Map<string, MerchantPromotion[]>();
   let histories: PricePoint[][] = [];
   let slice: NormalizedDeal[] = [];
+  let secondaryReadFailed = false;
 
   try {
     if (slug) {
@@ -156,16 +160,43 @@ export async function GET(req: NextRequest) {
     slice = deals.slice(0, limit);
     const merchantIds = [...new Set(slice.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
     const currencyByProduct = new Map(slice.map((d) => [d.productId, d.currency]));
+    const loadMerchantPromos = async (mid: string): Promise<MerchantPromotion[]> => {
+      let hasResultFn = false;
+      try {
+        hasResultFn = typeof promotionsRepo.getPromotionsForMerchantResult === 'function';
+      } catch {
+        hasResultFn = false;
+      }
+      if (hasResultFn) {
+        try {
+          const res = await promotionsRepo.getPromotionsForMerchantResult(mid);
+          if (!res.ok) secondaryReadFailed = true;
+          return res.promotions;
+        } catch {
+          secondaryReadFailed = true;
+          return [];
+        }
+      }
+      try {
+        return await promotionsRepo.getPromotionsForMerchant(mid);
+      } catch {
+        secondaryReadFailed = true;
+        return [];
+      }
+    };
     const [promoEntries, batchHistory] = await Promise.all([
       Promise.all(
-        merchantIds.map(async (mid) => [mid, await getPromotionsForMerchant(mid).catch(() => [])] as const),
+        merchantIds.map(async (mid) => [mid, await loadMerchantPromos(mid)] as const),
       ),
       slice.length > 1 && typeof queryPriceHistoryBatch === 'function'
         ? queryPriceHistoryBatch(
             slice.map((d) => d.productId),
             90,
             currencyByProduct,
-          ).catch(() => null)
+          ).catch(() => {
+            secondaryReadFailed = true;
+            return null;
+          })
         : Promise.resolve(null),
     ]);
     promoMap = new Map<string, MerchantPromotion[]>(promoEntries.map(([k, v]) => [k, [...v]]));
@@ -174,7 +205,12 @@ export async function GET(req: NextRequest) {
       histories = slice.map((d) => batchHistory.get(d.productId) ?? []);
     } else {
       histories = await Promise.all(
-        slice.map((d) => queryPriceHistory(d.productId, 90, d.currency).catch(() => [])),
+        slice.map((d) =>
+          queryPriceHistory(d.productId, 90, d.currency).catch(() => {
+            secondaryReadFailed = true;
+            return [];
+          }),
+        ),
       );
     }
   } catch (err) {
@@ -256,7 +292,7 @@ export async function GET(req: NextRequest) {
     'Content-Type': 'application/json; charset=utf-8',
     ETag: etag,
   };
-  if (effectiveTtl <= 0) {
+  if (secondaryReadFailed || effectiveTtl <= 0) {
     headers['Cache-Control'] = 'private, no-store';
     headers['CDN-Cache-Control'] = 'no-store';
   } else {

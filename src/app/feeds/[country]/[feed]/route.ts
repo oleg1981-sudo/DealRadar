@@ -1,8 +1,32 @@
 import { NextResponse } from 'next/server';
 import { queryDeals } from '@/lib/db/deals.repo';
 import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
-import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
+import * as promotionsRepo from '@/lib/db/promotions.repo';
 import { isActiveCountry } from '@/lib/geo/countries';
+
+async function loadMerchantPromosForFeed(merchantId: string): Promise<{
+  promotions: promotionsRepo.MerchantPromotion[];
+  ok: boolean;
+}> {
+  let hasResultFn = false;
+  try {
+    hasResultFn = typeof promotionsRepo.getPromotionsForMerchantResult === 'function';
+  } catch {
+    hasResultFn = false;
+  }
+  if (hasResultFn) {
+    try {
+      return await promotionsRepo.getPromotionsForMerchantResult(merchantId);
+    } catch {
+      return { promotions: [], ok: false };
+    }
+  }
+  try {
+    return { promotions: await promotionsRepo.getPromotionsForMerchant(merchantId), ok: true };
+  } catch {
+    return { promotions: [], ok: false };
+  }
+}
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { isJunkOffer, rankDealsByYield } from '@/lib/utils/deal-yield';
 import type { CountryCode } from '@/lib/providers/types';
@@ -66,7 +90,11 @@ export async function GET(
 
   const merchantIds = [...new Set(rankedDeals.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
   const promoEntries = await Promise.all(
-    merchantIds.map(async (mid) => [mid, await getPromotionsForMerchant(mid).catch(() => [])] as const),
+    merchantIds.map(async (mid) => {
+      const res = await loadMerchantPromosForFeed(mid);
+      if (!res.ok) dbFailed = true;
+      return [mid, res.promotions] as const;
+    }),
   );
   const promoMap = new Map(promoEntries);
 

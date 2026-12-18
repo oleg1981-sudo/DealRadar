@@ -954,7 +954,12 @@ function planIngestMerge(retainedAll, existing, { runNow = new Date(), staleAdvI
         !Number.isFinite(e.sale_price) ||
         Math.abs(Number(d.sale_price) - Number(e.sale_price)) > 0.004 ||
         (Number.isFinite(e.original_price) && Math.abs(Number(d.original_price) - Number(e.original_price)) > 0.004);
-      if (priceOrCurrencyChanged && (e.last_verified || e.last_verify_outcome)) {
+      const hadPositiveVerify =
+        e.last_verify_outcome === 'ok-live' ||
+        e.last_verify_outcome === 'no-discount' ||
+        (!e.last_verify_outcome && Boolean(e.last_verified));
+      if (priceOrCurrencyChanged && hadPositiveVerify) {
+        // Invalidate stale positive price verification without erasing negative availability evidence ('out-of-stock', 'gone').
         resetVerifyIds.add(d.product_id);
         verificationReset++;
       }
@@ -970,11 +975,16 @@ function planIngestMerge(retainedAll, existing, { runNow = new Date(), staleAdvI
   const hiddenNew = [];
   const hiddenResetVerify = [];
   for (const d of all) {
-    const hasExisting = Boolean(existing && typeof existing.has === 'function' && existing.has(d.product_id));
+    const existingRow = existing && typeof existing.get === 'function' ? existing.get(d.product_id) : null;
+    const hasExisting = Boolean(existingRow);
+    const knownUnavailable =
+      existingRow &&
+      (existingRow.last_verify_outcome === 'out-of-stock' || existingRow.last_verify_outcome === 'gone');
     const mustHide =
       isRowCategoryDefaulted(d) ||
       (!hasExisting && shouldHideNewDeal(d, staleAdvIds)) ||
-      staleDiscountDemoteIds.has(d.product_id);
+      staleDiscountDemoteIds.has(d.product_id) ||
+      Boolean(knownUnavailable);
     const mustResetVerify = resetVerifyIds.has(d.product_id);
     if (mustHide) {
       if (mustResetVerify) {

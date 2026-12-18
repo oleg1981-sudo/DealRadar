@@ -37,10 +37,12 @@ vi.mock('@/lib/db/deals.repo', () => ({
 
 const h = vi.hoisted(() => ({
   promos: [] as Record<string, unknown>[],
+  promosOk: true,
 }));
 
 vi.mock('@/lib/db/promotions.repo', () => ({
   getPromotionsForMerchant: vi.fn(async () => h.promos),
+  getPromotionsForMerchantResult: vi.fn(async () => ({ promotions: h.promos, ok: h.promosOk })),
 }));
 
 vi.mock('@/lib/utils/site-url', () => ({ siteUrl: () => 'https://dealradar.me' }));
@@ -146,5 +148,22 @@ describe('RSS feeds, setup widgets, and alert broadcaster', () => {
     });
     expect(subsecRes.headers.get('cache-control')).toBe('private, no-store');
     h.promos = [];
+
+    h.promosOk = false;
+    try {
+      const degradedFeed = await getFeed(new Request('https://dealradar.me/feeds/de/top-deals.xml'), {
+        params: { country: 'de', feed: 'top-deals.xml' },
+      });
+      expect(degradedFeed.headers.get('cache-control')).toBe('private, no-store');
+      expect(degradedFeed.headers.get('cdn-cache-control')).toBe('no-store');
+
+      const degradedWidget = await getWidget(new NextRequest('https://dealradar.me/api/widget/ugreen-nas-home-server'), {
+        params: { slug: 'ugreen-nas-home-server' },
+      });
+      expect(degradedWidget.headers.get('cache-control')).toBe('private, no-store');
+      expect(degradedWidget.headers.get('cdn-cache-control')).toBe('no-store');
+    } finally {
+      h.promosOk = true;
+    }
   });
 });
