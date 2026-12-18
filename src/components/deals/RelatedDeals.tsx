@@ -1,14 +1,18 @@
 import { DealCard } from './DealCard';
 import { TrackViewItemList } from '@/components/analytics/TrackView';
 import { gaItem } from '@/lib/analytics/items';
+import { toDealCardData } from '@/lib/deals/card-data';
+import { isEmailDeliveryConfigured } from '@/lib/email/config';
+import { resolveCardVouchers } from '@/lib/offers/card-vouchers';
 import type { NormalizedDeal } from '@/lib/providers/types';
 
 /**
  * Crawlable related-deals grid for PDP internal linking (`T-SEO-7`) and
- * unavailable-deal conversion rescue. Expects pre-enriched deals so PDP
- * rendering stays cacheable via `unstable_cache`.
+ * unavailable-deal conversion rescue. Expects pre-enriched deals; voucher
+ * resolution reads the same cached merchant promotions as the PDP itself and
+ * cards receive only the explicit card projection.
  */
-export function RelatedDeals({
+export async function RelatedDeals({
   deals,
   title,
   listName,
@@ -19,6 +23,8 @@ export function RelatedDeals({
 }) {
   if (deals.length === 0) return null;
   const headingId = `${listName}-heading`;
+  const vouchers = await resolveCardVouchers(deals);
+  const alertsAvailable = isEmailDeliveryConfigured();
 
   return (
     <section
@@ -32,7 +38,12 @@ export function RelatedDeals({
       <TrackViewItemList listName={listName} items={deals.map(gaItem)} />
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {deals.map((deal) => (
-          <DealCard key={deal.productId} deal={deal} listName={listName} />
+          <DealCard
+            key={deal.productId}
+            deal={toDealCardData(deal, vouchers.get(deal.productId) ?? null)}
+            listName={listName}
+            alertsAvailable={alertsAvailable}
+          />
         ))}
       </div>
     </section>

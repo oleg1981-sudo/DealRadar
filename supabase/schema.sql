@@ -825,6 +825,13 @@ as $$
     select d.slug,
            d.country::text as country,
            d.content_changed_at as lastmod,
+           -- Variant family: the product name without a trailing size designation, so sibling size
+           -- variants ("... Größe: 48/50" vs "... Größe: 52/54") compete for ONE sitemap slot.
+           regexp_replace(
+             lower(d.product_name),
+             '[[:space:],;/|(-]*(gr(ö|oe|o)(ß|ss|s)e|size|gr[.])[[:space:]]*:?[[:space:]]*[a-z0-9/.,+ -]{1,16}[)]?[[:space:]]*$',
+             ''
+           ) as family_key,
            case
              when length(trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '[[:space:]]+', ' ', 'g')))
                 > length(trim(coalesce(d.description, '')))
@@ -937,7 +944,7 @@ as $$
     group by e.content_copy having count(*) > 1
   ),
   scored as (
-    select e.slug, e.country, e.lastmod, e.shop_name, e.category, e.sku_key,
+    select e.slug, e.country, e.lastmod, e.shop_name, e.category, e.sku_key, e.family_key,
            e.epc_eur, e.has_active_promo,
            least(length(e.content_copy), 2000)::numeric / 2000 * 30
          + case when e.content_copy not in (select d2.content_copy from dup d2) then 25 else 0 end
@@ -958,7 +965,11 @@ as $$
            row_number() over (
              partition by s.shop_name, s.sku_key
              order by s.score desc, length(s.slug) asc, s.slug asc
-           ) as sku_rn
+           ) as sku_rn,
+           row_number() over (
+             partition by s.shop_name, s.family_key
+             order by s.score desc, length(s.slug) asc, s.slug asc
+           ) as family_rn
     from scored s
   ),
   ranked as (
@@ -973,6 +984,7 @@ as $$
            ) as merchant_rn
     from deduped d2
     where d2.sku_rn = 1
+      and d2.family_rn = 1
   )
   select r.slug, r.country, r.lastmod
   from ranked r
@@ -1186,3 +1198,36 @@ drop trigger if exists trigger_transactions_preserve_product_id on public.transa
 create trigger trigger_transactions_preserve_product_id
   before update on public.transactions
   for each row execute function public.transactions_preserve_product_id();
+
+
+-- ── Product-level brand safety (restricted items from otherwise legitimate merchants) ──────────────
+-- Programme-level blocking keeps restricted advertisers out; a joined merchant can still list
+-- restricted items (CBD/cannabis, nicotine/vaping, tobacco, adult). This BEFORE trigger is the single
+-- authority that keeps such rows hidden no matter which pipeline (ingest, verifier, promo unlock, manual
+-- write) touches them. The pattern is identical to RESTRICTED_PRODUCT_PATTERN in
+-- scripts/lib/brand-safety.cjs; src/lib/ingest/brand-safety.test.ts fails if they diverge.
+-- Trigger names sort before trigger_deals_first_published, so a restricted row is hidden before it
+-- could ever receive a first_published_at stamp.
+create or replace function public.deals_enforce_brand_safety()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if NEW.product_name ~* '(^|[^a-z0-9äöüß])(cbd|cannabidiol|cannabis[a-zäöüß]*|thc|hhc|kratom|e-?zigarette[a-zäöüß]*|[a-zäöüß]*zigarette(?!n?anz)[a-zäöüß]*|[a-zäöüß]*zigarren?[a-zäöüß]*|e-?liquid[a-zäöüß]*|vape[a-zäöüß]*|vaper[a-zäöüß]*|nikotin[a-zäöüß]*|[a-zäöüß]*tabak[a-zäöüß]*|erotik[a-zäöüß]*|sextoy[a-zäöüß]*)($|[^a-z0-9äöüß])' then
+    NEW.hidden := true;
+  end if;
+  return NEW;
+end;
+$$;
+
+drop trigger if exists trigger_deals_brand_safety on public.deals;
+create trigger trigger_deals_brand_safety
+  before insert or update on public.deals
+  for each row execute function public.deals_enforce_brand_safety();
+
+-- Idempotent backfill: hide restricted rows that were published before the trigger existed.
+update public.deals
+   set hidden = true
+ where hidden = false
+   and product_name ~* '(^|[^a-z0-9äöüß])(cbd|cannabidiol|cannabis[a-zäöüß]*|thc|hhc|kratom|e-?zigarette[a-zäöüß]*|[a-zäöüß]*zigarette(?!n?anz)[a-zäöüß]*|[a-zäöüß]*zigarren?[a-zäöüß]*|e-?liquid[a-zäöüß]*|vape[a-zäöüß]*|vaper[a-zäöüß]*|nikotin[a-zäöüß]*|[a-zäöüß]*tabak[a-zäöüß]*|erotik[a-zäöüß]*|sextoy[a-zäöüß]*)($|[^a-z0-9äöüß])';

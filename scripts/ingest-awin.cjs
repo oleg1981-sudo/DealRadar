@@ -31,6 +31,7 @@ const { makeAttrCollector, FillRates } = require('./lib/feed-attrs.cjs');
 const { normalizeBrand } = require('./lib/brand-normalize.cjs');
 const { repairMojibake } = require('./lib/text-encoding.cjs');
 const { classifyCategory, advertiserCategory, nameOverrideCategory, isGiftCardProduct } = require('./lib/awin-category.cjs');
+const { isRestrictedProductText } = require('./lib/brand-safety.cjs');
 const { HIGH_EV_ALLOWLIST_CAPS, HIGH_EV_LEGACY_ALLOWLIST, matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
 const crypto = require('node:crypto');
 const {
@@ -474,6 +475,7 @@ function normalizeRow(
   const productName = g('product_name').trim();
   if (isExpiredMhd(productName, now)) return null;           // drop expired MHD offers
   if (isGiftCardProduct(productName)) return null;
+  if (isRestrictedProductText(productName)) return null;    // brand-safety restricted item (CBD, nicotine, adult)
   if (isPrescriptionOnly(productName, g('description'))) return null; // Rx not advertisable
   const currency = (g('currency') || 'EUR').trim().toUpperCase();
   if (!ALLOWED_CURRENCIES.has(currency)) return null;       // keep the market's currency only

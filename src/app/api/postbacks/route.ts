@@ -370,6 +370,8 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
   if (subid) baseRow.clickref = subid;
   if (secondaryId) baseRow.clickref2 = secondaryId;
   if (clickref4) baseRow.clickref4 = clickref4;
+  const advertiserIdForRow = str(body.advertiser_id) || str(body.advertiserId) || str(body.merchant_id);
+  if (/^\d{1,12}$/.test(advertiserIdForRow)) baseRow.advertiser_id = advertiserIdForRow;
 
   // Omit `product_id` whenever unresolved so PostgreSQL inserts SQL NULL on brand-new rows
   // and atomically preserves any established DB `product_id` on existing transactions.

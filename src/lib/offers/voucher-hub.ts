@@ -2,6 +2,7 @@ import type { MerchantPromotion } from '@/lib/db/promotions.repo';
 import {
   hasUnverifiableOversizedTerms,
   isForeignRestrictedEurPromo,
+  isRestrictedPromotionOrProduct,
   MULTI_BUY_BUNDLE_RE,
   NEW_CUSTOMER_ONLY_RE,
   resolveEffectivePromoCommercials,
@@ -24,6 +25,7 @@ export function isShopperOfferPromotion(p: MerchantPromotion): boolean {
   if (!p.title || !p.title.trim()) return false;
   if (isPublisherInternalNotice(p)) return false;
   if (hasUnverifiableOversizedTerms(p)) return false;
+  if (isRestrictedPromotionOrProduct(p.title, p.description)) return false;
 
   const fullText = [p.title, p.description || '', p.terms || ''].filter(Boolean).join('\n');
   if (isForeignRestrictedEurPromo(p, fullText)) {

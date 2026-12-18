@@ -1,6 +1,7 @@
 import type { NormalizedDeal } from '@/lib/providers/types';
 import type { MerchantPromotion } from '@/lib/db/promotions.repo';
 import promoSemantics from '../../../scripts/lib/commercial-promo-semantics.cjs';
+import brandSafety from '../../../scripts/lib/brand-safety.cjs';
 
 export interface EffectivePromoCommercials {
   eligible: boolean;
@@ -18,6 +19,7 @@ const semantics = promoSemantics as {
   normalizeLocalizedNumericTokens: (raw: string) => string;
   toCents: (amount: number) => number;
   stripNegatedForeignMarkets: (raw: string) => string;
+  stripNegatedScopePhrases: (raw: string) => string;
   hasNonDeMarketRestriction: (raw: string) => boolean;
   extractApplicableDeExclusionSubjects: (...parts: Array<string | null | undefined>) => string[];
   extractMinSpendRequirements: (
@@ -32,6 +34,13 @@ const semantics = promoSemantics as {
     },
   ) => EffectivePromoCommercials;
 };
+
+const restrictedProduct = brandSafety as { isRestrictedProductText: (...parts: Array<string | null | undefined>) => boolean };
+
+/** Brand-safety policy (scripts/lib/brand-safety.cjs): restricted items and promotions are never priced or promoted. */
+export function isRestrictedPromotionOrProduct(...parts: Array<string | null | undefined>): boolean {
+  return restrictedProduct.isRestrictedProductText(...parts);
+}
 
 export type ReferencePriceBasis = 'uvp' | 'merchant_previous' | 'observed_history';
 
@@ -310,6 +319,9 @@ export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: Merchan
   if (hasUnverifiableOversizedTerms(promo)) return false;
   if (MULTI_BUY_BUNDLE_RE.test(fullPromoText)) return false;
   if (NEW_CUSTOMER_ONLY_RE.test(fullPromoText)) return false;
+  if (isRestrictedPromotionOrProduct(`${title} ${description}`) || isRestrictedPromotionOrProduct(deal.productName)) {
+    return false;
+  }
 
   const promoCur = (promo.currency || 'EUR').trim().toUpperCase();
   const dealCur = (deal.currency || 'EUR').trim().toUpperCase();
@@ -374,9 +386,7 @@ export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: Merchan
   }
 
   // 2. Enforce explicit positive scope restrictions in terms/description ("Nur gültig für Staubsauger", "Gültig nur für Lark M2").
-  const cleanedScopeText = semantics
-    .stripNegatedForeignMarkets(`${description}\n${terms}`)
-    .replace(/\(\s*\)/g, ' ');
+  const cleanedScopeText = semantics.stripNegatedScopePhrases(`${description}\n${terms}`);
   const scopeRe =
     /\b(?:nur\s+g[üu]ltig\s+(?:auf|f[üu]r|bei)|g[üu]ltig\s+nur\s+(?:auf|f[üu]r|bei)|gilt\s+nur\s+(?:auf|f[üu]r|bei)|valid\s+only\s+(?:on|for))\s*:?\s*([^\n.;!]{2,200})/gi;
   let sm: RegExpExecArray | null;
@@ -388,14 +398,56 @@ export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: Merchan
 
   // 3. Check product/category target clauses in title ("auf ...", "für ...", "on ..."),
   // stripping negated foreign-market clauses ("(nicht für AT)", "außer in Österreich") first.
-  const cleanedTargetTitle = semantics
-    .stripNegatedForeignMarkets(title)
-    .replace(/\(\s*\)/g, ' ')
-    .trim();
+  const cleanedTargetTitle = semantics.stripNegatedScopePhrases(title).trim();
   const targetMatch = cleanedTargetTitle.match(/\b(?:auf|f[üu]r|on)\s+(.+)$/i);
   if (!targetMatch) return true;
 
   return matchesTargetPhrase(targetMatch[1], deal, canonDealHaystack, dealCompact);
+}
+
+/**
+ * How narrowly a promotion is scoped, independent of any single deal:
+ * - `product`:   names an explicit model/SKU token (e.g. "150 € Rabatt auf Shark HydroVac WD210EU").
+ * - `selection`: limited to a named range or category ("auf alle Teppichreiniger", "on Selected Motorhome Solution",
+ *                "Nur gültig für Staubsauger").
+ * - `storewide`: applies to the whole order or catalogue ("5 % auf alle Produkte", "15% Rabatt mit dem Code XMAS15").
+ *
+ * Only `product` promotions may be presented against one specific example product; everything else must send the
+ * shopper to the merchant's own promotion landing page instead of an arbitrary catalogue item.
+ */
+export type PromotionScope = 'product' | 'selection' | 'storewide';
+
+const SCOPE_RESTRICTION_RE =
+  /\b(?:nur\s+g[üu]ltig\s+(?:auf|f[üu]r|bei)|g[üu]ltig\s+nur\s+(?:auf|f[üu]r|bei)|gilt\s+nur\s+(?:auf|f[üu]r|bei)|valid\s+only\s+(?:on|for))\s*:?\s*([^\n.;!]{2,200})/i;
+
+function isNonGenericTargetPhrase(rawPhrase: string): boolean {
+  const target = rawPhrase
+    .replace(/\b(?:mit\s+(?:dem\s+)?(?:code|gutschein\w*)?|with\s+(?:the\s+)?code)\b.*$/i, '')
+    .replace(/\b(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?\d.*$/i, '')
+    .replace(/[!.:;)]+$/, '')
+    .trim();
+  if (!target || GENERIC_TARGET_RE.test(target)) return false;
+  const tokens = canonicalizeModelText(target)
+    .split(/[^a-z0-9äöüß]+/)
+    .filter((t) => t.length >= 3 && !TARGET_STOP_WORDS.has(t) && !/^(?:orders?|bestellung\w*|einkauf\w*)$/.test(t));
+  return tokens.length > 0;
+}
+
+export function classifyPromotionScope(promo: Pick<MerchantPromotion, 'title' | 'description' | 'terms' | 'code'>): PromotionScope {
+  const title = semantics.collapsePromoWhitespace((promo.title || '').trim());
+  const description = semantics.collapsePromoWhitespace((promo.description || '').trim());
+  const terms = semantics.collapsePromoWhitespace((promo.terms || '').trim());
+
+  if (extractExplicitSkuTokens(`${title} ${description}`, promo.code ?? null).length > 0) return 'product';
+
+  const scopeMatch = SCOPE_RESTRICTION_RE.exec(semantics.stripNegatedScopePhrases(`${description}\n${terms}`));
+  if (scopeMatch && isNonGenericTargetPhrase(scopeMatch[1])) return 'selection';
+
+  const cleanedTitle = semantics.stripNegatedScopePhrases(title).trim();
+  const titleTarget = cleanedTitle.match(/\b(?:auf|f[üu]r|on)\s+(.+)$/i);
+  if (titleTarget && isNonGenericTargetPhrase(titleTarget[1])) return 'selection';
+
+  return 'storewide';
 }
 
 function parseCapAmountEur(raw: string): number {

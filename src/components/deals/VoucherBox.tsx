@@ -18,6 +18,8 @@ export interface VoucherBoxProps {
   title: string;
   effectivePrice?: number | null;
   savingsEur?: number | null;
+  /** Product the quoted effective price belongs to; required whenever the box is not already on that product's page. */
+  exampleProductName?: string | null;
   currency: string;
   locale: string;
   goHref: string;
@@ -40,6 +42,7 @@ export function VoucherBox({
   title,
   effectivePrice = null,
   savingsEur = null,
+  exampleProductName = null,
   currency,
   locale,
   goHref,
@@ -123,7 +126,8 @@ export function VoucherBox({
         <p className="mt-1 text-xs text-zinc-700">
           {hasEffectivePrice && (
             <>
-              {labels.effectivePrice}: <strong>{formatPrice(effectivePrice, currency, locale)}</strong>
+              {labels.effectivePrice}
+              {exampleProductName ? ` (${exampleProductName})` : ''}: <strong>{formatPrice(effectivePrice, currency, locale)}</strong>
             </>
           )}
           {hasEffectivePrice && formattedExpiry ? ' · ' : ''}

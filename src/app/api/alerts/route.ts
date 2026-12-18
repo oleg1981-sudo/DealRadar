@@ -7,6 +7,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createPriceAlert, countActiveAlerts, MAX_ALERTS_PER_EMAIL } from '@/lib/db/alerts.repo';
 import { rateLimitAlerts } from '@/lib/cache/redis';
+import { isEmailDeliveryConfigured } from '@/lib/email/config';
 import { clientIp } from '@/lib/utils/request-ip';
 import { isValidCanonicalProductId } from '@/lib/utils/product-id';
 import { LOCALES, type Locale } from '@/i18n/routing';
@@ -42,6 +43,12 @@ export async function POST(req: NextRequest) {
   }
   if (!isValidCanonicalProductId(productId) || !Number.isFinite(price) || price <= 0) {
     return NextResponse.json({ error: 'invalid_product' }, { status: 400 });
+  }
+
+  // Fail closed BEFORE storing personal data: without a working sender the Double-Opt-In
+  // confirmation can never arrive, so accepting the address would be a dead promise.
+  if (!isEmailDeliveryConfigured()) {
+    return NextResponse.json({ error: 'alerts_unavailable' }, { status: 503 });
   }
 
   try {

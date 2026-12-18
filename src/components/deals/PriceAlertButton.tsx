@@ -18,11 +18,14 @@ export function PriceAlertButton({
   productName,
   price,
   currency,
+  available,
 }: {
   productId: string;
   productName: string;
   price: number;
   currency: string;
+  /** Server-evaluated email delivery readiness: never offer a Double-Opt-In sign-up that cannot be delivered. */
+  available: boolean;
 }) {
   const t = useTranslations('alert');
   const locale = useLocale();
@@ -57,6 +60,8 @@ export function PriceAlertButton({
       setStatus('error');
     }
   };
+
+  if (!available) return null;
 
   if (status === 'success') {
     return (

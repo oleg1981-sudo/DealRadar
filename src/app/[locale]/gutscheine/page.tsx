@@ -2,12 +2,8 @@ import type { Metadata } from 'next';
 import { headers } from 'next/headers';
 import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
-import {
-  loadFreshHubPromotions,
-  partitionCompactHubPromotions,
-  type CompactHubPromotionSummary,
-} from '@/lib/offers/voucher-hub-cache';
-import { slugify } from '@/lib/utils/slug';
+import { loadFreshHubPromotions } from '@/lib/offers/voucher-hub-cache';
+import { buildVoucherHubDirectory } from '@/lib/offers/voucher-hub-directory';
 import { siteUrl } from '@/lib/utils/site-url';
 
 export const dynamic = 'force-dynamic';
@@ -31,63 +27,7 @@ export default async function VouchersDirectoryPage({ params }: Props) {
   const t = await getTranslations({ locale: params.locale, namespace: 'vouchersHub' });
   const nowMs = Date.now();
   const promos = await loadFreshHubPromotions(nowMs);
-
-  const groupedPromos = new Map<
-    string,
-    { slug: string; name: string; realName: string | null; rows: CompactHubPromotionSummary[] }
-  >();
-  for (const p of promos) {
-    const key = p.advertiserId || slugify(p.advertiserName || 'merchant');
-    const existing = groupedPromos.get(key);
-    const realName = p.advertiserName || existing?.realName || null;
-    const name = realName || t('merchantFallback', { id: p.advertiserId });
-    // Use the stable numeric `advertiserId` as the URL slug whenever `advertiserName` is missing
-    // so localized labels like "Händler 42" never generate dead `/gutscheine/handler-42` links.
-    const slug = realName ? slugify(realName) : slugify(p.advertiserId || 'merchant');
-    if (existing) {
-      if (!existing.realName && p.advertiserName) {
-        existing.realName = p.advertiserName;
-        existing.name = p.advertiserName;
-        existing.slug = slugify(p.advertiserName);
-      }
-      existing.rows.push(p);
-    } else {
-      groupedPromos.set(key, { slug, name, realName, rows: [p] });
-    }
-  }
-
-  const byMerchant = new Map<
-    string,
-    { slug: string; name: string; activeCount: number; revokedCount: number; bestTitle: string }
-  >();
-
-  for (const group of groupedPromos.values()) {
-    const { active, revoked } = partitionCompactHubPromotions(group.rows, nowMs);
-    if (active.length === 0 && revoked.length === 0) continue;
-    const meaningfulRevokedTitle =
-      revoked[0]?.title && revoked[0].title.trim().toUpperCase() !== (revoked[0].code || '').trim().toUpperCase()
-        ? revoked[0].title
-        : null;
-    const bestTitle = active[0]?.title ?? meaningfulRevokedTitle ?? group.name;
-    const prev = byMerchant.get(group.slug);
-    if (prev) {
-      prev.activeCount += active.length;
-      prev.revokedCount += revoked.length;
-      if (prev.activeCount > 0 && active[0]?.title) prev.bestTitle = active[0].title;
-    } else {
-      byMerchant.set(group.slug, {
-        slug: group.slug,
-        name: group.name,
-        activeCount: active.length,
-        revokedCount: revoked.length,
-        bestTitle,
-      });
-    }
-  }
-
-  const merchants = [...byMerchant.values()].sort(
-    (a, b) => b.activeCount - a.activeCount || a.name.localeCompare(b.name),
-  );
+  const merchants = buildVoucherHubDirectory(promos, nowMs, (id) => t('merchantFallback', { id }));
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-10">

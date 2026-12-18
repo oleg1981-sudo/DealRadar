@@ -13,38 +13,87 @@ export function isVoucherExpiredAt(
   return Number.isFinite(endMs) && endMs <= nowMs;
 }
 
-export async function copyCodeToClipboard(code: string): Promise<boolean> {
-  if (!code) return false;
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(code);
-      return true;
-    } catch {
-      // Fall through to synchronous textarea fallback for mobile Safari / in-app webviews.
+/**
+ * Synchronous selection-based copy. Runs entirely inside the click handler's user activation, before a
+ * `target="_blank"` navigation moves focus to the merchant tab, which is what makes it reliable on iOS
+ * Safari and in-app webviews where the asynchronous Clipboard API can reject once the document loses focus.
+ */
+function copyViaSelection(code: string): boolean {
+  if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') return false;
+  const previouslyFocused = (document.activeElement as HTMLElement | null | undefined) ?? null;
+  let ta: HTMLTextAreaElement | null = null;
+  try {
+    ta = document.createElement('textarea');
+    ta.value = code;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '0';
+    ta.style.left = '0';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    // 16px prevents iOS Safari from zooming while the hidden field holds focus.
+    ta.style.fontSize = '16px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    if (typeof ta.setSelectionRange === 'function') ta.setSelectionRange(0, code.length);
+    return Boolean(document.execCommand('copy'));
+  } catch {
+    return false;
+  } finally {
+    if (ta && ta.parentNode) {
+      ta.parentNode.removeChild(ta);
     }
-  }
-  if (typeof document !== 'undefined' && document.body) {
-    let ta: HTMLTextAreaElement | null = null;
-    try {
-      ta = document.createElement('textarea');
-      ta.value = code;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      ta.style.pointerEvents = 'none';
-      document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      return Boolean(document.execCommand('copy'));
-    } catch {
-      return false;
-    } finally {
-      if (ta && ta.parentNode) {
-        ta.parentNode.removeChild(ta);
+    if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
+      try {
+        previouslyFocused.focus({ preventScroll: true });
+      } catch {
+        // Focus restoration is best-effort.
       }
     }
   }
-  return false;
+}
+
+/**
+ * Copies a voucher code from inside a click handler. Call it synchronously in the handler (never after an
+ * `await`): the selection copy completes immediately, and the Clipboard API fallback is started while the
+ * document still holds focus and transient user activation.
+ */
+export function copyCodeToClipboard(code: string): Promise<boolean> {
+  if (!code) return Promise.resolve(false);
+  if (copyViaSelection(code)) return Promise.resolve(true);
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      return navigator.clipboard.writeText(code).then(
+        () => true,
+        () => false,
+      );
+    } catch {
+      return Promise.resolve(false);
+    }
+  }
+  return Promise.resolve(false);
+}
+
+const TERTIARY_ATTRIBUTION_PARAMS = ['clickref3', 'custom3', 'epi3', 'subid3'] as const;
+
+/**
+ * Re-targets an outbound link while keeping the consent-gated analytics attribution parameters that
+ * `Analytics.tsx` appended to it during the capture phase of the same click.
+ */
+export function retargetPreservingAttribution(fromHref: string, toHref: string): string {
+  try {
+    const origin = typeof window !== 'undefined' && window.location ? window.location.origin : 'https://dealradar.me';
+    const from = new URL(fromHref, origin);
+    const to = new URL(toHref, origin);
+    for (const key of TERTIARY_ATTRIBUTION_PARAMS) {
+      const value = from.searchParams.get(key);
+      if (value && !to.searchParams.has(key)) to.searchParams.set(key, value);
+    }
+    return to.toString();
+  } catch {
+    return toHref;
+  }
 }
 
 export function selectElementText(el: Element | null): void {

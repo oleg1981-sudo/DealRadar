@@ -62,7 +62,11 @@ describe('13-locale pages, metadata & message parity', () => {
     expect(layoutCode).not.toMatch(/export\s+const\s+metadata\b/);
     expect(layoutCode).toContain('generateMetadata');
     expect(layoutCode).toContain("getTranslations({ locale, namespace: 'site' })");
-    expect(layoutCode).toContain('IMPRINT_ADDRESS_LINES');
+    // Organization contact details come only from the shared fail-closed operator identity module.
+    expect(layoutCode).toContain('getOperatorInfo()');
+    expect(layoutCode).not.toContain('process.env.IMPRINT_');
+    const operatorCode = fs.readFileSync(path.join(ROOT, 'src/lib/legal/operator.ts'), 'utf8');
+    expect(operatorCode).toContain('IMPRINT_ADDRESS_LINES');
 
     const serverPages = [
       { rel: 'src/app/[locale]/developers/page.tsx', ns: 'developersPage' },

@@ -414,6 +414,12 @@ describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
     const shopJson = (await shopRes.json()).result.structuredContent;
     expect(shopJson.active_count).toBe(1);
     expect(shopJson.active_promotions[0].promotionId).toBe('de-save');
+    // Agents only ever receive first-party redirector links (re-validated on click, attributable),
+    // never raw affiliate network deeplinks.
+    expect(shopJson.active_promotions[0].go_url).toBe('https://dealradar.me/go/promo/de-save?c=mcp');
+    expect('deeplink' in shopJson.active_promotions[0]).toBe(false);
+    expect(shopJson.go_url).toBe('https://dealradar.me/go/promo/de-save?c=mcp');
+    expect(JSON.stringify(shopJson)).not.toContain('awin1.com');
 
     h.deal = null;
     const dmRes = await POST(

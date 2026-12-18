@@ -227,6 +227,18 @@ function stripNegatedForeignMarkets(rawText) {
     .replace(NEGATED_FOREIGN_LIST_CODE_RE, ' ');
 }
 
+// Exclusion phrases ("nicht gültig für Zubehör", "ausgenommen Sale-Artikel", "not valid on gift cards") name what a
+// voucher does NOT cover. Positive product-target and promotion-scope extraction must never read them as targets;
+// the exclusions themselves are enforced separately against each deal.
+const NEGATED_SCOPE_PHRASE_RE =
+  /\b(?:nicht\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|kombinierbar)\s+(?:auf|f[üu]r|fuer|bei|mit)|gilt\s+nicht\s+(?:auf|f[üu]r|fuer|bei|mit)|ausgenommen|ausgeschlossen\s+sind|au[ßs]er|ausser|excluding|except(?:\s+for)?|not\s+valid\s+(?:on|for|with))\b[^,;.!|()\n]*/gi;
+
+function stripNegatedScopePhrases(rawText) {
+  return stripNegatedForeignMarkets(rawText)
+    .replace(NEGATED_SCOPE_PHRASE_RE, ' ')
+    .replace(/\(\s*\)/g, ' ');
+}
+
 const DE_MARKET_EXCLUSION_WORD_RE = new RegExp(
   `\\b(?:nicht(?:\\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?|gilt\\s+nicht|kein(?:e|en|er|em)?\\s+(?:versand|lieferung|g[üu]ltigkeit|rabatt|gutschein)|ausgenommen|ausgeschlossen|au[ßs]er(?:halb)?(?:\\s+von)?|ohne|exkl(?:usive|\\.)?|exclud(?:es?|ed|ing)|except(?:\\s+(?:for|in))?|not(?:\\s+(?:valid|redeemable|applicable|available))?)\\b(?:\\s*[:,-])?\\s*(?:(?:in|f[üu]r|nach|auf|to|for)\\s+)?(?:${FOREIGN_COUNTRY_WORDS}(?:\\s*(?:,|\\/|&|\\bund\\b|\\band\\b|\\boder\\b|\\bor\\b)\\s*))*(?:(?:kunden|bestellungen|lieferungen|orders?|customers?)\\s+(?:in|aus|nach|from|to)\\s+)?(?:deutschland\\w*|germany|[\\w.-]{1,120}\\.de)\\b|\\b(?:deutschland|germany)\\s+(?:ist\\s+|wird\\s+|bleibt\\s+|is\\s+)?(?:ausgeschlossen|ausgenommen|excluded)\\b`,
   'i',
@@ -386,8 +398,10 @@ function splitMidSentenceMarketHeadings(text) {
   });
 }
 
+// Splits before positive spend/cap clauses after commas, pipes, spaced dashes, AND opening parentheses, so a
+// parenthesised qualifier ("ausgenommen Sale-Artikel (max. 50 € Ersparnis)") is never swallowed by a preceding exclusion.
 const POSITIVE_SPEND_CLAUSE_SPLIT_RE =
-  /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:g[üu]ltig\b|einl[öo]sbar\b|anwendbar\b|nur\s+(?:g[üu]ltig|ab|bei)\b|erst\s+ab\b|mindest(?:bestell|einkaufs|umsatz|waren)\w*|mbw\b|mov\b|bestellwert\b|warenkorb(?:wert)?\b|einkaufswert\b|warenwert\b|min\.?\s*(?:spend|order|basket|purchase|cart)\b|minimum\s*(?:spend|order|basket|purchase|cart|discount|savings?)\b|(?:order|basket|purchase|cart)\s+(?:value|amount|total)\b|spend\s+(?:at\s+least\s+|over\s+|more\s+than\s+)?(?:\d|€|£|\$|(?:EUR|Euro|CHF|GBP|USD|PLN)\b)|(?:ab|bei|from)(?:\s+|(?=\d))(?:einem\s+|mindestens\s+|mind\.?\s+)?(?:\d|€|£|\$|(?:EUR|Euro|CHF|GBP|USD|PLN)\b|mindest|bestell|waren|einkaufs|mbw)|(?:bis\s+zu\s+)?(?:maximal\w*|max\b|h(?:[öo]|oe)chstrabatt\b|capped\s+at\b)))/gi;
+  /(?:,(?!\d)|\||\s[-–—]\s|\s*\()\s*(?=(?:g[üu]ltig\b|einl[öo]sbar\b|anwendbar\b|nur\s+(?:g[üu]ltig|ab|bei)\b|erst\s+ab\b|mindest(?:bestell|einkaufs|umsatz|waren)\w*|mbw\b|mov\b|bestellwert\b|warenkorb(?:wert)?\b|einkaufswert\b|warenwert\b|min\.?\s*(?:spend|order|basket|purchase|cart)\b|minimum\s*(?:spend|order|basket|purchase|cart|discount|savings?)\b|(?:order|basket|purchase|cart)\s+(?:value|amount|total)\b|spend\s+(?:at\s+least\s+|over\s+|more\s+than\s+)?(?:\d|€|£|\$|(?:EUR|Euro|CHF|GBP|USD|PLN)\b)|(?:ab|bei|from)(?:\s+|(?=\d))(?:einem\s+|mindestens\s+|mind\.?\s+)?(?:\d|€|£|\$|(?:EUR|Euro|CHF|GBP|USD|PLN)\b|mindest|bestell|waren|einkaufs|mbw)|(?:bis\s+zu\s+)?(?:maximal\w*|max\b|h(?:[öo]|oe)chstrabatt\b|capped\s+at\b)))/gi;
 
 const NEGATIVE_PREFIX_CLAUSE_SPLIT_RE =
   /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit|in)\b|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit|in)\b|ausgenommen\b|ausgeschlossen\b|au[ßs]er\b|excludes?\b|except(?:\s+(?:for|in))?\b|excluding\b|not\s+(?:valid\s+)?(?:on|for|in)\b))/gi;
@@ -1073,6 +1087,7 @@ module.exports = {
   parseGermanAmount,
   toCents,
   stripNegatedForeignMarkets,
+  stripNegatedScopePhrases,
   hasNonDeMarketRestriction,
   parseMarketScopedClauses,
   stripExclusionsFromClauseBody,

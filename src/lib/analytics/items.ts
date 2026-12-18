@@ -19,7 +19,9 @@ export interface GaItem {
   [key: string]: unknown;
 }
 
-export function gaItem(deal: NormalizedDeal): GaItem {
+type GaItemSource = Pick<NormalizedDeal, 'productId' | 'productName' | 'shopName' | 'category' | 'salePrice' | 'source'>;
+
+export function gaItem(deal: GaItemSource): GaItem {
   return {
     item_id: deal.productId,
     // GA4 truncates long values server-side anyway; keep payloads lean.
@@ -32,7 +34,7 @@ export function gaItem(deal: NormalizedDeal): GaItem {
 }
 
 /** The JSON payload for data-analytics-item: item fields + event-level currency. */
-export function gaItemAttr(deal: NormalizedDeal): string {
+export function gaItemAttr(deal: GaItemSource & Pick<NormalizedDeal, 'currency'>): string {
   return JSON.stringify({ ...gaItem(deal), currency: deal.currency });
 }
 

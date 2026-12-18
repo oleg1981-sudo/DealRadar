@@ -7,11 +7,12 @@
 'use strict';
 
 const { quotePostgrestInValue, parsePostgrestAffectedResult } = require('./product-id.cjs');
+const { isRestrictedProductText } = require('./brand-safety.cjs');
 const {
   collapsePromoWhitespace,
   normalizeLocalizedNumericTokens,
   toCents,
-  stripNegatedForeignMarkets,
+  stripNegatedScopePhrases,
   hasNonDeMarketRestriction,
   extractApplicableDeExclusionSubjects,
   extractMinSpendRequirements,
@@ -298,6 +299,7 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   if (hasUnverifiableOversizedTerms(promo)) return false;
   if (MULTI_BUY_BUNDLE_RE.test(fullPromoText)) return false;
   if (NEW_CUSTOMER_ONLY_RE.test(fullPromoText)) return false;
+  if (isRestrictedProductText(title, description) || isRestrictedProductText(deal.productName)) return false;
 
   const promoCur = String(promo.currency || 'EUR').trim().toUpperCase();
   const dealCur = String(deal.currency || 'EUR').trim().toUpperCase();
@@ -358,7 +360,7 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   }
 
   // Enforce explicit positive scope restrictions in terms/description ("Nur gültig für Staubsauger", "Gültig nur für Lark M2").
-  const cleanedScopeText = stripNegatedForeignMarkets(`${description}\n${terms}`).replace(/\(\s*\)/g, ' ');
+  const cleanedScopeText = stripNegatedScopePhrases(`${description}\n${terms}`);
   const scopeRe =
     /\b(?:nur\s+g[üu]ltig\s+(?:auf|f[üu]r|bei)|g[üu]ltig\s+nur\s+(?:auf|f[üu]r|bei)|gilt\s+nur\s+(?:auf|f[üu]r|bei)|valid\s+only\s+(?:on|for))\s*:?\s*([^\n.;!]{2,200})/gi;
   let sm;
@@ -368,7 +370,7 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
 
   if (skus.length > 0) return true;
 
-  const cleanedTargetTitle = stripNegatedForeignMarkets(title).replace(/\(\s*\)/g, ' ').trim();
+  const cleanedTargetTitle = stripNegatedScopePhrases(title).trim();
   const targetMatch = cleanedTargetTitle.match(/\b(?:auf|f[üu]r|on)\s+(.+)$/i);
   if (!targetMatch) return true;
 

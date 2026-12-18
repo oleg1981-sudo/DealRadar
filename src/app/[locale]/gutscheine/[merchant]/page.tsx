@@ -6,7 +6,8 @@ import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getJoinedProgrammeKpisResult } from '@/lib/db/programmes.repo';
 import { supabaseConfigured } from '@/lib/db/supabase';
-import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import { resolveHubPromotionPresentation } from '@/lib/offers/hub-promotion-presentation';
 import {
   loadFreshDistinctShops,
   loadFreshHubPromotionSnapshot,
@@ -130,34 +131,30 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
               promo.advertiserId && dealsByAdvertiser.has(promo.advertiserId)
                 ? dealsByAdvertiser.get(promo.advertiserId)!
                 : scopedDeals;
-            let matchedDeal = null;
-            let matchedOffer = null;
-            for (const d of candidatePool) {
-              if (promo.advertiserId && d.merchantId && promo.advertiserId !== d.merchantId) continue;
-              const candidateOffer = resolveVerifiedOffer({ deal: d, promotions: [promo], baseUrl: base, now: renderNow });
-              if (candidateOffer.bestVoucher) {
-                matchedDeal = d;
-                matchedOffer = candidateOffer;
-                break;
-              }
-            }
-            const promoGoHref = `${base}/go/promo/${encodeURIComponent(promo.promotionId)}?c=voucher`;
+            const presentation = resolveHubPromotionPresentation({
+              promo,
+              candidates: candidatePool,
+              baseUrl: base,
+              now: renderNow,
+            });
+            const example = presentation.example;
+            const analyticsItem = example ? gaItemAttr(example.deal) : gaPromoItemAttr(promo, merchantName);
             if (promo.code) {
-              const hasMatchedOffer = Boolean(matchedDeal && matchedOffer?.bestVoucher);
               return (
                 <VoucherBox
                   key={promo.promotionId}
                   code={promo.code}
                   title={promo.title}
-                  effectivePrice={hasMatchedOffer ? matchedOffer!.effectivePrice : null}
-                  savingsEur={hasMatchedOffer ? matchedOffer!.bestVoucher!.savingsEur : null}
-                  currency={matchedDeal?.currency ?? promo.currency ?? 'EUR'}
+                  effectivePrice={example?.effectivePrice ?? null}
+                  savingsEur={example?.savingsEur ?? null}
+                  exampleProductName={example?.deal.productName ?? null}
+                  currency={example?.deal.currency ?? promo.currency ?? 'EUR'}
                   locale={params.locale}
-                  goHref={hasMatchedOffer ? matchedOffer!.goUrl('voucher') : promoGoHref}
+                  goHref={presentation.goHref}
                   shopName={merchantName}
                   endsAt={promo.endsAt}
                   terms={promo.terms}
-                  analyticsItem={matchedDeal ? gaItemAttr(matchedDeal) : gaPromoItemAttr(promo, merchantName)}
+                  analyticsItem={analyticsItem}
                   analyticsList="voucher_hub"
                   labels={{
                     heading: t('voucherHeading'),
@@ -169,17 +166,6 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                 />
               );
             }
-            const fallbackDeal =
-              candidatePool.find(
-                (d) =>
-                  !d.hidden &&
-                  (!promo.advertiserId || !d.merchantId || promo.advertiserId === d.merchantId) &&
-                  (promo.minSpend == null || d.salePrice >= promo.minSpend) &&
-                  isPromotionApplicableToDeal(d, promo),
-              ) ?? null;
-            const fallbackGoHref = fallbackDeal
-              ? `${base}/go/${encodeURIComponent(fallbackDeal.slug ?? fallbackDeal.productId)}?c=voucher`
-              : promoGoHref;
             return (
               <div key={promo.promotionId} className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 text-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -189,13 +175,13 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                 {promo.terms && <p className="mt-1 text-xs text-zinc-600">{promo.terms}</p>}
                 <div className="mt-3">
                   <a
-                    href={fallbackGoHref}
+                    href={presentation.goHref}
                     target="_blank"
                     rel="noopener noreferrer nofollow sponsored"
                     data-analytics-event="cta_go_to_deal"
                     data-analytics-source="voucher"
                     data-analytics-list="voucher_hub"
-                    data-analytics-item={fallbackDeal ? gaItemAttr(fallbackDeal) : gaPromoItemAttr(promo, merchantName)}
+                    data-analytics-item={analyticsItem}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-amber-800"
                   >
                     {t('viewDeal')}

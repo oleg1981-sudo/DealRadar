@@ -6,6 +6,7 @@ import {
   copyCodeToClipboard,
   isVoucherExpiredAt,
   resolveLiveDealCtaState,
+  retargetPreservingAttribution,
   useVoucherExpired,
 } from '@/components/deals/voucher-client';
 
@@ -73,9 +74,10 @@ export function DealGoButton({
         setLocalVoucherExpired(true);
       }
       onVoucherExpired?.();
-      // Switch the clicked anchor synchronously to the regular non-voucher offer URL before navigation.
+      // Switch the clicked anchor synchronously to the regular non-voucher offer URL before navigation,
+      // keeping any analytics attribution parameters added earlier in this click's capture phase.
       if (e.currentTarget) {
-        e.currentTarget.href = regularHref;
+        e.currentTarget.href = retargetPreservingAttribution(e.currentTarget.href, regularHref);
         if (e.currentTarget.dataset) {
           e.currentTarget.dataset.analyticsSource = analyticsSource;
         }

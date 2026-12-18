@@ -12,7 +12,7 @@ import { useId, useState, type FormEvent } from 'react';
 import { useTranslations, useLocale } from 'next-intl';
 import { BellRing, Check, Loader2 } from 'lucide-react';
 
-export function TravelNotifyForm({ sourceSlug }: { sourceSlug: string }) {
+export function TravelNotifyForm({ sourceSlug, available }: { sourceSlug: string; available: boolean }) {
   const t = useTranslations('travelDeal');
   const locale = useLocale();
   const id = useId();
@@ -33,6 +33,8 @@ export function TravelNotifyForm({ sourceSlug }: { sourceSlug: string }) {
       setStatus('error');
     }
   }
+
+  if (!available) return null;
 
   if (status === 'success') {
     return (

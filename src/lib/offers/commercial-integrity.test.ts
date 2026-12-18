@@ -5725,4 +5725,29 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     expect(classifyCategory({ categoryName: 'Food', productName: 'Vanilleextrakt Pulver', advertiserName: 'Shop' })).toEqual({ slug: 'food-grocery', defaulted: false });
     expect(classifyCategory({ categoryName: 'Home & Garden', productName: 'Nähmaschinenöl Tropfen', advertiserName: 'Shop' })).toEqual({ slug: 'home-garden', defaulted: false });
   });
+
+  it('keeps parenthesised caps after exclusions, bath/fragrance capsules in their feed category, and set/plus storage bundles accurate', () => {
+    const deal2000 = makeDeal({ productId: 'awin:DE:adv19810:paren-2000', productName: 'E-Bike Trekking', merchantId: '19810', salePrice: 2000, originalPrice: 2000, discountPercent: 0, currency: 'EUR' });
+    for (const title of [
+      '10% Rabatt, ausgenommen Sale-Artikel (max. 50 € Ersparnis)',
+      '10% Rabatt, nicht gültig für Zubehör (maximal 50 € Nachlass)',
+    ]) {
+      const promo = makePromo({ promotionId: `paren-${title.length}`, advertiserId: '19810', code: 'PAREN50', title, discountType: 'percentage', discountValue: 10, currency: 'EUR' });
+      expect(resolveVerifiedOffer({ deal: deal2000, promotions: [promo], baseUrl: 'https://dealradar.me' }).effectivePrice, title).toBe(1950);
+      expect(cjsPromoMatch.computeVoucherSavings(2000, promo, 'EUR'), title).toBe(50);
+    }
+
+    expect(classifyCategory({ categoryName: 'Beauty', productName: 'Badeöl Kapseln 20 Stück', advertiserName: 'Shop' })).toEqual({ slug: 'beauty', defaulted: false });
+    expect(classifyCategory({ categoryName: 'Home & Garden', productName: 'Duftöl Kapseln 20 Stück', advertiserName: 'Shop' })).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(classifyCategory({ categoryName: '', productName: 'Badeöl Kapseln 20 Stück', advertiserName: 'Shop' }).slug).not.toBe('health');
+    expect(classifyCategory({ categoryName: '', productName: 'Oreganoöl Kapseln 60 Stück', advertiserName: 'Shop' })).toEqual({ slug: 'health', defaulted: false });
+    expect(classifyCategory({ categoryName: '', productName: 'Brokkoliextrakt Tabletten', advertiserName: 'Shop' })).toEqual({ slug: 'health', defaulted: false });
+
+    expect(parseEnergyWh('2er Set EcoFlow Delta 2 Powerstation 1024Wh')).toBe(2048);
+    expect(parseEnergyWh('Powerstation 1024Wh + 2er Set Erweiterungsakku 1024Wh')).toBe(3072);
+    expect(parseEnergyWh('EcoFlow Delta 2 1024Wh + Extra Battery 1024Wh')).toBe(2048);
+    expect(parseEnergyWh('2er Set Balkonkraftwerk 800W mit 1024Wh Speicher')).toBe(1024);
+    expect(parseEnergyWh('Powerstation 1024Wh, 2er Set 400W Photovoltaikmodule')).toBe(1024);
+    expect(parseEnergyWh('Anker SOLIX Solarbank 1,6 kWh + 2 Stück Solarpanel')).toBe(1600);
+  });
 });

@@ -17,6 +17,7 @@ import { hasIndexableContent } from '@/lib/utils/indexable';
 import { queryPriceHistory } from '@/lib/db/price-history.repo';
 import { SmartImage as Image } from '@/components/deals/SmartImage';
 import { PriceAlertButton } from '@/components/deals/PriceAlertButton';
+import { isEmailDeliveryConfigured } from '@/lib/email/config';
 import { PriceHeatBar } from '@/components/deals/PriceHeatBar';
 import { DealGallery } from '@/components/deals/DealGallery';
 import { DealDescription } from '@/components/deals/DealDescription';
@@ -522,6 +523,7 @@ export default async function DealDetailPage({ params }: Props) {
                   productName={deal.productName}
                   price={deal.salePrice}
                   currency={deal.currency}
+                  available={isEmailDeliveryConfigured()}
                 />
               </>
             )}

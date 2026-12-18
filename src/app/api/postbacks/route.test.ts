@@ -268,6 +268,33 @@ describe('POST /api/postbacks (HMAC signature required — no query-secret fallb
     expect(h.upserts[0].clickref4).toBe('voucher');
     expect(h.upserts[0].raw_payload._resolved_promotion_id).toBe('4082575');
   });
+
+  it('records the advertiser id from the postback so per-merchant ledgers stay complete', async () => {
+    const res = await POST(
+      signedPostReq({
+        transaction_id: 'tx-adv',
+        network: 'awin',
+        commission_earned: 2,
+        status: 'pending',
+        clickref: buildSubId('DE', 'electronics', 'awin:DE:adv'),
+        advertiser_id: '19810',
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(h.upserts[0].advertiser_id).toBe('19810');
+
+    h.upserts.length = 0;
+    await POST(
+      signedPostReq({
+        transaction_id: 'tx-adv-bad',
+        network: 'awin',
+        commission_earned: 2,
+        status: 'pending',
+        advertiser_id: '19810; drop table',
+      }),
+    );
+    expect('advertiser_id' in h.upserts[0]).toBe(false);
+  });
 });
 
 describe('POST /api/postbacks — HMAC signature details', () => {

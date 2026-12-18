@@ -13,6 +13,7 @@ import { CookieConsentProvider } from '@/components/consent/CookieConsent';
 import { Analytics } from '@/components/analytics/Analytics';
 import { GeoConsentPrompt } from '@/components/gdpr/GeoConsentPrompt';
 import { initProviders } from '@/lib/providers/registry';
+import { getOperatorInfo } from '@/lib/legal/operator';
 import { siteUrl } from '@/lib/utils/site-url';
 import '../globals.css';
 
@@ -44,24 +45,14 @@ export async function generateMetadata({
   };
 }
 
-const PLACEHOLDER_COMPANY = 'DealRadar Europe Ltd.';
-const PLACEHOLDER_VAT = 'BE 0123.456.789';
-
 // Brand-entity signal for search/answer engines (GEO/AEO): one Organization
 // node with description, domain expertise, and contact point on every page.
+// Contact details come only from the shared, fail-closed operator identity.
 function buildOrgJsonLd(): string {
   const base = siteUrl();
-  const company = process.env.IMPRINT_COMPANY_NAME?.trim();
-  const vat = process.env.IMPRINT_VAT_ID?.trim();
-  const isPlaceholder = company === PLACEHOLDER_COMPANY || vat === PLACEHOLDER_VAT;
-  const email = !isPlaceholder ? process.env.IMPRINT_EMAIL?.trim() : undefined;
-  const addressLines = !isPlaceholder
-    ? (process.env.IMPRINT_ADDRESS_LINES?.trim() || '')
-        .split('|')
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : [];
-  const address = addressLines.join(', ');
+  const operator = getOperatorInfo();
+  const email = operator?.email;
+  const address = operator ? operator.address.join(', ') : '';
   return JSON.stringify({
     '@context': 'https://schema.org',
     '@type': 'Organization',

@@ -36,6 +36,7 @@ import {
   MAX_SET_TIMEOUT_MS,
   resolveLiveDealCtaState,
   resolveMerchantHubCardState,
+  retargetPreservingAttribution,
   useVoucherExpired,
 } from './voucher-client';
 
@@ -262,5 +263,57 @@ describe('Voucher client expiry, clipboard cleanup, synchronized CTA/price state
       currency: 'EUR',
     });
     expect('price' in promoAttr).toBe(false);
+  });
+
+  it('copies synchronously inside the click before the async Clipboard API, and keeps attribution when re-targeting', async () => {
+    const calls: string[] = [];
+    const body = {
+      appendChild: (node: { parentNode: unknown }) => {
+        node.parentNode = body;
+      },
+      removeChild: (node: { parentNode: unknown }) => {
+        node.parentNode = null;
+      },
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: { writeText: async () => { calls.push('clipboard'); } } },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        body,
+        activeElement: null,
+        createElement: () => ({
+          value: '',
+          style: {},
+          parentNode: null,
+          setAttribute: () => {},
+          focus: () => {},
+          select: () => {},
+          setSelectionRange: () => {},
+        }),
+        execCommand: () => {
+          calls.push('execCommand');
+          return true;
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+    // The synchronous copy has already happened by the time the call returns (no await needed).
+    const pending = copyCodeToClipboard('SYNC1');
+    expect(calls).toEqual(['execCommand']);
+    expect(await pending).toBe(true);
+
+    expect(
+      retargetPreservingAttribution(
+        'https://dealradar.me/go/slug?c=voucher&clickref3=GA1.1.123.456_789',
+        'https://dealradar.me/go/slug?c=web',
+      ),
+    ).toBe('https://dealradar.me/go/slug?c=web&clickref3=GA1.1.123.456_789');
+    expect(retargetPreservingAttribution('https://dealradar.me/go/slug?c=voucher', '/go/slug?c=web')).toBe(
+      'https://dealradar.me/go/slug?c=web',
+    );
   });
 });

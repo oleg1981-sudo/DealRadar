@@ -1,0 +1,49 @@
+# Daily launch-readiness probe for production settings that live outside the repository:
+# the legal operator identity (IMPRINT_* — § 5 DDG / § 18 MStV imprint and the GDPR Art. 13
+# controller shown on every locale's privacy page) and transactional email delivery
+# (RESEND_API_KEY — Double-Opt-In price alerts). The app fails closed without them (noindex
+# imprint, hidden alert sign-up), so nothing breaks visibly; this job is what makes the gap loud.
+#
+# Required repository secret:
+#   APP_URL  the deployed app base URL (e.g. https://dealradar.me)
+name: Compliance readiness
+
+on:
+  schedule:
+    - cron: '17 6 * * *' # daily
+  workflow_dispatch:
+
+concurrency:
+  group: compliance-readiness
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  probe:
+    if: github.repository_owner == 'oleg1981-sudo'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe /api/health/readiness
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "::error::APP_URL secret is not set — cannot probe."
+            exit 1
+          fi
+          body=$(curl -sS --max-time 30 -w '\n%{http_code}' "$APP_URL/api/health/readiness" || true)
+          code=$(printf '%s' "$body" | tail -n1)
+          payload=$(printf '%s' "$body" | sed '$d')
+          echo "HTTP $code"
+          echo "$payload"
+          if [ "$code" != "200" ]; then
+            if printf '%s' "$payload" | grep -q '"operatorIdentity":false'; then
+              echo "::error::Operator identity is not configured. Set IMPRINT_COMPANY_NAME, IMPRINT_ADDRESS_LINES (pipe-separated), IMPRINT_REPRESENTATIVE and IMPRINT_EMAIL (plus IMPRINT_VAT_ID / IMPRINT_MSTV_RESPONSIBLE where applicable) in the production environment."
+            fi
+            if printf '%s' "$payload" | grep -q '"emailDelivery":false'; then
+              echo "::error::Transactional email is not configured. Set RESEND_API_KEY (and ALERT_FROM_EMAIL on a verified sender domain) in the production environment."
+            fi
+            exit 1
+          fi

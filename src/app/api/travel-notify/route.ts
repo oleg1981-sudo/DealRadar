@@ -12,6 +12,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createTravelSignup } from '@/lib/db/travel-signups.repo';
 import { rateLimitAlerts } from '@/lib/cache/redis';
+import { isEmailDeliveryConfigured } from '@/lib/email/config';
 import { clientIp } from '@/lib/utils/request-ip';
 import { LOCALES, type Locale } from '@/i18n/routing';
 
@@ -51,6 +52,14 @@ export async function POST(req: NextRequest) {
   // cannot use it to write arbitrarily large rows.
   const rawSlug = typeof body.sourceSlug === 'string' ? body.sourceSlug.trim() : '';
   const sourceSlug = rawSlug && rawSlug.length <= MAX_SLUG_LEN ? rawSlug : null;
+
+  // Never store an address the launch email can never reach.
+  if (!isEmailDeliveryConfigured()) {
+    return NextResponse.json(
+      { ok: false, error: 'service_unavailable' },
+      { status: 503, headers: { 'Cache-Control': 'private, no-store' } },
+    );
+  }
 
   try {
     const result = await createTravelSignup({ email, locale, sourceSlug });

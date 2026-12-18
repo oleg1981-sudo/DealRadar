@@ -72,6 +72,10 @@ const NON_BATTERY_ACCESSORY_NOUNS =
 
 const NON_BATTERY_ACCESSORY_IN_PHRASE_RE = new RegExp(`(?:^|[^a-zäöüß0-9])${NON_BATTERY_ACCESSORY_NOUNS}`, 'i');
 const PHRASE_HAS_STORAGE_UNIT_RE = /\b(?:\d{1,5}(?:[.,]\d{1,3})?\s*k?wh|\d{2,4}(?:[.,]\d)?\s*ah)\b/i;
+const COUNTED_PHRASE_STORAGE_RE = new RegExp(
+  `(?:^|[^a-zäöüß0-9])(?:${STORAGE_HEAD_STEM}|erweiterungsakku\\w*|zusatzakku\\w*)(?:$|[^a-zäöüß0-9])|\\b\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh\\b|\\b\\d{2,4}(?:[.,]\\d)?\\s*ah\\b`,
+  'i',
+);
 
 const STORAGE_COUNT_TARGET_NOUN_RE = new RegExp(
   `^\\s*[-\\s,/]*\\b(?:${STORAGE_HEAD_STEM}\\b|\\d{1,2}(?:[.,]\\d)?\\s*v\\s*[-/×x*]?\\s*(?:\\d{2,4}(?:[.,]\\d)?\\s*ah|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh)\\b|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh\\b|\\d{2,4}(?:[.,]\\d)?\\s*ah\\b)`,
@@ -129,10 +133,15 @@ function extractPackCountMultiplier(text: string): number | null {
         continue;
       }
       // Require positive storage binding for BOTH piece counts (`N Stück`) AND set counts (`Ner Set`):
-      // only multiply battery capacity when the count either terminates the storage clause
-      // (e.g. "Jackery Explorer 1000 Plus 1264Wh 2er Set", "LiFePO4 12V 100Ah (2 Stück)") or immediately precedes
-      // an explicit storage noun / V / Wh / kWh / Ah unit (rejecting open-world accessories like "2er Set 400W Photovoltaikmodule").
-      if (!PIECE_COUNT_END_OF_CLAUSE_RE.test(after) && !STORAGE_COUNT_TARGET_NOUN_RE.test(after)) {
+      // multiply battery capacity only when the count terminates the storage clause ("Jackery Explorer 1000 Plus
+      // 1264Wh 2er Set", "LiFePO4 12V 100Ah (2 Stück)"), immediately precedes a storage noun / V / Wh / kWh / Ah unit,
+      // or its counted phrase names a storage head or unit before the next delimiter ("2er Set EcoFlow Delta 2
+      // Powerstation 1024Wh"). Open-world accessories ("2er Set 400W Photovoltaikmodule") never multiply.
+      if (
+        !PIECE_COUNT_END_OF_CLAUSE_RE.test(after) &&
+        !STORAGE_COUNT_TARGET_NOUN_RE.test(after) &&
+        !COUNTED_PHRASE_STORAGE_RE.test(countedPhrase)
+      ) {
         continue;
       }
       const n = Number(m[1]);
@@ -268,6 +277,27 @@ export function parseEnergyWh(text: string): number | null {
   // must take precedence BEFORE whole-title multiplier shortcuts (`2 x 12V 100Ah` nominal 2400 Wh vs actual 2560 Wh LiFePO4).
   const explicitTotalWh = extractExplicitAggregateWh(s);
   if (explicitTotalWh !== null) return explicitTotalWh;
+
+  // Priority A3: "<base storage> + <additional storage>" bundles ("Powerstation 1024Wh + 2er Set Erweiterungsakku 1024Wh")
+  // sum every '+' segment that independently states a storage capacity AND names a storage unit, provided the base
+  // segment carries its own capacity. Accessory tails without capacity ("+ 2 Stück Solarpanel") leave the base as is.
+  const plusParts = s.split(/\s\+\s/);
+  if (plusParts.length >= 2) {
+    const baseWh = parseSingleSegmentWh(plusParts[0], baseVoltage);
+    if (baseWh !== null) {
+      let total = baseWh;
+      let addedStorage = false;
+      for (const tail of plusParts.slice(1)) {
+        if (!STORAGE_KEYWORD_RE.test(tail) || NON_BATTERY_ACCESSORY_IN_PHRASE_RE.test(tail)) continue;
+        const tailWh = parseSingleSegmentWh(tail, baseVoltage);
+        if (tailWh !== null) {
+          total += tailWh;
+          addedStorage = true;
+        }
+      }
+      if (addedStorage && total >= MIN_CAPACITY_WH && total <= MAX_CAPACITY_WH) return total;
+    }
+  }
 
   // Priority B: Explicit bundle-total clause with parenthesized multipack proof (e.g. "- 5.12 kWh (4x100Ah)").
   const bundleClauseMatch = s.match(

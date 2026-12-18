@@ -12,6 +12,7 @@ import {
   resolveVerifiedOffer,
 } from '@/lib/offers/resolve-verified-offer';
 import { dedupeRevokedPromotions, isShopperOfferPromotion } from '@/lib/offers/voucher-hub';
+import { promotionGoHref } from '@/lib/offers/hub-promotion-presentation';
 import { CATEGORY_SLUGS, type CategorySlug, type CountryCode } from '@/lib/providers/types';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
 import { extractAdvertiserId } from '@/lib/utils/deal-yield';
@@ -395,13 +396,27 @@ async function runTool(name: string, args: Record<string, unknown>) {
           )
           .map((p) => {
             const commercials = resolveEffectivePromoCommercials(p);
+            const { deeplink: _deeplink, ...publicFields } = p;
+            void _deeplink;
             return {
-              ...p,
+              ...publicFields,
               discountType: commercials.discountType,
               discountValue: commercials.discountValue,
               minSpend: commercials.effectiveMinSpend ?? p.minSpend,
+              // Every outbound voucher link goes through the first-party redirector, which re-validates
+              // revocation and expiry on click and carries reconcilable attribution; raw network deeplinks
+              // are never exposed to agents.
+              go_url:
+                deal?.slug && !deal.hidden
+                  ? `${base}/go/${encodeURIComponent(deal.slug)}?c=mcp`
+                  : promotionGoHref(base, p.promotionId, 'mcp'),
             };
           });
+    const publicRevoked = revoked.map((p) => {
+      const { deeplink: _deeplink, ...publicFields } = p;
+      void _deeplink;
+      return publicFields;
+    });
     const resolvedMerchantLabel =
       deal?.shopName ||
       active[0]?.advertiserName ||
@@ -414,8 +429,8 @@ async function runTool(name: string, args: Record<string, unknown>) {
       merchant: resolvedMerchantLabel,
       active_count: active.length,
       active_promotions: active.slice(0, 15),
-      revoked_promotions: revoked.slice(0, 10),
-      go_url: deal?.slug && !deal.hidden ? `${base}/go/${encodeURIComponent(deal.slug)}?c=mcp` : null,
+      revoked_promotions: publicRevoked.slice(0, 10),
+      go_url: deal?.slug && !deal.hidden ? `${base}/go/${encodeURIComponent(deal.slug)}?c=mcp` : (active[0]?.go_url ?? null),
       disclosure: DISCLOSURE,
     };
   }

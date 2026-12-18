@@ -14,9 +14,11 @@ import { Link } from '@/i18n/routing';
 import { categoryTerm } from '@/lib/categories-i18n';
 import { findTravelBySlug, TRAVEL_GROUPS, travelSlug } from '@/lib/travel-categories';
 import { TravelNotifyForm } from '@/components/travel/TravelNotifyForm';
+import { isEmailDeliveryConfigured } from '@/lib/email/config';
 
-/** Static: the content depends only on the slug and the locale. */
-export const dynamic = 'force-static';
+/** Incrementally static: content depends on slug and locale, and the launch sign-up form re-evaluates
+ *  email delivery readiness at runtime so a build-time snapshot can never pin it on or off. */
+export const revalidate = 3600;
 
 export function generateStaticParams() {
   return TRAVEL_GROUPS.flatMap((g) => [
@@ -81,7 +83,7 @@ export default async function TravelDealComingSoon({
 
       <p className="mx-auto mt-5 max-w-md text-zinc-600">{t('comingSoonBody')}</p>
 
-      <TravelNotifyForm sourceSlug={slug} />
+      <TravelNotifyForm sourceSlug={slug} available={isEmailDeliveryConfigured()} />
 
       <Link
         href="/"

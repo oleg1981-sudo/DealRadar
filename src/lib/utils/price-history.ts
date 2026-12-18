@@ -10,6 +10,9 @@
  */
 import type { NormalizedDeal } from '../providers/types';
 
+/** The only price fields the window/series derivation reads (works for full rows and card projections). */
+type PricedDeal = Pick<NormalizedDeal, 'salePrice' | 'originalPrice'> & { historicalLowPrice?: number | null };
+
 export interface PriceWindow {
   low: number;
   high: number;
@@ -28,7 +31,7 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
  * update_historical_lows_batch RPC from the same recorded data) counts too —
  * it's what lets deal CARDS show the true low without a per-card history query.
  */
-export function priceWindow(deal: NormalizedDeal, history: number[] = []): PriceWindow {
+export function priceWindow(deal: PricedDeal, history: number[] = []): PriceWindow {
   const current = round2(deal.salePrice);
   const recordedLow = deal.historicalLowPrice != null && deal.historicalLowPrice > 0 ? [deal.historicalLowPrice] : [];
   const high = round2(Math.max(deal.originalPrice, current, ...history));
@@ -54,7 +57,7 @@ export interface PriceSeries {
  * otherwise it degrades to the regular price then today's price — a straight
  * line (two equal points when there's no discount) flagged `synthetic`.
  */
-export function priceSeries(deal: NormalizedDeal, history: number[] = []): PriceSeries {
+export function priceSeries(deal: PricedDeal, history: number[] = []): PriceSeries {
   const current = round2(deal.salePrice);
   const pts = history.map(round2);
   if (pts.length === 0 || pts[pts.length - 1] !== current) pts.push(current);

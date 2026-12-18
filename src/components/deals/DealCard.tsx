@@ -4,25 +4,42 @@ import { type ReactNode } from 'react';
 import { SmartImage as Image } from '@/components/deals/SmartImage';
 import Link from 'next/link';
 import { useTranslations, useLocale } from 'next-intl';
+import { Ticket } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { PriceHeatBar } from './PriceHeatBar';
 import { PriceAlertButton } from './PriceAlertButton';
 import { DealIndexBadge } from './DealIndexBadge';
 import { SponsoredBadge } from './SponsoredBadge';
+import { DealGoButton } from './DealGoButton';
+import { useVoucherExpired } from './voucher-client';
 import { formatPrice, formatDiscount } from '@/lib/utils/format';
 import { priceWindow, priceSeries } from '@/lib/utils/price-history';
 import { displayShopName } from '@/lib/utils/shop';
 import { gaItemAttr } from '@/lib/analytics/items';
 import { slugify } from '@/lib/utils/slug';
-import type { NormalizedDeal } from '@/lib/providers/types';
+import type { DealCardData } from '@/lib/deals/card-data';
 
 /**
  * One deal. Clicking the image or title navigates to the SSR deal page; action buttons act directly.
+ * A verified voucher (resolved server-side by the same engine as the product page) is shown with its
+ * effective price and a copy-and-go CTA, so a shopper never reaches checkout without the code.
  */
-export function DealCard({ deal, priority = false, listName }: { deal: NormalizedDeal; priority?: boolean; listName?: string }) {
+export function DealCard({
+  deal,
+  priority = false,
+  listName,
+  alertsAvailable,
+}: {
+  deal: DealCardData;
+  priority?: boolean;
+  listName?: string;
+  alertsAvailable: boolean;
+}) {
   const t = useTranslations('deal');
   const locale = useLocale();
+  const [voucherExpired, setVoucherExpired] = useVoucherExpired(deal.voucher?.endsAt ?? null);
+  const activeVoucher = deal.voucher && !voucherExpired ? deal.voucher : null;
   // Recorded series (batch-fetched in DealGrid) → the card plots the SAME real
   // cardiogram as the detail page; empty falls back to the compare-at range.
   const history = deal.priceHistory ?? [];
@@ -31,6 +48,7 @@ export function DealCard({ deal, priority = false, listName }: { deal: Normalize
   const dealSlug = deal.slug || `${slugify(deal.productName)}-${deal.productId.replace(/[^a-z0-9]/gi, '-')}`;
   const dealPageUrl = `/${locale}/deal/${dealSlug}`;
   const href = `/go/${encodeURIComponent(dealSlug)}?c=card`;
+  const voucherHref = `/go/${encodeURIComponent(dealSlug)}?c=voucher`;
   const basisLabel =
     deal.discountPercent > 0
       ? deal.referencePriceBasis === 'uvp'
@@ -119,6 +137,19 @@ export function DealCard({ deal, priority = false, listName }: { deal: Normalize
           </p>
         )}
 
+        {activeVoucher && (
+          <p className="flex flex-wrap items-center gap-1.5 rounded-md bg-amber-50 px-2 py-1 text-xs text-amber-900">
+            <Ticket className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden />
+            <span>
+              {t('voucherEffectivePrice')}:{' '}
+              <strong>{formatPrice(activeVoucher.effectivePrice, deal.currency, locale)}</strong>
+            </span>
+            <span className="rounded border border-dashed border-amber-400 bg-white px-1.5 font-mono font-bold tracking-wide">
+              {activeVoucher.code}
+            </span>
+          </p>
+        )}
+
         {/* Same cardiogram as the detail page: recorded `series` renders the
             real curve; without ≥2 varying days PriceHeatBar self-selects range
             mode and the rangeCaptionLabel, so a synthetic line is never
@@ -136,23 +167,41 @@ export function DealCard({ deal, priority = false, listName }: { deal: Normalize
         <div className="mt-2 flex items-center justify-between gap-2">
           <SponsoredBadge />
         </div>
-        <a
-          href={href}
-          target="_blank"
-          rel="noopener nofollow sponsored"
-          data-analytics-event="cta_go_to_deal"
-          data-analytics-source="card"
-          data-analytics-list={listName}
-          data-analytics-item={gaItemAttr(deal)}
-          className="mt-1 inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-accent text-sm font-medium text-white transition-colors hover:bg-accent-hover"
-        >
-          {t.rich('goToDeal', {
-            shop: displayShopName(deal.shopName),
-            chip: (chunks: ReactNode) => (
-              <span className="rounded-md bg-white px-2 py-1 font-semibold text-accent">{chunks}</span>
-            ),
-          })}
-        </a>
+        {deal.voucher ? (
+          <DealGoButton
+            href={voucherHref}
+            regularHref={href}
+            label={t('voucherCopyAndGo')}
+            regularLabel={t('goToShop', { shop: displayShopName(deal.shopName) })}
+            voucherCode={deal.voucher.code}
+            voucherEndsAt={deal.voucher.endsAt}
+            voucherExpiredOverride={voucherExpired}
+            onVoucherExpired={() => setVoucherExpired(true)}
+            copiedLabel={t('voucherCopied')}
+            analyticsSource="card"
+            analyticsList={listName ?? 'grid'}
+            analyticsItem={gaItemAttr(deal)}
+            className="mt-1 inline-flex min-h-9 flex-wrap items-center justify-center gap-1.5 rounded-lg bg-accent px-2 py-1 text-sm font-medium text-white transition-colors hover:bg-accent-hover"
+          />
+        ) : (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener nofollow sponsored"
+            data-analytics-event="cta_go_to_deal"
+            data-analytics-source="card"
+            data-analytics-list={listName}
+            data-analytics-item={gaItemAttr(deal)}
+            className="mt-1 inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-accent text-sm font-medium text-white transition-colors hover:bg-accent-hover"
+          >
+            {t.rich('goToDeal', {
+              shop: displayShopName(deal.shopName),
+              chip: (chunks: ReactNode) => (
+                <span className="rounded-md bg-white px-2 py-1 font-semibold text-accent">{chunks}</span>
+              ),
+            })}
+          </a>
+        )}
         <p className="mt-1 whitespace-nowrap text-center text-[8.5px] tracking-[-0.02em] leading-tight text-zinc-500">{t('priceNote')}</p>
 
         <PriceAlertButton
@@ -160,6 +209,7 @@ export function DealCard({ deal, priority = false, listName }: { deal: Normalize
           productName={deal.productName}
           price={deal.salePrice}
           currency={deal.currency}
+          available={alertsAvailable}
         />
       </div>
     </Card>

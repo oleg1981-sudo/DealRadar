@@ -21,6 +21,7 @@
 
 const { normalizeBrand } = require('./brand-normalize.cjs');
 const { isGiftCardProduct, nameOverrideCategory } = require('./awin-category.cjs');
+const { isRestrictedProductText } = require('./brand-safety.cjs');
 const { isValidRawMerchantItemId, buildCollisionSafeDealSlug } = require('./product-id.cjs');
 
 const PRICE_RE = /^(\d+(?:[.,]\d+)?) ?([A-Z]{3})$/;
@@ -186,6 +187,7 @@ function normalizeEnhancedRow(g, ctx) {
   // Drop prescription-only medicines (HWG) and store gift cards (non-product, 0% commission).
   if (ctx.isPrescriptionOnly && ctx.isPrescriptionOnly(g('title'), g('description'))) return null;
   if (isGiftCardProduct(g('title'))) return null;
+  if (isRestrictedProductText(g('title'))) return null;
 
   const price = parseEnhancedPrice(g('price'));
   if (!price || !ctx.allowedCurrencies.has(price.currency)) return null;

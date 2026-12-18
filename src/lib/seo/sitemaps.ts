@@ -57,12 +57,18 @@ const DE_ONLY_STATIC_PATHS = [
   '/developers',
 ];
 
-/** The static child: genuinely translated pages with hreflang + DE-only canonical DACH pages. */
-export function staticSitemap(activeSetupSlugs?: ReadonlySet<string>): string {
+/** The static child: genuinely translated pages with hreflang + DE-only canonical DACH pages.
+ *  `/imprint` is listed only while it renders as an indexable page (operator identity configured);
+ *  a `noindex` URL in a sitemap sends search engines contradictory signals. */
+export function staticSitemap(
+  activeSetupSlugs?: ReadonlySet<string>,
+  options: { imprintIndexable?: boolean } = {},
+): string {
   const base = siteUrl();
+  const imprintIndexable = options.imprintIndexable ?? true;
   const translatedPaths = [
     '',
-    '/imprint',
+    ...(imprintIndexable ? ['/imprint'] : []),
     '/privacy',
     '/terms',
     ...CATEGORY_SLUGS.map((c) => `/category/${c}`),
@@ -159,12 +165,23 @@ export function dealsSitemap(chunk: SitemapDeal[]): string {
   return URLSET_OPEN + entries.join('\n') + '\n</urlset>\n';
 }
 
+/** The merchant voucher-hub child: one canonical `/de/gutscheine/<slug>` URL per indexable hub. */
+export function vouchersSitemap(hubSlugs: readonly string[]): string {
+  const base = siteUrl();
+  const unique = [...new Set(hubSlugs.filter(Boolean))].sort();
+  const entries = unique.map(
+    (slug) => `<url><loc>${xmlEscape(`${base}/de/gutscheine/${encodeURIComponent(slug)}`)}</loc></url>`,
+  );
+  return URLSET_OPEN + entries.join('\n') + '\n</urlset>\n';
+}
+
 /** The index: static child + one entry per deal chunk, honest per-chunk lastmod, plus completeness status. */
 export async function sitemapIndexWithStatus(): Promise<{ xml: string; complete: boolean; chunkCount: number }> {
   const base = siteUrl();
   const { chunks, complete } = await dealChunksWithStatus();
   const children = [
     { loc: `${base}/sitemaps/static.xml`, lastmod: undefined as string | undefined },
+    { loc: `${base}/sitemaps/vouchers.xml`, lastmod: undefined as string | undefined },
     ...chunks.map((chunk, i) => {
       const newest = chunk
         .map((d) => (d.lastmod ? new Date(d.lastmod).getTime() : NaN))
