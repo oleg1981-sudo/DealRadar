@@ -35,22 +35,31 @@ export interface VerifiedOfferSummary {
   effectivePrice: number;
   effectiveDiscountPercent: number;
   cacheTtlSeconds: number;
+  nextTransitionSeconds: number | null;
   goUrl: (channel?: string) => string;
 }
 
+const LIVE_VERIFY_FRESH_MS = 7 * 24 * 3600 * 1000;
+
 const MULTI_BUY_BUNDLE_RE =
-  /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st[üu]ck))\b/i;
+  /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st(?:[üu]|ue)ck))\b/i;
 
 // Conditional new-customer / first-order codes cannot honestly reduce headline
 // effective prices for all visitors or unlock 0%-discount allowlist listings.
 const NEW_CUSTOMER_ONLY_RE =
-  /\b(?:nur\s+f[üu]r\s+neukunden|neukunden(?:gutschein|rabatt)?\b|alle\s+neukunden\b|(?:f[üu]r\s+)?die\s+erste\s+bestellung\b|1\.\s*bestellung\b|new\s+customers?\s+only\b|first\s+order\b|welcome\s+order\b|willkommensgutschein\b)/i;
+  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|welcome\s+(?:order|offer|code|discount|voucher)\b|willkommens(?:rabatt|gutschein|bonus|code|aktion)\w*)/i;
 
 const GENERIC_TARGET_RE =
-  /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
+  /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|ihre\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
 
 const BOILERPLATE_EXCLUSION_RE =
-  /^(?:andere[nr]?\s+(?:aktionen|rabatte|gutscheine|codes)|mit\s+anderen\s+(?:aktionen|rabatten|gutscheinen)|kombinierbar|geschenkgutscheine|gutscheinkarten|gift\s+cards?|versand(?:kosten)?|shipping)\b/i;
+  /^(?:(?:mit\s+)?andere[nr]?\s+(?:aktionen|rabatt(?:en|aktionen|codes)?|gutschein(?:en|codes)?|codes?)(?:\s+kombinierbar)?|kombinierbar|(?:e-?|wert|geschenk)[-\s]*gutscheine?|gutscheinkarten?|geschenkkarten?|e?-?gift[-\s]*cards?|versand(?:kosten)?|shipping)\s*$/i;
+
+const EXCLUSION_FILLER_WORDS = new Set([
+  'produkt', 'produkte', 'produkten', 'artikel', 'artikeln', 'ware', 'waren',
+  'modell', 'modelle', 'modellen', 'items', 'item', 'products', 'product',
+  'aktion', 'rabatt', 'gutschein', 'ausgeschlossen', 'ausgenommen',
+]);
 
 const UNIT_OR_GENERIC_TOKEN_RE = /^(?:\d+(?:hz|ah|kwh|wh|mah|gb|tb|mb|mm|cm|kg|w|v)|lifepo4|3-in-1|2-in-1|202\d)$/i;
 
@@ -99,35 +108,112 @@ function extractExplicitSkuTokens(text: string, code: string | null): string[] {
   return [...new Set(out)];
 }
 
-function hasExclusionConflict(deal: NormalizedDeal, canonDealHaystack: string, fullPromoText: string): boolean {
-  const re =
-    /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar)\s+(?:auf|f[üu]r)|gilt\s+nicht\s+(?:auf|f[üu]r)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*([^\n.;]{2,240})/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(fullPromoText)) !== null) {
-    const clause = m[1].trim();
-    if (!clause || BOILERPLATE_EXCLUSION_RE.test(clause)) continue;
+function prepareExclusionText(raw: string): string {
+  return raw
+    .replace(/\bz\.\s*b\./gi, 'zb')
+    .replace(/\bu\.\s*a\./gi, 'ua')
+    .replace(/\bd\.\s*h\./gi, 'dh')
+    .replace(/\binkl\./gi, 'inkl')
+    .replace(/\bexkl\./gi, 'exkl')
+    .replace(/\bca\./gi, 'ca')
+    .replace(/\bnr\./gi, 'nr')
+    .replace(/\b(\d{1,3})\.(\d{3})\b/g, '$1$2');
+}
 
-    // Multi-item bulleted exclusion list in terms ("Nicht einlösbar auf: - Champagner - Spirituosen ...")
-    if (/^-\s+\S/.test(clause)) return true;
+function evaluateExclusionClause(deal: NormalizedDeal, canonDealHaystack: string, rawClause: string): boolean {
+  const clause = rawClause.trim();
+  if (!clause || BOILERPLATE_EXCLUSION_RE.test(clause)) return false;
 
-    if (/\b(?:reduzierte|sale|outlet|bereits\s+reduziert)\b/i.test(clause) && deal.discountPercent > 0) {
+  if (/^-\s+\S/.test(clause)) return true;
+
+  const capMatch = clause.match(/(?:[üu]ber|ab|over|above)\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i);
+  if (capMatch) {
+    const cap = Number(capMatch[1].replace(/,-$/, '').replace(',', '.'));
+    if (Number.isFinite(cap) && cap > 0 && deal.salePrice > cap) return true;
+  }
+
+  const subClauses = clause.split(/\s+(?:und|oder|sowie|and|or)\s+|[,/]/i);
+  for (const rawSub of subClauses) {
+    const sub = rawSub.trim();
+    if (!sub || BOILERPLATE_EXCLUSION_RE.test(sub)) continue;
+
+    if (
+      /\b(?:reduziert\w*|bereits\s+reduziert\w*|sale(?:-?artikel|-?ware|-?produkte|\s+items?)?|outlet\w*|rabattiert\w*|aktionsware|sonderangebot\w*|discounted|clearance)\b/i.test(sub) &&
+      deal.discountPercent > 0
+    ) {
       return true;
     }
 
-    const capMatch = clause.match(/(?:[üu]ber|ab|over|above)\s*(\d{1,5}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b)/i);
-    if (capMatch) {
-      const cap = Number(capMatch[1].replace(/,-$/, '').replace(',', '.'));
-      if (Number.isFinite(cap) && cap > 0 && deal.salePrice > cap) return true;
-    }
-
-    const exclTokens = canonicalizeModelText(clause)
+    const subTokens = canonicalizeModelText(sub)
       .split(/[^a-z0-9äöüß]+/)
-      .filter((t) => t.length >= 3 && !TARGET_STOP_WORDS.has(t));
-    if (exclTokens.some((t) => hasWholeToken(canonDealHaystack, t))) {
+      .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t) && !EXCLUSION_FILLER_WORDS.has(t));
+    if (subTokens.length > 0 && subTokens.every((t) => hasWholeToken(canonDealHaystack, t))) {
       return true;
     }
   }
   return false;
+}
+
+function hasExclusionConflict(deal: NormalizedDeal, canonDealHaystack: string, fullPromoText: string): boolean {
+  const prepared = prepareExclusionText(fullPromoText);
+  const prefixRe =
+    /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcludes?\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*([^\n.;!]{2,260})/gi;
+  let m: RegExpExecArray | null;
+  while ((m = prefixRe.exec(prepared)) !== null) {
+    if (evaluateExclusionClause(deal, canonDealHaystack, m[1])) return true;
+  }
+
+  const postfixRe =
+    /(?:^|[\n.;!])\s*([^\n.;!:]{2,160}?)\s+\b(?:sind|ist|werden|bleiben|are|is)\b[^\n.;!]{0,60}?\b(?:ausgeschlossen|ausgenommen|excluded)\b/gi;
+  while ((m = postfixRe.exec(prepared)) !== null) {
+    if (evaluateExclusionClause(deal, canonDealHaystack, m[1])) return true;
+  }
+
+  return false;
+}
+
+function matchesTargetPhrase(
+  rawPhrase: string,
+  deal: NormalizedDeal,
+  canonDealHaystack: string,
+  dealCompact: string,
+): boolean {
+  const rawTarget = rawPhrase
+    .replace(/\b(?:mit\s+(?:dem\s+)?(?:code|gutschein\w*)?|with\s+(?:the\s+)?code)\b.*$/i, '')
+    .replace(/\b(?:ab|bei)\s+(?:einem\s+)?\d.*$/i, '')
+    .replace(/[!.:;]+$/, '')
+    .trim();
+  if (!rawTarget || GENERIC_TARGET_RE.test(rawTarget)) return true;
+
+  const brandWords = new Set(
+    `${deal.brand || ''} ${deal.shopName || ''}`
+      .toLowerCase()
+      .split(/[^a-z0-9äöüß]+/)
+      .filter((w) => w.length >= 2),
+  );
+  const preBrandTokens = canonicalizeModelText(rawTarget)
+    .split(/[^a-z0-9äöüß]+/)
+    .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t));
+  if (preBrandTokens.length === 0) return false;
+
+  const tokens = preBrandTokens.filter((t) => !brandWords.has(t));
+  if (tokens.length === 0) return true;
+
+  const specTokens = tokens.filter((t) => /^\d+(?:ah|kwh|wh|gb|tb|hz)$/i.test(t));
+  if (specTokens.length > 0 && !specTokens.some((s) => dealCompact.includes(s))) {
+    return false;
+  }
+  const specSet = new Set(specTokens);
+
+  // Every model qualifier, generation token, or alphanumeric/numeric model number must match as a whole token.
+  const mandatoryTokens = tokens.filter((t) => !specSet.has(t) && (MODEL_QUALIFIER_RE.test(t) || /\d/.test(t)));
+  if (mandatoryTokens.length > 0 && !mandatoryTokens.every((q) => hasWholeToken(canonDealHaystack, q))) {
+    return false;
+  }
+
+  const matched = tokens.filter((t) => (specSet.has(t) ? dealCompact.includes(t) : hasWholeToken(canonDealHaystack, t)));
+  const needed = Math.max(1, Math.ceil(tokens.length * 0.6));
+  return matched.length >= needed;
 }
 
 export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: MerchantPromotion): boolean {
@@ -164,14 +250,12 @@ export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: Merchan
     ) {
       return false;
     }
-    return skus.some((sku) => {
+    const skuOk = skus.some((sku) => {
       const lower = sku.toLowerCase();
       return hasWholeToken(dealHaystack, lower) || hasWholeToken(dealDehyphenated, lower);
     });
-  }
-
-  // Guard non-SKU-matched fixed vouchers against implausibly large deductions on low-price items without explicit minSpend.
-  if (
+    if (!skuOk) return false;
+  } else if (
     promo.discountType === 'fixed' &&
     promo.discountValue != null &&
     promo.minSpend == null &&
@@ -181,57 +265,29 @@ export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: Merchan
     return false;
   }
 
-  // 2. Check product/category target clauses ("auf ...", "für ...", "on ...").
+  // 2. Enforce explicit positive scope restrictions in terms/description ("Nur gültig für Staubsauger", "Gültig nur für Lark M2").
+  const scopeRe =
+    /\b(?:nur\s+g[üu]ltig\s+(?:auf|f[üu]r|bei)|g[üu]ltig\s+nur\s+(?:auf|f[üu]r|bei)|gilt\s+nur\s+(?:auf|f[üu]r|bei)|valid\s+only\s+(?:on|for))\s*:?\s*([^\n.;!]{2,200})/gi;
+  let sm: RegExpExecArray | null;
+  while ((sm = scopeRe.exec(`${description}\n${terms}`)) !== null) {
+    if (!matchesTargetPhrase(sm[1], deal, canonDealHaystack, dealCompact)) return false;
+  }
+
+  if (skus.length > 0) return true;
+
+  // 3. Check product/category target clauses in title ("auf ...", "für ...", "on ...").
   const targetMatch = title.match(/\b(?:auf|f[üu]r|on)\s+(.+)$/i);
   if (!targetMatch) return true;
 
-  const rawTarget = targetMatch[1]
-    .replace(/\b(?:mit\s+dem(?:\s+code)?|with\s+(?:the\s+)?code)\b.*$/i, '')
-    .replace(/[!.:;]+$/, '')
-    .trim();
-  if (!rawTarget || GENERIC_TARGET_RE.test(rawTarget)) return true;
-
-  const brandWords = new Set(
-    `${deal.brand || ''} ${deal.shopName || ''}`
-      .toLowerCase()
-      .split(/[^a-z0-9äöüß]+/)
-      .filter((w) => w.length >= 2),
-  );
-  const tokens = canonicalizeModelText(rawTarget)
-    .split(/[^a-z0-9äöüß]+/)
-    .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t) && !brandWords.has(t));
-
-  if (tokens.length === 0) return true;
-
-  // Product-line & generation qualifiers (Pro/Ultra/Max/Gen2/3rd) must all match as whole tokens.
-  const qualifierTokens = tokens.filter((t) => MODEL_QUALIFIER_RE.test(t));
-  if (qualifierTokens.length > 0 && !qualifierTokens.every((q) => hasWholeToken(canonDealHaystack, q))) {
-    return false;
-  }
-
-  // Numeric model numbers (e.g. "2400", "24", "16") must match the deal.
-  const numericTokens = tokens.filter((t) => /^\d{2,4}$/.test(t));
-  if (numericTokens.length > 0 && !numericTokens.every((n) => hasWholeToken(canonDealHaystack, n))) {
-    return false;
-  }
-
-  // Capacity/spec tokens (e.g. "200ah", "3214ah") must match at least one spec token if present.
-  const specTokens = tokens.filter((t) => /^\d+(?:ah|kwh|wh|gb|tb|hz)$/i.test(t));
-  if (specTokens.length > 0 && !specTokens.some((s) => dealCompact.includes(s))) {
-    return false;
-  }
-
-  const matched = tokens.filter((t) => hasWholeToken(canonDealHaystack, t));
-  const needed = Math.max(1, Math.ceil(tokens.length * 0.6));
-  return matched.length >= needed;
+  return matchesTargetPhrase(targetMatch[1], deal, canonDealHaystack, dealCompact);
 }
 
-function computeVoucherSavings(salePrice: number, promo: MerchantPromotion): number {
+export function computeVoucherSavings(salePrice: number, promo: MerchantPromotion): number {
   if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
   if (promo.minSpend != null && salePrice < promo.minSpend) return 0;
   if (promo.discountType === 'percentage') {
-    const pct = Math.min(90, Math.max(0, promo.discountValue));
-    return Number((salePrice * (pct / 100)).toFixed(2));
+    if (promo.discountValue > 70) return 0;
+    return Number((salePrice * (promo.discountValue / 100)).toFixed(2));
   }
   if (promo.discountType === 'fixed') {
     if (promo.discountValue >= salePrice) return 0;
@@ -262,43 +318,60 @@ export function resolveVerifiedOffer(input: {
 
   const activePromotions: MerchantPromotion[] = [];
   let minRemainingSeconds = 3600;
+  let nextTransitionSeconds: number | null = null;
   for (const p of promotions) {
     if (p.status !== 'active') continue;
     if (p.code && revokedCodes.has(p.code.trim().toUpperCase())) continue;
-    if (p.startsAt && Number.isFinite(Date.parse(p.startsAt)) && Date.parse(p.startsAt) > nowMs) continue;
+    if (p.startsAt && Number.isFinite(Date.parse(p.startsAt))) {
+      const startDiffMs = Date.parse(p.startsAt) - nowMs;
+      if (startDiffMs > 0) {
+        const startSec = Math.max(1, Math.floor(startDiffMs / 1000));
+        if (nextTransitionSeconds === null || startSec < nextTransitionSeconds) {
+          nextTransitionSeconds = startSec;
+        }
+        if (startSec < minRemainingSeconds) minRemainingSeconds = startSec;
+        continue;
+      }
+    }
     if (p.endsAt && Number.isFinite(Date.parse(p.endsAt))) {
-      const diffSec = Math.floor((Date.parse(p.endsAt) - nowMs) / 1000);
-      if (diffSec <= 0) continue;
+      const remainingMs = Date.parse(p.endsAt) - nowMs;
+      if (remainingMs <= 0) continue;
+      const diffSec = Math.max(1, Math.floor(remainingMs / 1000));
       if (diffSec < minRemainingSeconds) minRemainingSeconds = diffSec;
+      if (nextTransitionSeconds === null || diffSec < nextTransitionSeconds) {
+        nextTransitionSeconds = diffSec;
+      }
     }
     activePromotions.push(p);
   }
 
   let bestVoucher: AppliedVoucher | null = null;
-  for (const p of activePromotions) {
-    if (!p.code) continue;
-    if (!isPromotionApplicableToDeal(deal, p)) continue;
-    const savingsEur = computeVoucherSavings(deal.salePrice, p);
-    if (savingsEur <= 0) continue;
-    const discountedPrice = Number(Math.max(0.01, deal.salePrice - savingsEur).toFixed(2));
-    if (
-      !bestVoucher ||
-      savingsEur > bestVoucher.savingsEur ||
-      (savingsEur === bestVoucher.savingsEur && p.attributable && !bestVoucher.attributable)
-    ) {
-      bestVoucher = {
-        promotionId: p.promotionId,
-        code: p.code.trim(),
-        title: p.title,
-        discountType: p.discountType,
-        discountValue: p.discountValue,
-        minSpend: p.minSpend,
-        endsAt: p.endsAt,
-        terms: p.terms,
-        attributable: p.attributable,
-        savingsEur,
-        discountedPrice,
-      };
+  if (!deal.hidden) {
+    for (const p of activePromotions) {
+      if (!p.code) continue;
+      if (!isPromotionApplicableToDeal(deal, p)) continue;
+      const savingsEur = computeVoucherSavings(deal.salePrice, p);
+      if (savingsEur <= 0) continue;
+      const discountedPrice = Number(Math.max(0.01, deal.salePrice - savingsEur).toFixed(2));
+      if (
+        !bestVoucher ||
+        savingsEur > bestVoucher.savingsEur ||
+        (savingsEur === bestVoucher.savingsEur && p.attributable && !bestVoucher.attributable)
+      ) {
+        bestVoucher = {
+          promotionId: p.promotionId,
+          code: p.code.trim(),
+          title: p.title,
+          discountType: p.discountType,
+          discountValue: p.discountValue,
+          minSpend: p.minSpend,
+          endsAt: p.endsAt,
+          terms: p.terms,
+          attributable: p.attributable,
+          savingsEur,
+          discountedPrice,
+        };
+      }
     }
   }
 
@@ -313,10 +386,11 @@ export function resolveVerifiedOffer(input: {
     }
   }
 
-  const effectivePrice = bestVoucher ? bestVoucher.discountedPrice : deal.salePrice;
-  const baseline = deal.originalPrice > effectivePrice ? deal.originalPrice : deal.salePrice;
-  const effectiveDiscountPercent =
-    baseline > effectivePrice ? Math.round(((baseline - effectivePrice) / baseline) * 100) : 0;
+  const effectivePrice = deal.hidden || !bestVoucher ? deal.salePrice : bestVoucher.discountedPrice;
+  const baseline = !deal.hidden && deal.originalPrice > effectivePrice ? deal.originalPrice : deal.salePrice;
+  const effectiveDiscountPercent = deal.hidden
+    ? (deal.discountPercent > 0 ? deal.discountPercent : 0)
+    : (baseline > effectivePrice ? Math.round(((baseline - effectivePrice) / baseline) * 100) : 0);
 
   const histPrices = history
     .map((p) => Number(p.salePrice))
@@ -324,18 +398,26 @@ export function resolveVerifiedOffer(input: {
   const minObserved = histPrices.length > 0 ? Math.min(...histPrices) : null;
   const maxObserved = histPrices.length > 0 ? Math.max(...histPrices) : null;
 
-  // Under German PAngV / price-evidence hygiene, only claim an observed 90-day low with >= 21 distinct days,
-  // non-contradictory observed minimum, and either an active discount or actual historical price movement.
+  // Under German PAngV § 11, only claim a verified 90-day historical low when >= 21 distinct days were observed,
+  // actual price movement occurred in the window (maxObserved > minObserved), and today's price is at/below the low.
   const isVerifiedHistoricalLow =
     observedDays >= 21 &&
     minObserved != null &&
     maxObserved != null &&
-    (deal.discountPercent > 0 || maxObserved > minObserved) &&
+    maxObserved > minObserved &&
     deal.salePrice <= minObserved &&
     (deal.historicalLowPrice == null || deal.salePrice <= deal.historicalLowPrice);
 
-  const verifiedAt = deal.lastVerified ?? null;
-  const isLiveVerified = Boolean(verifiedAt);
+  const outcomeFailed =
+    deal.lastVerifyOutcome === 'fetch-error' ||
+    deal.lastVerifyOutcome === 'no-price' ||
+    deal.lastVerifyOutcome === 'out-of-stock' ||
+    deal.lastVerifyOutcome === 'gone';
+  const rawVerifiedMs = deal.lastVerified ? Date.parse(deal.lastVerified) : NaN;
+  const verifiedAt = !outcomeFailed && deal.lastVerified && Number.isFinite(rawVerifiedMs) ? deal.lastVerified : null;
+  const isLiveVerified = Boolean(
+    verifiedAt && Number.isFinite(rawVerifiedMs) && rawVerifiedMs >= nowMs - LIVE_VERIFY_FRESH_MS,
+  );
   const checkedAt = verifiedAt || deal.lastUpdated;
   const slug = deal.slug || deal.productId;
   const cleanBase = baseUrl.replace(/\/+$/, '');
@@ -353,6 +435,7 @@ export function resolveVerifiedOffer(input: {
     effectivePrice,
     effectiveDiscountPercent,
     cacheTtlSeconds: Math.max(1, Math.min(3600, minRemainingSeconds)),
+    nextTransitionSeconds,
     goUrl: (channel = 'web') => `${cleanBase}/go/${encodeURIComponent(slug)}?c=${encodeURIComponent(channel)}`,
   };
 }

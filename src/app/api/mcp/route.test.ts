@@ -5,6 +5,8 @@ import type { NormalizedDeal } from '@/lib/providers/types';
 const h = vi.hoisted(() => ({
   deal: null as NormalizedDeal | null,
   gtinQueries: [] as string[],
+  merchantPromos: [] as Record<string, unknown>[],
+  allPromos: [] as Record<string, unknown>[],
 }));
 
 vi.mock('@/lib/cache/redis', () => ({
@@ -13,6 +15,7 @@ vi.mock('@/lib/cache/redis', () => ({
 
 vi.mock('@/lib/db/deals.repo', () => ({
   getDealBySlug: vi.fn(async () => h.deal),
+  getDealByProductId: vi.fn(async () => h.deal),
   queryDeals: vi.fn(async () => (h.deal ? [h.deal] : [])),
 }));
 
@@ -27,15 +30,15 @@ vi.mock('@/lib/db/price-history.repo', () => ({
   queryPriceHistory: vi.fn(async () =>
     Array.from({ length: 22 }, (_, i) => ({
       day: `2026-11-${String(i + 1).padStart(2, '0')}`,
-      salePrice: 449,
+      salePrice: i === 0 ? 499 : 449,
       currency: 'EUR',
     })),
   ),
 }));
 
 vi.mock('@/lib/db/promotions.repo', () => ({
-  getPromotionsForMerchant: vi.fn(async () => []),
-  getAllActiveAndRevokedPromotions: vi.fn(async () => []),
+  getPromotionsForMerchant: vi.fn(async () => h.merchantPromos),
+  getAllActiveAndRevokedPromotions: vi.fn(async () => h.allPromos),
 }));
 
 vi.mock('@/lib/utils/site-url', () => ({ siteUrl: () => 'https://dealradar.me' }));
@@ -52,6 +55,8 @@ function rpcReq(body: unknown, headers: Record<string, string> = {}) {
 
 beforeEach(() => {
   h.gtinQueries.length = 0;
+  h.merchantPromos = [];
+  h.allPromos = [];
   h.deal = {
     productId: 'awin:DE:adv127459:1',
     productName: 'Renogy LiFePO4 200Ah',
@@ -217,5 +222,126 @@ describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
       availability: 'out_of_stock',
       go_url: null,
     });
+  });
+
+  it('isolates missing-merchantId deals, enforces minSpend, suppresses nameless revocations, and matches historical low by product_id', async () => {
+    h.allPromos = [
+      {
+        promotionId: 'other-1',
+        advertiserId: '99999',
+        advertiserName: 'Unrelated Shop',
+        code: 'LEAK10',
+        title: '10% auf alles',
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        status: 'active',
+      },
+      {
+        promotionId: 'sn-act',
+        advertiserId: '19810',
+        advertiserName: 'SharkNinja DE',
+        code: 'XMAS12',
+        title: '12% auf alles',
+        discountType: 'percentage',
+        discountValue: 12,
+        minSpend: null,
+        status: 'active',
+      },
+      {
+        promotionId: 'sn-rev-nameless',
+        advertiserId: '19810',
+        advertiserName: null,
+        code: 'XMAS12',
+        title: 'Revoked XMAS12',
+        discountType: null,
+        discountValue: null,
+        minSpend: null,
+        status: 'revoked',
+      },
+    ];
+
+    // 1. Existing deal with missing merchantId and non-AWIN productId must NOT leak global promotions
+    h.deal = {
+      ...h.deal!,
+      productId: 'kelkoo:991',
+      merchantId: null,
+      shopName: 'Local Shop',
+      slug: 'local-shop-item',
+    };
+    const noMidRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { slug: 'local-shop-item' } },
+      }),
+    );
+    expect((await noMidRes.json()).result.structuredContent).toMatchObject({
+      found: true,
+      active_count: 0,
+      active_promotions: [],
+    });
+
+    // 2. €100 deal must exclude €150 minSpend voucher
+    h.deal = {
+      ...h.deal!,
+      productId: 'awin:DE:adv127459:small',
+      merchantId: '127459',
+      salePrice: 100,
+      slug: 'renogy-100',
+    };
+    h.merchantPromos = [
+      {
+        promotionId: 'high-min',
+        advertiserId: '127459',
+        advertiserName: 'Renogy DE',
+        code: 'MIN150',
+        title: '15€ ab 150€',
+        discountType: 'fixed',
+        discountValue: 15,
+        minSpend: 150,
+        status: 'active',
+      },
+    ];
+    const minSpendRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { slug: 'renogy-100' } },
+      }),
+    );
+    expect((await minSpendRes.json()).result.structuredContent.active_count).toBe(0);
+
+    // 3. Merchant-name lookup suppresses code revoked by a nameless tombstone sharing advertiserId
+    const byNameRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 13,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { merchant: 'SharkNinja' } },
+      }),
+    );
+    const byNameJson = await byNameRes.json();
+    expect(byNameJson.result.structuredContent.active_count).toBe(0);
+    expect(byNameJson.result.structuredContent.revoked_promotions).toHaveLength(1);
+
+    // 4. compare_observed_prices agrees on is_verified_historical_low by product_id alone
+    h.deal = {
+      ...h.deal!,
+      productId: 'awin:DE:adv127459:1',
+      salePrice: 449,
+      historicalLowPrice: 449,
+    };
+    const cmpRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 14,
+        method: 'tools/call',
+        params: { name: 'compare_observed_prices', arguments: { product_id: 'awin:DE:adv127459:1' } },
+      }),
+    );
+    expect((await cmpRes.json()).result.structuredContent.is_verified_historical_low).toBe(true);
   });
 });

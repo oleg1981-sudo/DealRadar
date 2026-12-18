@@ -53,7 +53,7 @@ import { readFileSync } from 'node:fs';
 // runs, so a slow origin never blocks a response. NOT `durable`: a deploy then
 // purges the edge cache, giving us a one-click "clear a bad entry" lever (a
 // durable false-404 from the Aug 8 DB outage otherwise survives deploys).
-const DEAL_CDN_CACHE = 'public, s-maxage=3600, stale-while-revalidate=86400';
+const DEAL_CDN_CACHE = 'public, s-maxage=900, stale-while-revalidate=60';
 // Emit BOTH the Netlify-specific and the vendor-neutral CDN header, so the same
 // build caches on Netlify today AND on Cloudflare (in front of the Hetzner
 // origin) after the migration. The origin Next server ignores these; the CDN

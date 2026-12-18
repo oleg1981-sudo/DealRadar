@@ -62,13 +62,14 @@ export interface PriceAlertInput {
   locale?: string;
 }
 
-/** Active (not-yet-notified) alert count for an email — for the per-email cap. */
+/** Active confirmed (not-yet-notified) alert count for an email — matches DB trigger cap. */
 export async function countActiveAlerts(email: string): Promise<number> {
   if (!supabaseConfigured()) return 0;
   const { count, error } = await supabase()
     .from(TABLE)
     .select('id', { count: 'exact', head: true })
     .eq('email', email)
+    .eq('confirmed', true)
     .eq('notified', false);
   if (error) throw new Error(`[alerts.repo] count failed: ${error.message}`);
   return count ?? 0;
@@ -81,7 +82,7 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
   }
   const normalizedEmail = a.email.toLowerCase().trim();
   const [canonicalDeals, existingRes] = await Promise.all([
-    dealsByIds([a.productId]).catch(() => [] as NormalizedDeal[]),
+    dealsByIds([a.productId]),
     supabase()
       .from(TABLE)
       .select('confirmed, confirmed_at')
@@ -89,39 +90,53 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
       .eq('product_id', a.productId),
   ]);
 
+  if (existingRes?.error) {
+    throw new Error(`[alerts.repo] existing lookup failed: ${existingRes.error.message}`);
+  }
+
   const canonicalDeal = canonicalDeals[0] ?? null;
-  const resolvedProductName = (canonicalDeal?.productName || a.productName || a.productId).slice(0, 300);
-  const resolvedCurrency = canonicalDeal?.currency || a.currency || 'EUR';
+  if (!canonicalDeal) {
+    throw new Error('invalid_product');
+  }
+
   const existingRow = (existingRes?.data ?? [])[0] as { confirmed?: boolean; confirmed_at?: string | null } | undefined;
   const alreadyConfirmed = existingRow?.confirmed === true;
+
+  // Never allow an unauthenticated re-submit to overwrite a confirmed subscriber's target_price or reset notified.
+  if (alreadyConfirmed) {
+    return;
+  }
+
+  const resolvedProductName = canonicalDeal.productName.slice(0, 300);
+  const resolvedCurrency = canonicalDeal.currency || 'EUR';
+  const resolvedTargetPrice =
+    Number.isFinite(a.targetPrice) && a.targetPrice > 0
+      ? Math.min(a.targetPrice, canonicalDeal.salePrice)
+      : canonicalDeal.salePrice;
 
   const { error } = await supabase().from(TABLE).upsert(
     {
       email: normalizedEmail,
-      product_id: a.productId,
+      product_id: canonicalDeal.productId,
       product_name: resolvedProductName,
-      target_price: a.targetPrice,
+      target_price: resolvedTargetPrice,
       currency: resolvedCurrency,
       locale: a.locale ?? null,
       notified: false,
       notified_at: null,
-      confirmed: alreadyConfirmed,
-      confirmed_at: alreadyConfirmed ? (existingRow?.confirmed_at ?? new Date().toISOString()) : null,
+      confirmed: false,
+      confirmed_at: null,
     },
     { onConflict: 'email,product_id' },
   );
   if (error) throw new Error(`[alerts.repo] upsert failed: ${error.message}`);
 
-  if (alreadyConfirmed) {
-    return;
-  }
-
   const locale = a.locale || 'de';
-  const token = generateConfirmToken(normalizedEmail, a.productId);
-  const confirmUrl = `${siteUrl()}/api/alerts/confirm?email=${encodeURIComponent(normalizedEmail)}&productId=${encodeURIComponent(a.productId)}&token=${token}&locale=${encodeURIComponent(locale)}`;
+  const token = generateConfirmToken(normalizedEmail, canonicalDeal.productId);
+  const confirmUrl = `${siteUrl()}/api/alerts/confirm?email=${encodeURIComponent(normalizedEmail)}&productId=${encodeURIComponent(canonicalDeal.productId)}&token=${token}&locale=${encodeURIComponent(locale)}`;
   const t = await getEmailTranslator(locale);
   const safeName = escapeHtml(resolvedProductName);
-  const targetFormatted = escapeHtml(formatPrice(a.targetPrice, resolvedCurrency, locale));
+  const targetFormatted = escapeHtml(formatPrice(resolvedTargetPrice, resolvedCurrency, locale));
   const heading = escapeHtml(t('confirmHeading'));
   const body = t('confirmBody', { productName: `<strong>${safeName}</strong>`, price: targetFormatted });
   const cta = escapeHtml(t('confirmCta'));
@@ -137,7 +152,7 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
   <p style="color:#71717a;font-size:12px;margin:0">${ignore}</p>
 </div>`,
   });
-  if (!sent && process.env.RESEND_API_KEY) {
+  if (!sent && (Boolean(process.env.RESEND_API_KEY) || process.env.NODE_ENV === 'production')) {
     throw new Error('[alerts.repo] confirmation email delivery failed');
   }
 }
@@ -196,9 +211,9 @@ export async function notifyPriceDrops(deals: NormalizedDeal[]): Promise<number>
   let sent = 0;
   for (const row of data ?? []) {
     const deal = byId.get(row.product_id as string);
-    if (!deal || deal.salePrice >= Number(row.target_price)) continue;
-
-    const recipientEmail = row.email as string;
+    const targetPrice = Number(row.target_price);
+    const recipientEmail = typeof row.email === 'string' ? row.email.trim() : '';
+    if (!deal || !recipientEmail || !Number.isFinite(targetPrice) || deal.salePrice >= targetPrice) continue;
     const locale = (row.locale as string) || 'en';
     const token = generateUnsubscribeToken(recipientEmail, deal.productId);
     const unsubUrl = `${appUrl}/api/alerts/unsubscribe?email=${encodeURIComponent(recipientEmail)}&productId=${encodeURIComponent(deal.productId)}&token=${token}&locale=${encodeURIComponent(locale)}`;
@@ -225,10 +240,15 @@ export async function notifyPriceDrops(deals: NormalizedDeal[]): Promise<number>
         : undefined,
     });
     if (ok) {
-      await supabase()
+      const { error: ackErr } = await supabase()
         .from(TABLE)
         .update({ notified: true, notified_at: new Date().toISOString() })
-        .eq('id', row.id);
+        .eq('id', row.id)
+        .eq('notified', false);
+      if (ackErr) {
+        console.error(`[alerts.repo] failed to mark alert ${String(row.id)} notified: ${ackErr.message}`);
+        continue;
+      }
       sent++;
     }
   }

@@ -48,6 +48,22 @@ const pgHeaders = {
   apikey: SRK, Authorization: `Bearer ${SRK}`, 'Content-Type': 'application/json',
 };
 
+function redactSecrets(text, extraToken = TOKEN) {
+  let s = String(text || '');
+  if (extraToken && extraToken.length >= 6) {
+    s = s.split(extraToken).join('[REDACTED]');
+    const suffix = extraToken.slice(-8);
+    if (suffix.length >= 6) s = s.split(suffix).join('[REDACTED]');
+  }
+  if (SRK && SRK.length >= 8) {
+    s = s.split(SRK).join('[REDACTED]');
+  }
+  return s
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\/apikey\/[0-9a-f]+/gi, '/apikey/[REDACTED]')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[REDACTED-UUID]');
+}
+
 async function awinGet(relationship) {
   const url = `${API}/publishers/${PUBLISHER_ID}/programmes?relationship=${encodeURIComponent(relationship)}`;
   const res = await fetch(url, {
@@ -56,7 +72,10 @@ async function awinGet(relationship) {
       Accept: 'application/json',
     },
   });
-  if (!res.ok) throw new Error(`AWIN ${relationship}: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
+  if (!res.ok) {
+    const snippet = redactSecrets((await res.text()).slice(0, 200));
+    throw new Error(`AWIN ${relationship}: HTTP ${res.status} ${snippet}`);
+  }
   return res.json();
 }
 
@@ -135,19 +154,32 @@ function policy(p) {
 }
 
 function normalizeInvitation(a) {
+  const rawCountry = a?.primaryRegion?.countryCode ?? a?.countryCode ?? null;
+  const rawCurrency = a?.currencyCode ?? null;
   return {
     id: Number(a?.id ?? a?.advertiserId ?? 0),
     name: String(a?.name ?? a?.advertiserName ?? '').trim(),
     description: String(a?.description ?? ''),
-    country: String(a?.primaryRegion?.countryCode ?? a?.countryCode ?? 'DE'),
-    currency: String(a?.currencyCode ?? 'EUR'),
+    country: rawCountry ? String(rawCountry).trim().toUpperCase() : null,
+    currency: rawCurrency ? String(rawCurrency).trim().toUpperCase() : null,
     displayUrl: a?.displayUrl || a?.url || null,
     raw: a,
   };
 }
 
 function evaluateInvitation(inv, details = null) {
+  const hasDetails = Boolean(details && typeof details === 'object');
   const desc = `${inv.description || ''} ${details?.programmeInfo?.description || ''}`.trim();
+  const resolvedCountry =
+    inv.country ||
+    (details?.programmeInfo?.primaryRegion?.countryCode
+      ? String(details.programmeInfo.primaryRegion.countryCode).trim().toUpperCase()
+      : null);
+  const resolvedCurrency =
+    inv.currency ||
+    (details?.programmeInfo?.currencyCode
+      ? String(details.programmeInfo.currencyCode).trim().toUpperCase()
+      : null);
   const commissionRange = details?.commissionRange || inv.raw?.commissionRange || [];
   const ratePctRaw = Number(
     commissionRange?.[0]?.max ??
@@ -159,8 +191,8 @@ function evaluateInvitation(inv, details = null) {
     programme_id: inv.id,
     name: inv.name,
     description: desc,
-    country_code: inv.country,
-    currency_code: inv.currency,
+    country_code: resolvedCountry,
+    currency_code: resolvedCurrency,
     display_url: inv.displayUrl,
     commission_max_pct: Number.isFinite(ratePctRaw) && ratePctRaw > 0 ? ratePctRaw : undefined,
     est_aov: Number(details?.kpi?.averageOrderValue || 0) || undefined,
@@ -170,12 +202,21 @@ function evaluateInvitation(inv, details = null) {
   const blocked = isBlockedProgramme(candidate);
   const { score, verdict } = policy(candidate);
   const econ = estimateProgrammeEconomics(candidate);
-  const economicOk = !blocked && (verdict === 'apply' || verdict === 'consider' || (econ.ratePct !== null && econ.ratePct >= 1));
+  const economicOk = Boolean(
+    hasDetails &&
+      !blocked &&
+      resolvedCountry &&
+      resolvedCurrency &&
+      econ.ratePct !== null &&
+      econ.ratePct >= 1 &&
+      (verdict === 'apply' || verdict === 'consider'),
+  );
   return {
     id: inv.id,
     name: inv.name,
-    country: inv.country,
-    currency: inv.currency,
+    country: resolvedCountry,
+    currency: resolvedCurrency,
+    detailsVerified: hasDetails,
     blocked,
     score,
     verdict,
@@ -187,20 +228,39 @@ function evaluateInvitation(inv, details = null) {
 }
 
 async function fetchPendingInvitations(token = TOKEN, fetchImpl = fetch) {
-  const url = `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers?partnershipStatus=INVITE_PENDING&limit=50`;
-  const res = await fetchImpl(url, {
-    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-  });
-  if (!res.ok) throw new Error(`INVITE_PENDING fetch failed: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
-  const json = await res.json();
-  const list = Array.isArray(json?.results)
-    ? json.results
-    : Array.isArray(json?.advertisers)
-      ? json.advertisers
-      : Array.isArray(json)
-        ? json
-        : [];
-  return list.map(normalizeInvitation).filter((a) => a.id > 0);
+  const PAGE = 50;
+  const seen = new Map();
+  for (let offset = 0; offset < 500; offset += PAGE) {
+    const url =
+      offset === 0
+        ? `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers?partnershipStatus=INVITE_PENDING&limit=${PAGE}`
+        : `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers?partnershipStatus=INVITE_PENDING&limit=${PAGE}&offset=${offset}`;
+    const res = await fetchImpl(url, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      const snippet = redactSecrets((await res.text()).slice(0, 200), token);
+      throw new Error(`INVITE_PENDING fetch failed: HTTP ${res.status} ${snippet}`);
+    }
+    const json = await res.json();
+    const list = Array.isArray(json?.results)
+      ? json.results
+      : Array.isArray(json?.advertisers)
+        ? json.advertisers
+        : Array.isArray(json)
+          ? json
+          : [];
+    let addedOnPage = 0;
+    for (const raw of list) {
+      const norm = normalizeInvitation(raw);
+      if (norm.id > 0 && !seen.has(norm.id)) {
+        seen.set(norm.id, norm);
+        addedOnPage++;
+      }
+    }
+    if (list.length < PAGE || addedOnPage === 0) break;
+  }
+  return [...seen.values()];
 }
 
 async function fetchProgrammeDetails(advertiserId, token = TOKEN, fetchImpl = fetch) {
@@ -286,7 +346,18 @@ async function acceptInvitations({ token = TOKEN, approvedIds = parseAcceptIds(p
       continue;
     }
     const detailsRes = await fetchProgrammeDetails(inv.id, token, fetchImpl);
-    const evaluated = evaluateInvitation(inv, detailsRes.ok ? detailsRes.data : null);
+    if (!detailsRes.ok || !detailsRes.data) {
+      results.push({
+        id,
+        name: inv.name,
+        status: 'rejected',
+        reason: 'details_unavailable',
+        httpStatus: detailsRes.status,
+      });
+      console.warn(`[awin-sync] REJECT #${id} (${inv.name}): programmedetails unavailable (HTTP ${detailsRes.status})`);
+      continue;
+    }
+    const evaluated = evaluateInvitation(inv, detailsRes.data);
     if (evaluated.blocked) {
       results.push({ id, name: inv.name, status: 'rejected', reason: 'blocked_terms' });
       console.warn(`[awin-sync] REJECT #${id} (${inv.name}): programme details matched blocked vertical`);
@@ -294,7 +365,7 @@ async function acceptInvitations({ token = TOKEN, approvedIds = parseAcceptIds(p
     }
     if (!evaluated.economicOk) {
       results.push({ id, name: inv.name, status: 'rejected', reason: 'economic_gate_failed' });
-      console.warn(`[awin-sync] REJECT #${id} (${inv.name}): failed economic floor`);
+      console.warn(`[awin-sync] REJECT #${id} (${inv.name}): failed economic floor or missing terms`);
       continue;
     }
     const url = `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers/${encodeURIComponent(String(id))}/accept-invitation`;
@@ -307,10 +378,11 @@ async function acceptInvitations({ token = TOKEN, approvedIds = parseAcceptIds(p
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Content-Type': 'application/json' },
     });
-    const body = (await res.text().catch(() => '')).slice(0, 300);
+    const body = redactSecrets((await res.text().catch(() => '')).slice(0, 300), token);
     if (!res.ok) {
       results.push({ id, name: inv.name, status: 'error', httpStatus: res.status, body });
       console.error(`[awin-sync] ACCEPT FAILED #${id} (${inv.name}): HTTP ${res.status} ${body}`);
+      process.exitCode = 1;
     } else {
       results.push({ id, name: inv.name, status: 'accepted', httpStatus: res.status, body });
       console.log(`[awin-sync] ACCEPTED #${id} (${inv.name}): HTTP ${res.status}`);
@@ -323,7 +395,7 @@ async function fetchExisting() {
   const out = new Map();
   for (let from = 0; ; from += 1000) {
     const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/affiliate_programmes?select=programme_id,relationship,policy_verdict`,
+      `${SUPABASE_URL}/rest/v1/affiliate_programmes?select=programme_id,relationship,policy_verdict&order=programme_id.asc`,
       { headers: { ...pgHeaders, Range: `${from}-${from + 999}` } },
     );
     if (!res.ok) throw new Error(`PostgREST read: ${res.status}`);
@@ -587,8 +659,12 @@ async function runMain(argv = process.argv) {
         });
       }
     } catch (e) {
-      // One state failing (e.g. vocab drift on "notjoined") must not kill the sync.
-      console.error(`[awin-sync] WARN ${e.message}`);
+      // One state failing (e.g. vocab drift on "notjoined") must not kill the sync unless auth failed.
+      const msg = redactSecrets(e.message);
+      console.error(`[awin-sync] WARN ${msg}`);
+      if (/HTTP\s+(?:401|403)\b/.test(msg)) {
+        process.exitCode = 1;
+      }
     }
   }
   if (fetched.length === 0) { console.error('[awin-sync] nothing fetched — aborting'); process.exit(1); }
@@ -639,16 +715,21 @@ async function runMain(argv = process.argv) {
   const joinedById = new Map(fetched.filter((r) => r.relationship === 'joined')
     .map((r) => [String(r.programme_id), { programme_id: r.programme_id, name: r.name }]));
   try {
-    const dbRes = await fetch(
-      `${SUPABASE_URL}/rest/v1/affiliate_programmes?relationship=eq.joined&select=programme_id,name`,
-      { headers: pgHeaders },
-    );
-    if (dbRes.ok) {
-      for (const r of await dbRes.json()) {
+    for (let from = 0; ; from += 1000) {
+      const dbRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/affiliate_programmes?relationship=eq.joined&select=programme_id,name&order=programme_id.asc`,
+        { headers: { ...pgHeaders, Range: `${from}-${from + 999}` } },
+      );
+      if (!dbRes.ok) {
+        throw new Error(`HTTP ${dbRes.status}`);
+      }
+      const page = await dbRes.json();
+      for (const r of page) {
         if (!joinedById.has(String(r.programme_id))) joinedById.set(String(r.programme_id), r);
       }
+      if (page.length < 1000) break;
     }
-  } catch (e) { console.warn('[awin-sync] DB joined-set read failed — coverage uses fetch-only set:', e.message); }
+  } catch (e) { console.warn('[awin-sync] DB joined-set read failed — coverage uses fetch-only set:', redactSecrets(e.message)); }
   const joined = [...joinedById.values()];
   const coverage = await coverageSection(joined);
   await ensureAlertTestFresh();
@@ -719,7 +800,7 @@ async function runMain(argv = process.argv) {
 
 if (IS_MAIN) {
   runMain().catch((e) => {
-    console.error(`[awin-sync] FAILED: ${e.message}`);
+    console.error(`[awin-sync] FAILED: ${redactSecrets(e.message)}`);
     process.exit(1);
   });
 }

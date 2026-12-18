@@ -101,14 +101,24 @@ ${xmlItems}
 </channel>
 </rss>\n`;
 
+  let minTransition: number | null = null;
+  for (const { offer } of items) {
+    if (
+      offer.nextTransitionSeconds !== null &&
+      (minTransition === null || offer.nextTransitionSeconds < minTransition)
+    ) {
+      minTransition = offer.nextTransitionSeconds;
+    }
+  }
   const minTtl = items.reduce((acc, i) => Math.min(acc, i.offer.cacheTtlSeconds), 1800);
-  const ttl = Math.max(60, Math.min(1800, minTtl));
+  const ttl = Math.max(1, Math.min(1800, minTransition ?? minTtl));
+  const swr = minTransition !== null ? Math.max(0, Math.min(600, minTransition - ttl)) : Math.min(ttl, 600);
 
   return new NextResponse(xml, {
     status: 200,
     headers: {
       'Content-Type': 'application/rss+xml; charset=utf-8',
-      'Cache-Control': `public, s-maxage=${ttl}, stale-while-revalidate=${Math.min(ttl, 600)}`,
+      'Cache-Control': `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`,
     },
   });
 }

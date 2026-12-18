@@ -170,4 +170,35 @@ describe('GET /api/v1/offers', () => {
     expect(json6.offers[0].observed_days).toBe(2);
     expect(json6.offers[5].observed_days).toBe(2);
   });
+
+  it('disables stale-while-revalidate when an active voucher expires within the cache window', async () => {
+    const { getPromotionsForMerchant } = await import('@/lib/db/promotions.repo');
+    vi.mocked(getPromotionsForMerchant).mockResolvedValueOnce([
+      {
+        promotionId: 'p-10s',
+        advertiserId: '19810',
+        advertiserName: 'SharkNinja DE',
+        code: 'FLASH10',
+        title: '10% Flash',
+        description: null,
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        currency: 'EUR',
+        attributable: true,
+        deeplink: null,
+        terms: null,
+        startsAt: null,
+        endsAt: new Date(Date.now() + 10_500).toISOString(),
+        status: 'active',
+        source: 'awin_api',
+      },
+    ]);
+
+    const res = await GET(new NextRequest('https://dealradar.me/api/v1/offers?market=DE&slug=shark-luftreiniger-awin-1'));
+    expect(res.status).toBe(200);
+    const cc = res.headers.get('cache-control') ?? '';
+    expect(cc).toContain('stale-while-revalidate=0');
+    expect(cc).toMatch(/s-maxage=(?:9|10)\b/);
+  });
 });

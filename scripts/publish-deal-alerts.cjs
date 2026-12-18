@@ -73,8 +73,7 @@ function resolveBestApplicablePromo(deal, promoEntry, now = new Date()) {
     if (startsAt && Number.isFinite(Date.parse(startsAt)) && Date.parse(startsAt) > nowMs) continue;
     if (endsAt && Number.isFinite(Date.parse(endsAt)) && Date.parse(endsAt) <= nowMs) continue;
     if (!isPromotionApplicableToDeal(deal, p)) continue;
-    const hasStructuredDiscount = (p.discount_type ?? p.discountType) != null && (p.discount_value ?? p.discountValue) != null;
-    const savings = hasStructuredDiscount ? computeVoucherSavings(price, p) : 0.01;
+    const savings = computeVoucherSavings(price, p);
     if (savings <= 0) continue;
     if (!best || savings > bestSavings) {
       best = p;
@@ -87,10 +86,17 @@ function resolveBestApplicablePromo(deal, promoEntry, now = new Date()) {
 function selectPublishableDeals(deals, alreadySentSet = new Set(), promoByMerchant = new Map(), maxItems = 3, now = new Date()) {
   const cap = Math.min(MAX_BROADCASTS_PER_RUN, Math.max(0, Number(maxItems) || 0));
   if (!Array.isArray(deals) || cap === 0) return [];
+  const nowMs = now instanceof Date ? now.getTime() : Date.parse(String(now));
 
   const candidates = [];
   for (const d of deals) {
     if (!d || d.hidden || alreadySentSet.has(d.product_id)) continue;
+    const outcome = d.last_verify_outcome ?? d.lastVerifyOutcome ?? null;
+    if (outcome && outcome !== 'ok-live' && outcome !== 'no-discount') continue;
+    const verifiedAt = d.last_verified ?? d.lastVerified ?? null;
+    if (verifiedAt && Number.isFinite(Date.parse(verifiedAt)) && Date.parse(verifiedAt) < nowMs - 7 * 24 * 3600 * 1000) {
+      continue;
+    }
     const price = Number(d.sale_price);
     const discount = Number(d.discount_percent || 0);
     if (!Number.isFinite(price) || price < ANTI_SPAM_POLICY.minSalePriceEur) continue;
@@ -276,7 +282,7 @@ async function main() {
   }
 
   if (broadcasted > 0) {
-    await fetch(`${supaUrl}/rest/v1/ops_metrics?on_conflict=key`, {
+    const saveRes = await fetch(`${supaUrl}/rest/v1/ops_metrics?on_conflict=key`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify([
@@ -288,6 +294,9 @@ async function main() {
         },
       ]),
     });
+    if (!saveRes.ok) {
+      throw new Error(`Failed to persist published_alert_ids: HTTP ${saveRes.status} ${await saveRes.text()}`);
+    }
   }
 
   console.log(`[publish-alerts] broadcasted ${broadcasted}/${chosen.length} qualifying high-EV deals.`);

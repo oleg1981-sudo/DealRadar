@@ -14,6 +14,7 @@ import { unproxyImage } from '@/lib/utils/product-details';
 import { renderableAttrs } from '@/lib/utils/renderable-attrs';
 import { siteUrl } from '@/lib/utils/site-url';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
+import { extractAdvertiserId } from '@/lib/utils/deal-yield';
 import { hasIndexableContent } from '@/lib/utils/indexable';
 import { routing } from '@/i18n/routing';
 
@@ -34,9 +35,10 @@ export async function GET(req: Request, { params }: { params: { locale: string; 
 
   const base = siteUrl();
   const canonicalUrl = dealCanonicalUrl(base, params.slug, deal.country);
+  const advId = deal.merchantId || extractAdvertiserId(deal);
   const [history, promotions] = await Promise.all([
-    queryPriceHistory(deal.productId).catch(() => []),
-    deal.merchantId ? getPromotionsForMerchant(deal.merchantId).catch(() => []) : Promise.resolve([]),
+    queryPriceHistory(deal.productId, 90, deal.currency).catch(() => []),
+    advId ? getPromotionsForMerchant(advId).catch(() => []) : Promise.resolve([]),
   ]);
   const offer = resolveVerifiedOffer({ deal, history, promotions, baseUrl: base });
   const gallery = [...new Set((deal.gallery?.length ? deal.gallery : [deal.imageUrl]).filter(Boolean).map((u) => unproxyImage(u as string)))];
@@ -65,7 +67,7 @@ export async function GET(req: Request, { params }: { params: { locale: string; 
     ...(deal.eanCode ? [`GTIN: ${deal.eanCode}`] : []),
     ...(deal.mpn || deal.modelNumber ? [`MPN: ${deal.mpn || deal.modelNumber}`] : []),
     `Page: ${canonicalUrl}`,
-    `Go: ${offer.goUrl('md')}`,
+    ...(!deal.hidden ? [`Go: ${offer.goUrl('md')}`] : []),
     '',
     ...(deal.description ? ['## Description', '', deal.description, ''] : []),
     ...(attrs.length
@@ -80,12 +82,13 @@ export async function GET(req: Request, { params }: { params: { locale: string; 
   ];
 
   const isNegotiatedRewrite = req.headers.get('x-dr-md-negotiated') === '1';
-  const ttl = Math.max(1, Math.min(3600, offer.cacheTtlSeconds));
-  const swr = Math.min(ttl, 300);
+  const transition = offer.nextTransitionSeconds;
+  const ttl = Math.max(1, Math.min(3600, transition ?? offer.cacheTtlSeconds));
+  const swr = transition !== null ? Math.max(0, Math.min(300, transition - ttl)) : Math.min(ttl, 300);
   const noStore = deal.hidden || isNegotiatedRewrite;
   const cachePolicy = noStore
     ? 'private, no-store'
-    : `public, s-maxage=${ttl}, stale-while-revalidate=${swr}`;
+    : `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`;
 
   return new Response(lines.join('\n'), {
     status: 200,

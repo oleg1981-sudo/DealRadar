@@ -74,7 +74,9 @@ function unproxy(u) {
   } catch { return u; }
 }
 
-const { shopifyMarketCandidates } = require('./verify-awin.cjs');
+const { shopifyMarketCandidates, isSafePublicUrl } = require('./verify-awin.cjs');
+const FETCH_TIMEOUT_MS = 15000;
+const RECENT_VERIFY_SKIP_MS = 7 * 24 * 3600 * 1000;
 
 /** Live product images from the shop's Shopify product JSON. Unlike the price
  *  verifier we don't care which MARKET answers (images are identical across
@@ -92,9 +94,11 @@ async function fetchShopImages(deal) {
   const candidates = [...new Set(candidateUrls)];
   let lastError = 'unreachable';
   for (const url of candidates) {
+    if (!isSafePublicUrl(url)) { lastError = 'unsafe-url'; continue; }
     let res;
-    try { res = await fetch(url, { headers: HEADERS }); }
+    try { res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }); }
     catch (e) { lastError = `fetch:${e.message}`; continue; }
+    if (res.url && !isSafePublicUrl(res.url)) { lastError = 'unsafe-redirect'; continue; }
     if (res.status === 429 || res.status === 403) return { error: `blocked-${res.status}`, blocked: true };
     if (!res.ok) { lastError = `http-${res.status}`; continue; }
     let json;
@@ -112,7 +116,7 @@ async function fetchShopImages(deal) {
   const t0 = Date.now();
   // All visible deals with a live product URL; filter to sparse galleries here.
   const rows = [];
-  const cols = 'product_id,shop_name,country,gallery,image_url,merchant_url';
+  const cols = 'product_id,shop_name,country,gallery,image_url,merchant_url,last_verified';
   let orderClause = '&order=last_verified.asc.nullsfirst,product_id.asc';
   for (let from = 0; ; from += 1000) {
     // Stalest-first: budget-truncated runs rotate coverage instead of
@@ -131,7 +135,11 @@ async function fetchShopImages(deal) {
     rows.push(...batch);
     if (batch.length < 1000) break;
   }
+  const nowMs = Date.now();
   let sparse = rows.filter((d) => {
+    // verify-awin.cjs already captures Shopify .js images on every sweep; skip 1-image products verified within 7d.
+    const verifiedMs = d.last_verified ? Date.parse(d.last_verified) : NaN;
+    if (Number.isFinite(verifiedMs) && verifiedMs >= nowMs - RECENT_VERIFY_SKIP_MS) return false;
     const raw = d.gallery && d.gallery.length ? d.gallery : [d.image_url].filter(Boolean);
     return new Set(raw.map(unproxy)).size < MIN_IMAGES;
   });
@@ -181,7 +189,18 @@ async function fetchShopImages(deal) {
         }
         enriched++;
         if (samples.length < 5) samples.push(`${deal.product_id}: ${new Set(current).size} → ${merged.length} images`);
-      } else unchanged++;
+      } else {
+        unchanged++;
+        if (APPLY && orderClause) {
+          try {
+            await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodeURIComponent(deal.product_id)}`, {
+              method: 'PATCH',
+              headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+              body: JSON.stringify({ last_verified: new Date().toISOString() }),
+            });
+          } catch { /* best-effort rotation watermark */ }
+        }
+      }
       await sleep(DELAY_MS);
     }
   }));

@@ -8,7 +8,7 @@ import { siteUrl } from '@/lib/utils/site-url';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(req: Request) {
   const base = siteUrl();
   const [highTicket, topDiscount, kpis] = await Promise.all([
     queryDeals({ country: 'DE', minPrice: 40, sort: 'price-desc', limit: 60, excludeHomepageHidden: true }).catch(() => []),
@@ -59,12 +59,20 @@ export async function GET() {
     '',
   ].join('\n');
 
+  const isNegotiated = req.headers.get('x-dr-md-negotiated') === '1';
+  const cachePolicy = isNegotiated
+    ? 'private, no-store'
+    : 'public, max-age=600, s-maxage=600, stale-while-revalidate=3600';
+
   return new NextResponse(md, {
     status: 200,
     headers: {
       'Content-Type': 'text/markdown; charset=utf-8',
       Vary: 'Accept',
-      'Cache-Control': 'public, s-maxage=600, stale-while-revalidate=3600',
+      'Cache-Control': cachePolicy,
+      ...(isNegotiated
+        ? { 'CDN-Cache-Control': 'no-store', 'Netlify-CDN-Cache-Control': 'no-store' }
+        : {}),
     },
   });
 }

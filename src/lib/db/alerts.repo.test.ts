@@ -10,13 +10,37 @@ const h = vi.hoisted(() => ({
   emails: [] as any[],
   dealsByIdsCalls: [] as string[][],
   pendingRanges: [] as [number, number][],
+  canonicalDealsOverride: null as NormalizedDeal[] | null,
 }));
 
 vi.mock('server-only', () => ({}));
 vi.mock('./deals.repo', () => ({
   dealsByIds: vi.fn(async (ids: string[]) => {
     h.dealsByIdsCalls.push(ids);
-    return [];
+    if (h.canonicalDealsOverride !== null) return h.canonicalDealsOverride;
+    return ids.map((id) => ({
+      productId: id,
+      productName: id === 'awin:DE:adv127459:1' ? 'Renogy LiFePO4 200Ah' : `Test Item ${id}`,
+      shopName: 'TestShop',
+      shopUrl: 'https://shop.example/p',
+      shopLogoUrl: null,
+      originalPrice: 599,
+      salePrice: 499,
+      discountPercent: 17,
+      currency: 'EUR',
+      category: 'electronics',
+      brand: null,
+      imageUrl: null,
+      gallery: null,
+      description: null,
+      merchantUrl: null,
+      country: 'DE',
+      city: null,
+      isSponsored: false,
+      source: 'awin',
+      lastUpdated: '2026-12-17T00:00:00.000Z',
+      slug: `product-${id}`,
+    }));
   }),
 }));
 vi.mock('../email/send', () => ({
@@ -103,6 +127,7 @@ beforeEach(() => {
   h.emails.length = 0;
   h.dealsByIdsCalls.length = 0;
   h.pendingRanges.length = 0;
+  h.canonicalDealsOverride = null;
 });
 
 describe('notifyPriceDrops', () => {
@@ -224,5 +249,33 @@ describe('notifyPendingAlerts', () => {
 
     expect(confirmSubjects.size).toBe(testLocales.length);
     expect(dropSubjects.size).toBe(testLocales.length);
+  });
+
+  it('rejects unknown productIds (stopping open email relay) and preserves already-confirmed subscribers untouched', async () => {
+    h.canonicalDealsOverride = [];
+    await expect(
+      createPriceAlert({
+        email: 'victim@example.de',
+        productId: 'nonexistent:1',
+        productName: 'PHISHING SUBJECT CLICK HERE',
+        targetPrice: 100,
+        currency: 'EUR',
+      }),
+    ).rejects.toThrow('invalid_product');
+    expect(h.emails).toHaveLength(0);
+    expect(h.upserts).toHaveLength(0);
+
+    // Already-confirmed subscriber: unauthenticated re-submit must NOT upsert or send another email
+    h.canonicalDealsOverride = null;
+    h.rows.push({ confirmed: true, confirmed_at: '2026-12-10T00:00:00Z' });
+    await createPriceAlert({
+      email: 'confirmed@example.de',
+      productId: 'awin:DE:adv127459:1',
+      productName: 'Ignored Client Name',
+      targetPrice: 1,
+      currency: 'USD',
+    });
+    expect(h.upserts).toHaveLength(0);
+    expect(h.emails).toHaveLength(0);
   });
 });

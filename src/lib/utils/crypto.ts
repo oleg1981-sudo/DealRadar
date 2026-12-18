@@ -67,7 +67,7 @@ export function generateConfirmToken(
 }
 
 /**
- * Timing-safe verification of Double-Opt-In confirmation tokens (7-day expiry, with legacy hex fallback).
+ * Timing-safe verification of timestamped Double-Opt-In confirmation tokens (strict 7-day expiry).
  */
 export function verifyConfirmToken(
   email: string,
@@ -75,43 +75,26 @@ export function verifyConfirmToken(
   token: string,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): boolean {
-  if (!token || typeof token !== 'string') return false;
+  if (!token || typeof token !== 'string' || !token.includes('.')) return false;
   const normalizedEmail = email.toLowerCase().trim();
 
-  if (token.includes('.')) {
-    const [tsHex, sigHex, ...rest] = token.split('.');
-    if (rest.length > 0 || !tsHex || !sigHex || !/^[0-9a-f]+$/i.test(tsHex)) return false;
-    const issuedAt = Number.parseInt(tsHex, 16);
-    if (!Number.isFinite(issuedAt)) return false;
-    if (issuedAt > nowSeconds + 300 || nowSeconds - issuedAt > CONFIRM_TOKEN_TTL_SECONDS) {
-      return false;
-    }
-    let expectedSig: string;
-    try {
-      const data = `confirm:${tsHex.toLowerCase()}:${normalizedEmail}:${productId}`;
-      expectedSig = crypto.createHmac('sha256', alertSigningSecret()).update(data).digest('hex');
-    } catch {
-      return false;
-    }
-    if (expectedSig.length !== sigHex.length) return false;
-    try {
-      return crypto.timingSafeEqual(Buffer.from(expectedSig, 'hex'), Buffer.from(sigHex, 'hex'));
-    } catch {
-      return false;
-    }
+  const [tsHex, sigHex, ...rest] = token.split('.');
+  if (rest.length > 0 || !tsHex || !sigHex || !/^[0-9a-f]+$/i.test(tsHex)) return false;
+  const issuedAt = Number.parseInt(tsHex, 16);
+  if (!Number.isFinite(issuedAt)) return false;
+  if (issuedAt > nowSeconds + 300 || nowSeconds - issuedAt > CONFIRM_TOKEN_TTL_SECONDS) {
+    return false;
   }
-
-  // Legacy pre-timestamp hex token fallback for in-flight DOI emails.
-  let legacyExpected: string;
+  let expectedSig: string;
   try {
-    const data = `confirm:${normalizedEmail}:${productId}`;
-    legacyExpected = crypto.createHmac('sha256', alertSigningSecret()).update(data).digest('hex');
+    const data = `confirm:${tsHex.toLowerCase()}:${normalizedEmail}:${productId}`;
+    expectedSig = crypto.createHmac('sha256', alertSigningSecret()).update(data).digest('hex');
   } catch {
     return false;
   }
-  if (legacyExpected.length !== token.length) return false;
+  if (expectedSig.length !== sigHex.length) return false;
   try {
-    return crypto.timingSafeEqual(Buffer.from(legacyExpected, 'hex'), Buffer.from(token, 'hex'));
+    return crypto.timingSafeEqual(Buffer.from(expectedSig, 'hex'), Buffer.from(sigHex, 'hex'));
   } catch {
     return false;
   }

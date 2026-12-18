@@ -359,4 +359,73 @@ describe('AWIN category classification', () => {
       defaulted: false,
     });
   });
+
+  it('prevents unanchored substring traps, pet/furniture hairdryer false positives, brand collisions, and gift-card variants', () => {
+    const { isGiftCardProduct } = require('../../../scripts/lib/awin-category.cjs');
+
+    // R-1: anchored CATEGORY_RULES
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Nahrungsergänzung > Tabletten', productName: 'Zink Tabletten' })).toEqual({
+      slug: 'health',
+      defaulted: false,
+    });
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Sportnahrung', productName: 'Whey Isolat' })).toEqual({
+      slug: 'health',
+      defaulted: false,
+    });
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Top Seller', productName: 'Unbekannt' }).defaulted).toBe(true);
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Table Tennis', productName: 'Schläger' })).toEqual({
+      slug: 'sports',
+      defaulted: false,
+    });
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: 'Entire Collection', productName: 'Unbekannt' }).defaulted).toBe(true);
+
+    // R-2: Haartrocknerhalter / PawHut Haartrockner für Hunde / AIYAPLAY kids ride-on cars
+    expect(
+      classifyCategory({
+        advertiserName: 'Aosom DE/AT',
+        categoryName: 'Beauty',
+        productName: 'HOMCOM Schminktisch mit Spiegel und Haartrocknerhalter',
+      }),
+    ).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'Aosom DE/AT',
+        categoryName: 'Pet Supplies',
+        productName: 'PawHut 2400W Haartrockner für Hunde Hundeföhn',
+      }),
+    ).toEqual({ slug: 'pets', defaulted: false });
+    expect(
+      classifyCategory({
+        advertiserName: 'Aosom DE/AT',
+        categoryName: 'Electronics',
+        productName: 'AIYAPLAY 12V Elektro-Kinderauto mit Fernbedienung',
+      }),
+    ).toEqual({ slug: 'toys', defaulted: false });
+
+    // R-3 & R2-16: no multi-category brand tokens; German compound nouns work with empty taxonomy
+    expect(classifyCategory({ advertiserName: 'Nexalia DE', categoryName: '', productName: 'Stabilo Boss Textmarker' }).slug).not.toBe('beauty');
+    expect(classifyCategory({ advertiserName: 'Nexalia DE', categoryName: '', productName: 'Tetra Pak Milch' }).slug).not.toBe('pets');
+    expect(classifyCategory({ advertiserName: 'Nexalia DE', categoryName: '', productName: 'Carrera Sonnenbrille' })).toEqual({
+      slug: 'fashion',
+      defaulted: false,
+    });
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: '', productName: 'Notizbuch A5 Liniert' })).toEqual({
+      slug: 'home-garden',
+      defaulted: false,
+    });
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: '', productName: 'Jovikids Kindersitz i-Size' })).toEqual({
+      slug: 'home-garden',
+      defaulted: false,
+    });
+    expect(classifyCategory({ advertiserName: 'Shop', categoryName: '', productName: 'Orthopädisches Hundesofa XXL' })).toEqual({
+      slug: 'pets',
+      defaulted: false,
+    });
+
+    // R-18 & R2-16: gift-card variants
+    for (const gift of ['Geschenkgutscheine 50€', 'Geschenk-Gutschein', 'Wertgutschein 25 EUR', 'Digital eGift Card', 'Gift-Card 100€', 'Geschenkkarten Set']) {
+      expect(isGiftCardProduct(gift), gift).toBe(true);
+    }
+    expect(isGiftCardProduct('Renogy LiFePO4 200Ah Batterie')).toBe(false);
+  });
 });

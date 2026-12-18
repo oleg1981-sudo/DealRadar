@@ -20,6 +20,9 @@ concurrency:
   group: cost-guardrail
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   check-budgets:
     if: github.repository_owner == 'oleg1981-sudo'

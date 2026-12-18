@@ -79,6 +79,10 @@ describe('GET /go/[slug]', () => {
       'PerplexityBot/1.0',
       'Claude-SearchBot/1.0',
       'curl/8.4.0',
+      'node-fetch/1.0',
+      'axios/1.7.2',
+      'Mozilla/5.0 (compatible; GoogleOther)',
+      'Mozilla/5.0 Chrome-Lighthouse',
     ]) {
       expect(isAutomatedBotUserAgent(ua)).toBe(true);
       const req = new NextRequest('https://dealradar.me/go/renogy-lifepo4-200ah-awin-1?c=mcp', {

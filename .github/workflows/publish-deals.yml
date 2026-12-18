@@ -2,7 +2,7 @@ name: Publish high-EV deal alerts
 
 on:
   schedule:
-    - cron: '15 6 * * *' # daily after verify + promotions sync
+    - cron: '45 7 * * *' # daily at 07:45 UTC — after the 05:00 verify sweep completes
   workflow_dispatch:
 
 concurrency:

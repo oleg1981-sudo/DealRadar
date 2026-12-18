@@ -62,8 +62,9 @@ const MAX_MINUTES = (() => { const i = args.indexOf('--max-minutes'); if (i < 0)
 const T_START = Date.now();
 const overBudget = () => MAX_MINUTES && Date.now() - T_START > MAX_MINUTES * 60000;
 const ABANDON_AFTER = 5;                                        // consecutive blocks on a host -> skip its rest
-const MASS_GONE_MIN = 10;                                       // circuit-breaker floor: fewer 404s than this can never trip it
+const MASS_GONE_MIN_PROBES = 10;                                // circuit-breaker floor: require >=10 probed pages on the host
 const MASS_GONE_RATIO = 0.2;                                    // >20% of a host's checked pages 404 -> broken signal, not dead products
+const FETCH_TIMEOUT_MS = 15000;
 const HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
   Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -106,15 +107,45 @@ function unwrapTrackerUrl(u) {
   return u;
 }
 
+function isSafePublicUrl(rawUrl) {
+  let u;
+  try { u = new URL(rawUrl); } catch { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return false;
+  }
+  if (host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
+    return false;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** GET a URL following redirects, one gentle retry on 429. Returns the final
  *  HTTP status (0 on network error). We only need the status, not the body. */
 async function liveStatus(url, attempt = 0) {
+  if (!isSafePublicUrl(url)) return 0;
   let res;
   try {
-    res = await fetch(url, { headers: HEADERS, redirect: 'follow' });
+    res = await fetch(url, { headers: HEADERS, redirect: 'follow', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   } catch {
     return 0; // network error / timeout — transient
   }
+  if (res.url && !isSafePublicUrl(res.url)) return 0;
   if (res.status === 429 && attempt < 1) {
     const ra = parseInt(res.headers.get('retry-after') || '', 10);
     await sleep(Number.isFinite(ra) ? Math.min(ra * 1000, 5000) : 2000);
@@ -140,10 +171,11 @@ async function fetchNonShopifyDeals() {
 }
 
 async function hideDeal(productId) {
+  const now = new Date().toISOString();
   const r = await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodeURIComponent(productId)}`, {
     method: 'PATCH',
     headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-    body: JSON.stringify({ hidden: true, last_updated: new Date().toISOString() }),
+    body: JSON.stringify({ hidden: true, last_verify_outcome: 'gone', last_verified: now, last_updated: now }),
   });
   if (!r.ok) throw new Error(`hide ${productId}: HTTP ${r.status} ${await r.text()}`);
 }
@@ -193,9 +225,9 @@ async function main() {
     }
     const left = list.length - i;
     if (left > 0) { skipped += left; console.error(`\n[liveness] ${host} is blocking — skipped ${left}`); }
-    // Circuit breaker: a host where >MASS_GONE_RATIO of checked pages 404 is a
-    // broken signal (tracker/CDN/bot-block), not a catalog dying — hide nothing.
-    if (hostHides.length >= MASS_GONE_MIN && hostHides.length / checked > MASS_GONE_RATIO) {
+    // Circuit breaker (aligned with verify-awin.cjs): a host with >=10 checked pages where
+    // >20% 404 is a broken signal (tracker/CDN/bot-block), not a catalog dying — hide nothing.
+    if (hostHides.length > 0 && checked >= MASS_GONE_MIN_PROBES && hostHides.length / checked > MASS_GONE_RATIO) {
       massGone.push({ host, gone: hostHides.length, checked });
       skipped += hostHides.length;
     } else {

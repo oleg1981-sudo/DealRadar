@@ -21,6 +21,9 @@ concurrency:
   group: db-migrate
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   migrate:
     if: github.repository_owner == 'oleg1981-sudo'

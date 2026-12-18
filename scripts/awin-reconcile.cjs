@@ -56,28 +56,57 @@ function mapStatus(raw) {
   return 'pending';
 }
 
+function redactSecrets(text, token = '') {
+  let s = String(text || '');
+  if (token && token.length >= 6) {
+    s = s.split(token).join('[REDACTED]');
+    const suffix = token.slice(-8);
+    if (suffix.length >= 6) s = s.split(suffix).join('[REDACTED]');
+  }
+  return s
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[REDACTED-UUID]');
+}
+
 function normalizeAwinTransaction(tx) {
   const txId = String(tx.id ?? tx.transactionId ?? '').trim();
   if (!txId) return null;
   const parts = tx.transactionParts || [];
-  const firstAmount = tx.commissionAmount?.amount
+  const rawCommission = tx.commissionAmount?.amount
     ?? parts.reduce((sum, p) => sum + Number(p?.commissionAmount?.amount || 0), 0);
-  const saleAmount = tx.saleAmount?.amount
+  const rawSale = tx.saleAmount?.amount
     ?? parts.reduce((sum, p) => sum + Number(p?.amount?.amount || 0), 0);
-  const currency = tx.commissionAmount?.currency || tx.saleAmount?.currency || 'EUR';
+  const commCurRaw =
+    tx.commissionAmount?.currency ||
+    parts.find((p) => p?.commissionAmount?.currency)?.commissionAmount?.currency ||
+    null;
+  const saleCurRaw =
+    tx.saleAmount?.currency ||
+    parts.find((p) => p?.amount?.currency)?.amount?.currency ||
+    null;
+  const commCur = commCurRaw ? String(commCurRaw).trim().toUpperCase() : null;
+  const saleCur = saleCurRaw ? String(saleCurRaw).trim().toUpperCase() : null;
+  const currency =
+    commCur && saleCur && commCur !== saleCur
+      ? `${commCur}/${saleCur}`
+      : (commCur || saleCur || null);
+
   const clickRefs = tx.clickRefs || {};
   const clickref = clickRefs.clickRef ? String(clickRefs.clickRef) : null;
   const clickref2 = clickRefs.clickRef2 ? String(clickRefs.clickRef2) : null;
   const clickref4 = clickRefs.clickRef4 ? String(clickRefs.clickRef4) : null;
 
+  const numericCommission = Number(rawCommission || 0);
+  const status = numericCommission < 0 ? 'declined' : mapStatus(tx.commissionStatus);
+
   return {
     transaction_id: txId,
     product_id: clickref2 && clickref2.startsWith('awin:') ? clickref2 : null,
     network: 'awin',
-    commission_earned: Number(Number(firstAmount || 0).toFixed(2)),
-    status: mapStatus(tx.commissionStatus),
+    commission_earned: Number(Math.max(0, Math.abs(numericCommission)).toFixed(2)),
+    status,
     advertiser_id: tx.advertiserId != null ? String(tx.advertiserId) : null,
-    sale_amount: Number(Number(saleAmount || 0).toFixed(2)),
+    sale_amount: Number(Math.max(0, Number(rawSale || 0)).toFixed(2)),
     currency,
     clickref,
     clickref2,
@@ -88,7 +117,11 @@ function normalizeAwinTransaction(tx) {
   };
 }
 
-function summarizeLedger(transactions, clicksByAdvertiser = new Map()) {
+function summarizeLedger(transactions, clicksByAdvertiser = new Map(), options = {}) {
+  const windowStartMs =
+    options?.windowStartIso && Number.isFinite(Date.parse(options.windowStartIso))
+      ? Date.parse(options.windowStartIso)
+      : null;
   const byAdv = new Map();
   const ensure = (advId) => {
     const key = String(advId || 'unknown');
@@ -99,6 +132,7 @@ function summarizeLedger(transactions, clicksByAdvertiser = new Map()) {
         pendingEur: 0,
         approvedEur: 0,
         declinedEur: 0,
+        cohortWeightedEur: 0,
         nonEurCount: 0,
         count: 0,
       });
@@ -112,23 +146,33 @@ function summarizeLedger(transactions, clicksByAdvertiser = new Map()) {
   for (const tx of transactions) {
     const row = ensure(tx.advertiser_id);
     row.count++;
-    const cur = String(tx.currency || 'EUR').toUpperCase();
+    const cur = tx.currency ? String(tx.currency).trim().toUpperCase() : '';
     if (cur !== 'EUR') {
       row.nonEurCount++;
       continue;
     }
     const amt = Number(tx.commission_earned || 0);
-    if (tx.status === 'approved' || tx.status === 'paid') row.approvedEur += amt;
-    else if (tx.status === 'declined' || tx.status === 'rejected') row.declinedEur += amt;
-    else row.pendingEur += amt;
+    const txMs = tx.transaction_date ? Date.parse(tx.transaction_date) : NaN;
+    const inClickCohort =
+      windowStartMs === null || !Number.isFinite(txMs) || txMs >= windowStartMs;
+
+    if (tx.status === 'approved' || tx.status === 'paid') {
+      row.approvedEur += amt;
+      if (inClickCohort) row.cohortWeightedEur += amt;
+    } else if (tx.status === 'declined' || tx.status === 'rejected') {
+      row.declinedEur += amt;
+    } else {
+      row.pendingEur += amt;
+      if (inClickCohort) row.cohortWeightedEur += amt * 0.7;
+    }
   }
   return [...byAdv.values()]
-    .map((r) => ({
+    .map(({ cohortWeightedEur, ...r }) => ({
       ...r,
       pendingEur: Number(r.pendingEur.toFixed(2)),
       approvedEur: Number(r.approvedEur.toFixed(2)),
       declinedEur: Number(r.declinedEur.toFixed(2)),
-      epcEur: r.clicks > 0 ? Number(((r.approvedEur + r.pendingEur * 0.7) / r.clicks).toFixed(4)) : 0,
+      epcEur: r.clicks > 0 ? Number((cohortWeightedEur / r.clicks).toFixed(4)) : 0,
     }))
     .sort((a, b) => (b.approvedEur + b.pendingEur) - (a.approvedEur + a.pendingEur));
 }
@@ -176,7 +220,7 @@ async function awinFetch(url, token, attempt = 0) {
     return awinFetch(url, token, attempt + 1);
   }
   if (!res.ok) {
-    const snippet = (await res.text()).slice(0, 200);
+    const snippet = redactSecrets((await res.text()).slice(0, 200), token);
     throw new Error(`AWIN API HTTP ${res.status} on ${url.split('?')[0]}: ${snippet}`);
   }
   return res.json();
@@ -236,7 +280,11 @@ async function upsertTransactionsResilient(supaUrl, pgHeaders, transactions, fet
       });
       if (!rowRes.ok) {
         const rowBody = await rowRes.text();
-        if (row.product_id && (rowRes.status === 409 || rowBody.includes('23503'))) {
+        const isProductFkViolation =
+          rowBody.includes('23503') ||
+          rowBody.includes('transactions_product_id_fkey') ||
+          /foreign\s+key/i.test(rowBody);
+        if (row.product_id && isProductFkViolation) {
           rowRes = await fetchFn(endpoint, {
             method: 'POST',
             headers: postHeaders,
@@ -338,17 +386,17 @@ async function main() {
   }
 
   const clicksByAdv = new Map();
+  const startIso = start.toISOString();
   if (supaUrl && srk) {
     const pgHeaders = { apikey: srk, Authorization: `Bearer ${srk}` };
-    const startIso = start.toISOString();
     for (let from = 0; ; from += 1000) {
       const clkRes = await fetch(
         `${supaUrl}/rest/v1/outbound_clicks?created_at=gte.${encodeURIComponent(startIso)}&select=advertiser_id&order=id.asc`,
         { headers: { ...pgHeaders, Range: `${from}-${from + 999}` } },
       );
       if (!clkRes.ok) {
-        console.warn(`[reconcile] outbound_clicks read warning: HTTP ${clkRes.status}`);
-        break;
+        const errBody = (await clkRes.text().catch(() => '')).slice(0, 160);
+        throw new Error(`outbound_clicks read failed at offset ${from}: HTTP ${clkRes.status} ${errBody}`);
       }
       const batch = await clkRes.json();
       for (const r of batch) {
@@ -359,34 +407,43 @@ async function main() {
     }
 
     if (!dryRun && transactions.length > 0) {
-      await upsertTransactionsResilient(supaUrl, pgHeaders, transactions);
+      const upRes = await upsertTransactionsResilient(supaUrl, pgHeaders, transactions);
+      console.log(`[reconcile] transactions upsert: committed=${upRes.committed} isolatedErrors=${upRes.isolatedErrors}`);
+      if (upRes.isolatedErrors > 0) {
+        process.exitCode = 1;
+      }
     }
 
     if (!dryRun && programmeMetrics.length > 0) {
       let patched = 0;
       let patchErrors = 0;
       for (const m of programmeMetrics) {
+        const patchPayload = {};
+        if (m.commission_min_pct != null) patchPayload.commission_min_pct = m.commission_min_pct;
+        if (m.commission_max_pct != null) patchPayload.commission_max_pct = m.commission_max_pct;
+        if (m.validation_days != null) patchPayload.validation_days = m.validation_days;
+        if (m.approval_rate != null) patchPayload.approval_rate = m.approval_rate;
+        if (m.epc_eur != null) patchPayload.epc_eur = m.epc_eur;
+        if (Object.keys(patchPayload).length === 0) continue;
+
         const patchRes = await fetch(`${supaUrl}/rest/v1/affiliate_programmes?programme_id=eq.${m.programme_id}`, {
           method: 'PATCH',
           headers: { ...pgHeaders, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-          body: JSON.stringify({
-            commission_min_pct: m.commission_min_pct,
-            commission_max_pct: m.commission_max_pct,
-            validation_days: m.validation_days,
-            approval_rate: m.approval_rate,
-            epc_eur: m.epc_eur,
-          }),
+          body: JSON.stringify(patchPayload),
         });
         if (patchRes.ok) patched++;
         else patchErrors++;
       }
       console.log(`[reconcile] updated affiliate_programmes KPIs: patched=${patched} errors=${patchErrors}`);
+      if (patchErrors > 0) {
+        process.exitCode = 1;
+      }
     }
   }
 
   console.log(`[reconcile] programmeMetrics=${programmeMetrics.length} (with EPC=${programmeMetrics.filter((m) => m.epc_eur != null).length}, with commission%=${programmeMetrics.filter((m) => m.commission_max_pct != null).length})`);
 
-  const ledger = summarizeLedger(transactions, clicksByAdv);
+  const ledger = summarizeLedger(transactions, clicksByAdv, { windowStartIso: startIso });
   console.log('\n[reconcile] Advertiser P&L Summary:');
   for (const r of ledger.slice(0, 25)) {
     console.log(`  adv=${r.advertiserId.padEnd(8)} clicks=${String(r.clicks).padStart(4)} approved=€${r.approvedEur.toFixed(2)} pending=€${r.pendingEur.toFixed(2)} declined=€${r.declinedEur.toFixed(2)} epc=€${r.epcEur.toFixed(3)}`);

@@ -79,7 +79,7 @@
     "breadcrumbHome": "Inicio",
     "ninetyDayLow": "Precio más bajo en 90 días en DealRadar.",
     "notLowestNote": "Mínimo de 90 días: {price}.",
-    "verifiedAt": "Verificado a las {time} CET.",
+    "verifiedAt": "Verificado a las {time}.",
     "priceNote": "Precio y disponibilidad pueden cambiar — confirma en la tienda.",
     "dealUnavailable": "Esta oferta ya no está disponible.",
     "attrsTitle": "Características del producto",

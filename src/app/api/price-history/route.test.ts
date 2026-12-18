@@ -4,6 +4,7 @@ import { NextRequest } from 'next/server';
 const h = vi.hoisted(() => ({
   points: [{ day: '2026-12-01', salePrice: 499.99, currency: 'EUR' }],
   queriedId: null as string | null,
+  rateOk: true,
 }));
 
 vi.mock('@/lib/db/price-history.repo', () => ({
@@ -17,12 +18,14 @@ vi.mock('@/lib/cache/redis', () => ({
   cacheKey: (prefix: string, params: Record<string, string>) => `${prefix}:${params.productId}`,
   cacheGet: vi.fn(async () => null),
   cacheSet: vi.fn(async () => undefined),
+  rateLimitPublicApi: vi.fn(async () => ({ success: h.rateOk })),
 }));
 
 import { GET } from './route';
 
 beforeEach(() => {
   h.queriedId = null;
+  h.rateOk = true;
 });
 
 describe('GET /api/price-history', () => {
@@ -57,5 +60,13 @@ describe('GET /api/price-history', () => {
     const body = await res.json();
     expect(body.error).toBe('bad_product_id');
     expect(h.queriedId).toBeNull();
+  });
+
+  it('returns 429 rate_limit_exceeded when per-IP quota is exhausted', async () => {
+    h.rateOk = false;
+    const req = new NextRequest('https://dealradar.me/api/price-history?productId=awin:12345');
+    const res = await GET(req);
+    expect(res.status).toBe(429);
+    expect(res.headers.get('retry-after')).toBe('60');
   });
 });

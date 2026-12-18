@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
+import { rateLimitPublicApi } from '@/lib/cache/redis';
 import { getDealBySlug } from '@/lib/db/deals.repo';
 import { supabase, supabaseConfigured } from '@/lib/db/supabase';
 import { decorateAffiliateUrl } from '@/lib/utils/affiliate';
 import { isAutomatedBotUserAgent } from '@/lib/utils/bot-ua';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
+import { clientIp } from '@/lib/utils/request-ip';
 import { siteUrl } from '@/lib/utils/site-url';
 
 export const runtime = 'nodejs';
@@ -31,6 +33,14 @@ const SAFE_RESPONSE_HEADERS = {
 };
 
 export async function GET(req: NextRequest, context: { params: { slug: string } }) {
+  const { success } = await rateLimitPublicApi(clientIp(req));
+  if (!success) {
+    return NextResponse.json(
+      { error: 'rate_limit_exceeded' },
+      { status: 429, headers: { ...SAFE_RESPONSE_HEADERS, 'Retry-After': '60' } },
+    );
+  }
+
   const slug = context.params?.slug ?? '';
   if (!slug || slug.length > 512) {
     return NextResponse.json({ error: 'invalid_slug' }, { status: 400, headers: SAFE_RESPONSE_HEADERS });

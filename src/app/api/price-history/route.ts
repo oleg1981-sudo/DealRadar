@@ -5,11 +5,20 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { queryPriceHistory } from '@/lib/db/price-history.repo';
-import { cacheGet, cacheKey, cacheSet } from '@/lib/cache/redis';
+import { cacheGet, cacheKey, cacheSet, rateLimitPublicApi } from '@/lib/cache/redis';
+import { clientIp } from '@/lib/utils/request-ip';
 
 export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
+  const { success } = await rateLimitPublicApi(clientIp(req));
+  if (!success) {
+    return NextResponse.json(
+      { error: 'rate_limit_exceeded' },
+      { status: 429, headers: { 'Retry-After': '60' } },
+    );
+  }
+
   const productId = req.nextUrl.searchParams.get('productId') ?? '';
   // provider-prefixed ids like "awin:12345" or "awin:DE:adv127459:46139558297731"
   if (!/^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i.test(productId)) {

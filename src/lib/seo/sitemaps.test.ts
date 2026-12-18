@@ -109,7 +109,7 @@ describe('supabase/schema.sql sitemap & migration safety invariants', () => {
     expect(body).toContain('p_offset int default 0');
 
     // PostgreSQL-safe POSIX word boundary & space class — never PCRE \b or \s
-    expect(body).toContain('\\ymhd');
+    expect(body).toContain('\\y(?:mhd|mindesthaltbarkeitsdatum)');
     expect(body).not.toContain('\\b');
     expect(body).not.toContain('\\s');
 
@@ -117,7 +117,8 @@ describe('supabase/schema.sql sitemap & migration safety invariants', () => {
     expect(body).toContain('between 1 and 12');
     expect(body).toContain('make_date(');
 
-    // SKU deduplication + real affiliate_programmes KPIs + voucher/AOV boost + low-EPC cap <= 25
+    // SKU deduplication (including merchant_sku) + real affiliate_programmes KPIs + voucher/AOV boost + low-EPC cap <= 25
+    expect(body).toContain('d.merchant_sku');
     expect(body).toContain("regexp_replace(d.slug, '-awin-.*$', '')");
     expect(body).toContain('left join public.affiliate_programmes ap');
     expect(body).toContain('active_promo_advs');
@@ -129,7 +130,7 @@ describe('supabase/schema.sql sitemap & migration safety invariants', () => {
     expect(body).toContain('epc_eur');
     expect(body).toContain('merchant_rn <= 150');
     expect(body).toContain('coalesce(r.epc_eur, 0.25) >= 0.15 or r.merchant_rn <= 25');
-    expect(body).toContain('order by r.score desc, r.rn asc, r.slug asc');
+    expect(body).toContain('order by r.rn asc, r.score desc, r.slug asc');
   });
 
   it('orders DDL dependencies ahead of sitemap_deals, never auto-confirms DOI alerts, and protects published URLs in purge_stale_orphan_deals', () => {

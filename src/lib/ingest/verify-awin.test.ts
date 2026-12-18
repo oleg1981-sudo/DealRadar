@@ -122,6 +122,54 @@ describe('verify-awin non-Shopify & expired-voucher allowlist regressions', () =
       price: 199.99,
       compareAt: null,
     });
+
+    // R-8: Multi-price AggregateOffer range must NOT overwrite a €300 deal with €19
+    const rangeHtml = `
+      <html><head>
+        <script type="application/ld+json">
+          {"@type":"Product","offers":{"@type":"AggregateOffer","priceCurrency":"EUR","lowPrice":"19.00","highPrice":"400.00","availability":"https://schema.org/InStock"}}
+        </script>
+      </head><body></body></html>
+    `;
+    expect(extractHtmlOfferState(rangeHtml, { currency: 'EUR', sale_price: 300 })).toMatchObject({
+      error: 'no-price',
+    });
+
+    // R2-04: Exact SKU match wins even when OOS, and nested USD price inside outer EUR offer is rejected
+    const variantHtml = `
+      <html><head>
+        <script type="application/ld+json">
+          {
+            "@type":"Product",
+            "offers":[
+              {"@type":"Offer","sku":"SKU-TARGET","priceCurrency":"EUR","price":"100.00","availability":"https://schema.org/OutOfStock"},
+              {"@type":"Offer","sku":"SKU-SIBLING","priceCurrency":"EUR","price":"125.00","availability":"https://schema.org/InStock"}
+            ]
+          }
+        </script>
+      </head><body></body></html>
+    `;
+    expect(
+      extractHtmlOfferState(variantHtml, { currency: 'EUR', sale_price: 100, merchant_sku: 'SKU-TARGET' }),
+    ).toMatchObject({ ok: true, available: false, price: 100 });
+
+    const mixedCurrencyHtml = `
+      <html><head>
+        <script type="application/ld+json">
+          {
+            "@type":"Product",
+            "offers":{
+              "@type":"Offer",
+              "priceCurrency":"EUR",
+              "priceSpecification":[{"@type":"UnitPriceSpecification","priceCurrency":"USD","price":"88.00"}]
+            }
+          }
+        </script>
+      </head><body></body></html>
+    `;
+    expect(extractHtmlOfferState(mixedCurrencyHtml, { currency: 'EUR', sale_price: 100 })).toMatchObject({
+      error: 'no-price',
+    });
   });
 
   it('fetchNonShopifyTargets queries bounded stale+allowlist non-/products/ rows and unwraps tracker URLs', async () => {

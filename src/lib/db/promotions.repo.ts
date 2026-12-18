@@ -43,21 +43,75 @@ function fromPromoRow(r: Record<string, unknown>): MerchantPromotion {
   };
 }
 
+const REST_PAGE = 1000;
+
+async function backfillAdvertiserNames(promos: MerchantPromotion[]): Promise<MerchantPromotion[]> {
+  if (promos.length === 0) return promos;
+  const nameById = new Map<string, string>();
+  for (const p of promos) {
+    if (p.advertiserId && p.advertiserName && !nameById.has(p.advertiserId)) {
+      nameById.set(p.advertiserId, p.advertiserName);
+    }
+  }
+  const missingIds = [
+    ...new Set(
+      promos
+        .filter((p) => p.advertiserId && !p.advertiserName && !nameById.has(p.advertiserId))
+        .map((p) => p.advertiserId),
+    ),
+  ];
+  if (missingIds.length > 0 && supabaseConfigured()) {
+    try {
+      const { data } = await supabase()
+        .from('affiliate_programmes')
+        .select('programme_id, name')
+        .in('programme_id', missingIds);
+      for (const row of (data ?? []) as { programme_id?: unknown; name?: unknown }[]) {
+        const pid = row.programme_id != null ? String(row.programme_id).trim() : '';
+        const name = typeof row.name === 'string' ? row.name.trim() : '';
+        if (pid && name) nameById.set(pid, name);
+      }
+    } catch {
+      // Non-fatal enrichment fallback.
+    }
+  }
+  return promos.map((p) =>
+    !p.advertiserName && nameById.has(p.advertiserId)
+      ? { ...p, advertiserName: nameById.get(p.advertiserId) ?? null }
+      : p,
+  );
+}
+
 export async function getPromotionsForMerchant(advertiserId: string | null | undefined): Promise<MerchantPromotion[]> {
   if (!advertiserId || !supabaseConfigured()) return [];
   try {
-    const { data, error } = await supabase()
-      .from('merchant_promotions')
-      .select('*')
-      .eq('advertiser_id', String(advertiserId))
-      .in('status', ['active', 'revoked'])
-      .order('updated_at', { ascending: false })
-      .limit(40);
-    if (error) {
-      console.warn('[promotions.repo] merchant query warning:', error.message);
-      return [];
+    const idStr = String(advertiserId);
+    const [activeRes, revokedRes] = await Promise.all([
+      supabase()
+        .from('merchant_promotions')
+        .select('*')
+        .eq('advertiser_id', idStr)
+        .eq('status', 'active')
+        .order('updated_at', { ascending: false })
+        .limit(100),
+      supabase()
+        .from('merchant_promotions')
+        .select('*')
+        .eq('advertiser_id', idStr)
+        .eq('status', 'revoked')
+        .order('updated_at', { ascending: false })
+        .limit(200),
+    ]);
+    if (activeRes.error) {
+      console.warn('[promotions.repo] merchant active query warning:', activeRes.error.message);
     }
-    return (data ?? []).map((r) => fromPromoRow(r as Record<string, unknown>));
+    if (revokedRes.error) {
+      console.warn('[promotions.repo] merchant revoked query warning:', revokedRes.error.message);
+    }
+    const merged = [...(activeRes.data ?? []), ...(revokedRes.data ?? [])].map((r) =>
+      fromPromoRow(r as Record<string, unknown>),
+    );
+    return backfillAdvertiserNames(merged);
   } catch (err) {
     console.warn('[promotions.repo] merchant query failed:', err instanceof Error ? err.message : String(err));
     return [];
@@ -67,17 +121,24 @@ export async function getPromotionsForMerchant(advertiserId: string | null | und
 export async function getAllActiveAndRevokedPromotions(): Promise<MerchantPromotion[]> {
   if (!supabaseConfigured()) return [];
   try {
-    const { data, error } = await supabase()
-      .from('merchant_promotions')
-      .select('*')
-      .in('status', ['active', 'revoked'])
-      .order('updated_at', { ascending: false })
-      .limit(500);
-    if (error) {
-      console.warn('[promotions.repo] list query warning:', error.message);
-      return [];
+    const all: MerchantPromotion[] = [];
+    for (let offset = 0; offset < 5000; offset += REST_PAGE) {
+      const { data, error } = await supabase()
+        .from('merchant_promotions')
+        .select('*')
+        .in('status', ['active', 'revoked'])
+        .order('updated_at', { ascending: false })
+        .order('promotion_id', { ascending: true })
+        .range(offset, offset + REST_PAGE - 1);
+      if (error) {
+        console.warn('[promotions.repo] list query warning:', error.message);
+        break;
+      }
+      const rows = (data ?? []).map((r) => fromPromoRow(r as Record<string, unknown>));
+      all.push(...rows);
+      if (rows.length < REST_PAGE) break;
     }
-    return (data ?? []).map((r) => fromPromoRow(r as Record<string, unknown>));
+    return backfillAdvertiserNames(all);
   } catch (err) {
     console.warn('[promotions.repo] list query failed:', err instanceof Error ? err.message : String(err));
     return [];

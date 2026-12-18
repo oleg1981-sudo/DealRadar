@@ -106,10 +106,11 @@ if (IS_MAIN) (async () => {
   // live, in-stock, fetchable product ('no-discount') within 48h — gone /
   // out-of-stock / unreachable rows can never promote [review wf_0a8eb867].
   const fresh = new Date(Date.now() - 48 * 3600e3).toISOString();
-  const candidates = await page(`deals?hidden=eq.true&discount_percent=eq.0&last_verify_outcome=eq.no-discount&last_verified=gte.${encodeURIComponent(fresh)}&select=product_id,sale_price,currency&order=product_id.asc`);
+  const candidates = await page(`deals?hidden=eq.true&discount_percent=eq.0&last_verify_outcome=eq.no-discount&last_verified=gte.${encodeURIComponent(fresh)}&select=product_id,sale_price,currency,feed_attrs&order=product_id.asc`);
   console.log(`[promote] ${candidates.length} hidden zero-discount candidates (drop≥${DROP_PCT}%, baseline≥${MIN_DAYS}d, cap ${CAP}, apply=${APPLY})`);
   if (!candidates.length) return;
-  const byId = new Map(candidates.map((c) => [c.product_id, c]));
+  const eligibleCandidates = candidates.filter((c) => !(c.feed_attrs && c.feed_attrs._category_defaulted === 'true'));
+  const byId = new Map(eligibleCandidates.map((c) => [c.product_id, c]));
 
   // Snapshot series for the window, read in candidate-scoped in.() chunks
   // (never a full 1M-row table scan), deterministic PK order.

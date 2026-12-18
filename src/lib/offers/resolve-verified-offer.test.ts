@@ -87,19 +87,35 @@ describe('resolveVerifiedOffer', () => {
     expect(summary.goUrl('mcp')).toBe('https://dealradar.me/go/shark-hydrovac-wd210eu-awin-1?c=mcp');
   });
 
-  it('unlocks verified 90-day low status only once >= 21 distinct observed days exist', () => {
-    const history21 = Array.from({ length: 21 }, (_, i) => ({
+  it('unlocks verified 90-day low status only once >= 21 distinct observed days exist AND actual price movement occurred', () => {
+    const history21Moved = Array.from({ length: 21 }, (_, i) => ({
       day: `2026-11-${String(i + 1).padStart(2, '0')}`,
-      salePrice: 149.99,
+      salePrice: i === 0 ? 179.99 : 149.99,
     }));
     const summary = resolveVerifiedOffer({
       deal: baseDeal(),
-      history: history21,
+      history: history21Moved,
       promotions: [],
       baseUrl: 'https://dealradar.me',
+      now: new Date('2026-12-18T12:00:00Z'),
     });
     expect(summary.observedDays).toBe(21);
     expect(summary.isVerifiedHistoricalLow).toBe(true);
+
+    // Flat 21-day price with zero observed price movement must NOT claim a verified 90-day low under PAngV § 11.
+    const flatHistory21 = Array.from({ length: 21 }, (_, i) => ({
+      day: `2026-11-${String(i + 1).padStart(2, '0')}`,
+      salePrice: 149.99,
+    }));
+    const flatSummary = resolveVerifiedOffer({
+      deal: baseDeal(),
+      history: flatHistory21,
+      promotions: [],
+      baseUrl: 'https://dealradar.me',
+      now: new Date('2026-12-18T12:00:00Z'),
+    });
+    expect(flatSummary.observedDays).toBe(21);
+    expect(flatSummary.isVerifiedHistoricalLow).toBe(false);
   });
 
   it('scopes SKU/model-specific and bundle vouchers accurately so unrelated products never show false discounts', () => {
@@ -403,5 +419,129 @@ describe('resolveVerifiedOffer', () => {
     });
     expect(basisSummary.referenceBasis).toBeNull();
     expect(basisSummary.isVerifiedHistoricalLow).toBe(false);
+  });
+
+  it('rejects Round 2 adversarial model mismatches, terms-only scopes, compound/postfix exclusions, hidden deals, and stale verifications', () => {
+    const larkM2S = baseDeal({
+      productId: 'awin:DE:adv126458:m2s',
+      productName: 'Hollyland Lark M2S Mikrofon',
+      shopName: 'Hollyland DE',
+      brand: 'Hollyland',
+      merchantId: '126458',
+      salePrice: 100,
+      originalPrice: 125,
+      discountPercent: 20,
+      mpn: null,
+      slug: 'hollyland-lark-m2s-mikrofon',
+    });
+
+    expect(
+      isPromotionApplicableToDeal(
+        larkM2S,
+        makePromo({ code: 'M2A', title: '10% auf Lark M2 Mikrofon', discountType: 'percentage', discountValue: 10, minSpend: null }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isPromotionApplicableToDeal(
+        larkM2S,
+        makePromo({ code: 'M2B', title: '10% auf alles', terms: 'Nur gültig für Lark M2.', discountType: 'percentage', discountValue: 10, minSpend: null }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isPromotionApplicableToDeal(
+        larkM2S,
+        makePromo({
+          code: 'M2C',
+          title: '10% auf alles',
+          terms: 'Nicht gültig auf Geschenkgutscheine und Lark M2S.',
+          discountType: 'percentage',
+          discountValue: 10,
+          minSpend: null,
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isPromotionApplicableToDeal(
+        larkM2S,
+        makePromo({
+          code: 'SALE1',
+          title: '10% Rabatt',
+          terms: 'Gilt nicht auf reduzierte Artikel (z.B. Bundles ab 1.200 Euro).',
+          discountType: 'percentage',
+          discountValue: 10,
+          minSpend: null,
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isPromotionApplicableToDeal(
+        larkM2S,
+        makePromo({
+          code: 'SALE2',
+          title: '10% Rabatt',
+          terms: 'Sale-Artikel sind von der Aktion ausgeschlossen.',
+          discountType: 'percentage',
+          discountValue: 10,
+          minSpend: null,
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isPromotionApplicableToDeal(
+        larkM2S,
+        makePromo({
+          code: 'POST1',
+          title: '10% Rabatt',
+          terms: 'Hollyland Produkte sind ausgeschlossen.',
+          discountType: 'percentage',
+          discountValue: 10,
+          minSpend: null,
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isPromotionApplicableToDeal(
+        larkM2S,
+        makePromo({
+          code: 'NEW1',
+          title: '10% Neukundenaktion',
+          terms: 'Nur für Erstbesteller bei Ihrer ersten Bestellung.',
+          discountType: 'percentage',
+          discountValue: 10,
+          minSpend: null,
+        }),
+      ),
+    ).toBe(false);
+
+    // Hidden deal must never compute a discounted effectivePrice or bestVoucher
+    const hiddenResolved = resolveVerifiedOffer({
+      deal: { ...larkM2S, hidden: true },
+      promotions: [makePromo({ code: 'HALLO', title: '10% auf alles', discountType: 'percentage', discountValue: 10, minSpend: null })],
+      baseUrl: 'https://dealradar.me',
+    });
+    expect(hiddenResolved.bestVoucher).toBeNull();
+    expect(hiddenResolved.effectivePrice).toBe(100);
+
+    // Stale or failed verification must not claim isLiveVerified: true
+    const failedVerify = resolveVerifiedOffer({
+      deal: baseDeal({ lastVerified: '2026-12-17T10:00:00Z', lastVerifyOutcome: 'fetch-error' }),
+      baseUrl: 'https://dealradar.me',
+      now: new Date('2026-12-17T12:00:00Z'),
+    });
+    expect(failedVerify.isLiveVerified).toBe(false);
+    expect(failedVerify.verifiedAt).toBeNull();
+
+    const oldVerify = resolveVerifiedOffer({
+      deal: baseDeal({ lastVerified: '2025-01-10T10:00:00Z', lastVerifyOutcome: 'ok-live' }),
+      baseUrl: 'https://dealradar.me',
+      now: new Date('2026-12-17T12:00:00Z'),
+    });
+    expect(oldVerify.isLiveVerified).toBe(false);
   });
 });

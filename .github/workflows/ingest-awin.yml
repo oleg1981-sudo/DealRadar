@@ -31,6 +31,9 @@ concurrency:
   group: awin-data-plane
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   ingest:
     if: github.repository_owner == 'oleg1981-sudo'
@@ -68,8 +71,9 @@ jobs:
           AWIN_PUBLISHER_ID: '2951525'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             node scripts/ingest-awin.cjs
           else
             node scripts/ingest-awin.cjs --upsert
@@ -81,8 +85,9 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             node scripts/flag-homepage-hidden.cjs
           else
             node scripts/flag-homepage-hidden.cjs --apply
@@ -95,8 +100,9 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             node scripts/snapshot-prices.cjs
           else
             node scripts/snapshot-prices.cjs --apply

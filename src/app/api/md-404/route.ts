@@ -5,7 +5,8 @@ export const runtime = 'nodejs';
 
 export async function GET(req: NextRequest) {
   const base = siteUrl();
-  const requested = (req.nextUrl.searchParams.get('path') || '/').slice(0, 200);
+  const rawPath = req.headers.get('x-dr-original-path') || req.nextUrl.searchParams.get('path') || '/';
+  const requested = rawPath.replace(/[\r\n`]/g, '').slice(0, 200) || '/';
   const md = [
     '# 404 Not Found',
     '',
@@ -26,7 +27,10 @@ export async function GET(req: NextRequest) {
     headers: {
       'Content-Type': 'text/markdown; charset=utf-8',
       Vary: 'Accept',
-      'Cache-Control': 'no-store',
+      'Cache-Control': 'private, no-store',
+      'CDN-Cache-Control': 'no-store',
+      'Netlify-CDN-Cache-Control': 'no-store',
+      'X-Robots-Tag': 'noindex, nofollow',
     },
   });
 }

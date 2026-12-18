@@ -83,9 +83,30 @@ function buildCoverageReport({ feedRows, dealRows, joinedProgrammes = [], ingest
     const sameMarket = (f['Primary Region'] || '').toUpperCase() === marketCountry;
     return f['Language'] === language || (extraLanguages.includes(f['Language']) && sameMarket);
   };
+  const summaryFeeds = ingestSummary
+    ? (ingestSummary.feeds !== undefined ? ingestSummary.feeds : ingestSummary.enhanced)
+    : undefined;
+  const enhancedPassFailed = !!ingestSummary && summaryFeeds === null;
+  const summaryByFeedId = new Map();
+  for (const f of summaryFeeds || []) {
+    summaryByFeedId.set(String(f.feed), f);
+  }
   const googleAdvertisers = new Set(
     active
-      .filter((f) => f['Datafeed Format'] === 'Google' && isLangOk(f) && !!f['URL'])
+      .filter((f) => {
+        if (f['Datafeed Format'] !== 'Google' || !isLangOk(f) || !f['URL']) return false;
+        if (!ingestSummary || enhancedPassFailed || !Array.isArray(summaryFeeds)) return true;
+        const s = summaryByFeedId.get(String(f['Feed ID']));
+        // Mirror ingest-awin.cjs: a Google feed that kept 0 market-currency rows falls back to legacy feeds
+        // whenever the advertiser also lists a consumable legacy feed.
+        if (s && !s.error && Number(s.kept) === 0) {
+          const hasFallbackLegacy = active.some(
+            (lf) => lf['Advertiser ID'] === f['Advertiser ID'] && lf['Datafeed Format'] !== 'Google' && isLangOk(lf),
+          );
+          if (hasFallbackLegacy) return false;
+        }
+        return true;
+      })
       .map((f) => f['Advertiser ID']),
   );
 
@@ -105,32 +126,18 @@ function buildCoverageReport({ feedRows, dealRows, joinedProgrammes = [], ingest
     }
   }
 
-  // Last-ingest evidence, keyed by Feed ID (stable across advertiser renames).
-  // A null feeds array means the whole feed-list pass failed/was skipped —
-  // that is a red of its own, NOT "no errors". (`enhanced` is the pre-07-19
-  // key name, accepted for one transition night.)
-  // NOTE: feeds:null means "pass failed" and must NOT fall through to the
-  // legacy `enhanced` key (?? would) — only an ABSENT feeds key does.
-  const summaryFeeds = ingestSummary
-    ? (ingestSummary.feeds !== undefined ? ingestSummary.feeds : ingestSummary.enhanced)
-    : undefined;
-  const enhancedPassFailed = !!ingestSummary && summaryFeeds === null;
-  const summaryByFeedId = new Map();
-  for (const f of summaryFeeds || []) {
-    summaryByFeedId.set(String(f.feed), f);
-  }
-
   const advertisers = [];
   for (const adv of byAdv.values()) {
     // Consumability mirrors the ingest's feed-list pass: Google feeds in the
     // market language via their listed URL; legacy feeds per-fid (no URL needed
-    // — the ingest builds its own) unless the advertiser also runs a Google
-    // feed (Google wins for dual-format advertisers).
+    // — the ingest builds its own) unless the advertiser also runs an active
+    // Google feed that yielded >0 market-currency rows.
     const consumed = adv.feeds.filter((f) => {
       const langOk = isLangOk(f);
-      return f['Datafeed Format'] === 'Google'
-        ? (langOk && !!f['URL'])
-        : (langOk && !googleAdvertisers.has(adv.id));
+      if (f['Datafeed Format'] === 'Google') {
+        return langOk && !!f['URL'] && googleAdvertisers.has(adv.id);
+      }
+      return langOk && !googleAdvertisers.has(adv.id);
     });
     const c = counts.get(adv.id) || { populated: 0, live: 0 };
     const entry = { id: adv.id, name: adv.name, populated: c.populated, live: c.live, feeds: adv.feeds.length };

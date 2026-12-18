@@ -8,6 +8,7 @@ export interface SetupSlot {
   query: string;
   brand?: string;
   shop?: string;
+  merchantId?: string;
 }
 
 export interface CuratedSetup {
@@ -25,6 +26,8 @@ export interface ResolvedSetupItem {
   effectivePrice: number | null;
   voucherCode: string | null;
   goUrl: string | null;
+  cacheTtlSeconds: number;
+  nextTransitionSeconds: number | null;
 }
 
 export const CURATED_SETUPS: CuratedSetup[] = [
@@ -35,9 +38,9 @@ export const CURATED_SETUPS: CuratedSetup[] = [
     audience: 'Self-Hoster & Home-Office-Teams',
     summary: 'Kombiniert geprüfte UGREEN NASync Hardware-Preise mit passenden Erweiterungen und autorisierten AWIN-Codes.',
     slots: [
-      { role: 'NAS-Basissystem', query: 'NASync', shop: 'UGREEN' },
-      { role: 'Alternative Kompakt-NAS', query: 'UGREEN DXP', brand: 'UGREEN' },
-      { role: 'Netzwerk- & USB-C-Docking', query: 'UGREEN Revodok', brand: 'UGREEN' },
+      { role: 'NAS-Basissystem', query: 'NASync', merchantId: '128039' },
+      { role: 'Alternative Kompakt-NAS', query: 'UGREEN DXP', merchantId: '128039' },
+      { role: 'Netzwerk- & USB-C-Docking', query: 'Revodok', merchantId: '128039' },
     ],
   },
   {
@@ -87,6 +90,7 @@ export async function resolveSetupItems(
         q: slot.query,
         brand: slot.brand,
         shop: slot.shop,
+        merchantId: slot.merchantId,
         limit: 8,
         minPrice: 20,
         sort: 'discount',
@@ -94,7 +98,15 @@ export async function resolveSetupItems(
 
       const deal = pool[0] ?? null;
       if (!deal) {
-        return { role: slot.role, deal: null, effectivePrice: null, voucherCode: null, goUrl: null };
+        return {
+          role: slot.role,
+          deal: null,
+          effectivePrice: null,
+          voucherCode: null,
+          goUrl: null,
+          cacheTtlSeconds: 1800,
+          nextTransitionSeconds: null,
+        };
       }
       const promos = deal.merchantId ? await getPromotionsForMerchant(deal.merchantId).catch(() => []) : [];
       const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl });
@@ -104,6 +116,8 @@ export async function resolveSetupItems(
         effectivePrice: offer.effectivePrice,
         voucherCode: offer.bestVoucher?.code ?? null,
         goUrl: offer.goUrl(channel),
+        cacheTtlSeconds: offer.cacheTtlSeconds,
+        nextTransitionSeconds: offer.nextTransitionSeconds,
       };
     }),
   );

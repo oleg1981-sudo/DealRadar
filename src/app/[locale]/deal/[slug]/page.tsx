@@ -46,7 +46,7 @@ import { HealthDisclaimer } from '@/components/legal/HealthDisclaimer';
 // default static behavior; an explicit revalidate refreshes prices/gallery/
 // hidden-state within the window — the verify job only moves them ~daily, so
 // ≤1h staleness is invisible. Background revalidation keeps them current.
-export const revalidate = 3600;
+export const revalidate = 900;
 
 export function generateStaticParams() {
   return [];
@@ -65,7 +65,11 @@ const BASE_URL = siteUrl();
 // the deal lookup across generateMetadata + render within one request.
 const getDealCached = unstable_cache((slug: string) => getDealBySlug(slug), ['deal-by-slug'], { revalidate: 3600 });
 const getDeal = cache((slug: string) => getDealCached(slug));
-const getHistory = unstable_cache((productId: string) => queryPriceHistory(productId), ['deal-price-history'], { revalidate: 3600 });
+const getHistory = unstable_cache(
+  (productId: string, currency?: string) => queryPriceHistory(productId, 90, currency),
+  ['deal-price-history'],
+  { revalidate: 900 },
+);
 const getRelatedPoolCached = unstable_cache(
   async (country: CountryCode, category: CategorySlug, brand: string) =>
     enrichDealCards(await getRelatedDealPool(country, category, brand || null, 9)),
@@ -148,10 +152,11 @@ export default async function DealDetailPage({ params }: Props) {
   const t = await getTranslations('deal');
   const tCat = await getTranslations('categories');
 
+  const advId = deal.merchantId || (deal.productId.match(/^awin:[A-Z]{2}:adv(\d+):/)?.[1] ?? null);
   const [history, relatedPool, promotions] = await Promise.all([
-    getHistory(deal.productId).catch(() => []),
+    getHistory(deal.productId, deal.currency).catch(() => []),
     getRelatedPoolCached(deal.country, deal.category, deal.brand ?? '').catch(() => []),
-    deal.merchantId ? getMerchantPromotionsCached(deal.merchantId).catch(() => []) : Promise.resolve([]),
+    advId ? getMerchantPromotionsCached(advId).catch(() => []) : Promise.resolve([]),
   ]);
   const offer = resolveVerifiedOffer({ deal, history, promotions, baseUrl: BASE_URL });
   const relatedDeals = relatedPool.filter((d) => d.productId !== deal.productId).slice(0, 8);
@@ -241,6 +246,7 @@ export default async function DealDetailPage({ params }: Props) {
     year: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+    timeZoneName: 'short',
   });
   const basisLabel =
     offer.referenceBasis === 'uvp'

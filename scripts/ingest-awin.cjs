@@ -30,7 +30,7 @@ const { normalizeEnhancedRow } = require('./lib/enhanced-feed.cjs');
 const { makeAttrCollector, FillRates } = require('./lib/feed-attrs.cjs');
 const { normalizeBrand } = require('./lib/brand-normalize.cjs');
 const { repairMojibake } = require('./lib/text-encoding.cjs');
-const { classifyCategory, advertiserCategory, nameOverrideCategory } = require('./lib/awin-category.cjs');
+const { classifyCategory, advertiserCategory, nameOverrideCategory, isGiftCardProduct } = require('./lib/awin-category.cjs');
 const { HIGH_EV_ALLOWLIST_CAPS, HIGH_EV_LEGACY_ALLOWLIST, matchAndUnlockAllowlistDeals } = require('./lib/promo-match.cjs');
 const { feedAgeDays } = require('./lib/coverage.cjs');
 
@@ -122,53 +122,58 @@ function isPrescriptionOnly(name, description) {
 // snapshot/IndexNow steps run. Overridable for tests and local runs.
 const UNCATEGORISED_MARKER = process.env.UNCATEGORISED_MARKER || '.uncategorised-merchants';
 
-const fallbackByAdvertiser = new Map(); // advertiser -> { count, samples: [] }
+const fallbackByAdvertiser = new Map(); // advertiser -> { count, buckets: Set, samples: [] }
 const mappedByAdvertiser = new Map();   // advertiser -> count of confidently mapped rows
 
 function noteMapped(advertiser) {
   const a = advertiser || '(unknown)';
   mappedByAdvertiser.set(a, (mappedByAdvertiser.get(a) || 0) + 1);
 }
-function noteFallback(advertiser, productName, categoryName) {
+function noteFallback(advertiser, productName, categoryName, bucketSlug = 'electronics') {
   const a = advertiser || '(unknown)';
-  const e = fallbackByAdvertiser.get(a) || { count: 0, samples: [] };
+  const e = fallbackByAdvertiser.get(a) || { count: 0, buckets: new Set(), samples: [] };
   e.count += 1;
-  if (e.samples.length < 3) e.samples.push(`${productName || '?'} [category_name="${categoryName || ''}"]`);
+  e.buckets.add(bucketSlug || 'electronics');
+  if (e.samples.length < 3) e.samples.push(`${productName || '?'} [category_name="${categoryName || ''}", fallback="${bucketSlug}"]`);
   fallbackByAdvertiser.set(a, e);
 }
 
-function classifyAndTrack(categoryName, merchantCategory, advertiserName, productName) {
-  const res = classifyCategory({ categoryName, merchantCategory, advertiserName, productName });
-  if (res.defaulted) noteFallback(advertiserName, productName, categoryName);
-  else noteMapped(advertiserName);
-  return res.slug;
+function recordRetainedCategoryStats(retainedRows) {
+  fallbackByAdvertiser.clear();
+  mappedByAdvertiser.clear();
+  for (const r of retainedRows || []) {
+    const isDef = Boolean(r?.feed_attrs && r.feed_attrs._category_defaulted === 'true');
+    if (isDef) {
+      const catHint = (r.feed_attrs && (r.feed_attrs.google_product_category || r.feed_attrs.category_name || r.feed_attrs.product_type)) || '';
+      noteFallback(r.shop_name, r.product_name, catHint, r.category);
+    } else {
+      noteMapped(r.shop_name);
+    }
+  }
 }
 
 /**
- * Report fall-throughs. Returns true when the run should be considered failed.
- *
- * Threshold is per ADVERTISER, not global: one odd product slipping through is
- * noise, but a merchant with most of its catalogue defaulted is exactly the
- * Zizzz/Profichemie signature — a new advertiser nobody wrote rules for.
+ * Report fall-throughs over the retained catalogue. Returns true when the run should be considered failed.
  */
 function reportUncategorised({ failRatio = 0.5, minRows = 3 } = {}) {
   if (fallbackByAdvertiser.size === 0) {
-    console.log('\nuncategorised: none — every row matched a category rule');
+    console.log('\nuncategorised: none — every retained row matched a category rule');
     return false;
   }
-  console.log('\nuncategorised (fell through to the `electronics` default):');
+  console.log('\nuncategorised (retained rows that fell through to a fallback category — kept hidden):');
   let failed = false;
   for (const [advertiser, e] of [...fallbackByAdvertiser.entries()].sort((a, b) => b[1].count - a[1].count)) {
     const mapped = mappedByAdvertiser.get(advertiser) || 0;
     const total = mapped + e.count;
     const ratio = total > 0 ? e.count / total : 1;
-    console.log(`  ${String(e.count).padStart(5)}/${total}  (${Math.round(ratio * 100)}%)  ${advertiser}`);
+    const buckets = [...e.buckets].join('/');
+    console.log(`  ${String(e.count).padStart(5)}/${total}  (${Math.round(ratio * 100)}%)  ${advertiser} [fallback=${buckets}]`);
     for (const s of e.samples) console.log(`         e.g. ${s}`);
     if (e.count >= minRows && ratio >= failRatio) {
       failed = true;
       console.log(
-        `::error::${advertiser}: ${e.count} of ${total} rows have no category rule and were defaulted to "electronics". ` +
-        'This is how a pyjama ended up under Elektronik. Add an ADVERTISER_CATEGORY or NAME_CATEGORY_OVERRIDES rule before these publish.',
+        `::error::${advertiser}: ${e.count} of ${total} retained rows have no category rule and were defaulted to "${buckets}". ` +
+        'Add an ADVERTISER_CATEGORY or NAME_CATEGORY_OVERRIDES rule before these can publish.',
       );
     }
   }
@@ -176,8 +181,14 @@ function reportUncategorised({ failRatio = 0.5, minRows = 3 } = {}) {
 }
 
 // ── expired MHD + per-merchant caps/slices (shared by feed-list & cid paths) ──
-const MHD_FULL_RE = /\bmhd[:\- /.\s]*(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b/ig;
-const MHD_MONTH_RE = /\bmhd[:\- /.\s]*(\d{1,2})[- /.\s]+(20\d{2})\b/ig;
+const MHD_ISO_RE = /\b(?:mhd|mindesthaltbarkeitsdatum)(?:[:\- /.\s]+(?:bis|ende))?[:\- /.\s]+(20\d{2})-(\d{1,2})(?:-(\d{1,2}))?\b/ig;
+const MHD_FULL_RE = /\b(?:mhd|mindesthaltbarkeitsdatum)(?:[:\- /.\s]+(?:bis|ende))?[:\- /.\s]*(\d{1,2})[./-\s](\d{1,2})[./-\s]((?:20)?\d{2})\b/ig;
+const MHD_MONTH_RE = /\b(?:mhd|mindesthaltbarkeitsdatum)(?:[:\- /.\s]+(?:bis|ende))?[:\- /.\s]*(\d{1,2})[- /.\s]+((?:20)?\d{2})\b/ig;
+
+function normalizeTwoDigitYear(rawYear) {
+  const y = parseInt(rawYear, 10);
+  return rawYear.length === 2 ? 2000 + y : y;
+}
 
 function isExpiredMhd(productName, now = new Date()) {
   const text = String(productName || '');
@@ -187,12 +198,30 @@ function isExpiredMhd(productName, now = new Date()) {
   const curMonth = nowDate.getUTCMonth() + 1;
   const curDay = nowDate.getUTCDate();
 
+  MHD_ISO_RE.lastIndex = 0;
+  let mi;
+  while ((mi = MHD_ISO_RE.exec(text)) !== null) {
+    const year = parseInt(mi[1], 10);
+    const month = parseInt(mi[2], 10);
+    const day = mi[3] ? parseInt(mi[3], 10) : null;
+    if (month >= 1 && month <= 12) {
+      if (day != null && day >= 1 && day <= 31) {
+        if (year < curYear || (year === curYear && month < curMonth) || (year === curYear && month === curMonth && day < curDay)) {
+          return true;
+        }
+      } else if (year < curYear || (year === curYear && month < curMonth)) {
+        return true;
+      }
+    }
+  }
+
+  const afterIso = text.replace(MHD_ISO_RE, '');
   MHD_FULL_RE.lastIndex = 0;
   let mf;
-  while ((mf = MHD_FULL_RE.exec(text)) !== null) {
+  while ((mf = MHD_FULL_RE.exec(afterIso)) !== null) {
     const day = parseInt(mf[1], 10);
     const month = parseInt(mf[2], 10);
-    const year = parseInt(mf[3], 10);
+    const year = normalizeTwoDigitYear(mf[3]);
     if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
       if (
         year < curYear ||
@@ -204,12 +233,12 @@ function isExpiredMhd(productName, now = new Date()) {
     }
   }
 
-  const stripped = text.replace(MHD_FULL_RE, '');
+  const stripped = afterIso.replace(MHD_FULL_RE, '');
   MHD_MONTH_RE.lastIndex = 0;
   let m;
   while ((m = MHD_MONTH_RE.exec(stripped)) !== null) {
     const month = parseInt(m[1], 10);
-    const year = parseInt(m[2], 10);
+    const year = normalizeTwoDigitYear(m[2]);
     if (month >= 1 && month <= 12) {
       if (year < curYear || (year === curYear && month < curMonth)) return true;
     }
@@ -233,10 +262,14 @@ function canonicalEnhancedGroupKey(r) {
   return null;
 }
 
+function isRowCategoryDefaulted(r) {
+  return Boolean(r && r.feed_attrs && r.feed_attrs._category_defaulted === 'true');
+}
+
 function capSub25Rows(rows, cap = SUB25_MERCHANT_CAP, { zeroDiscountCap = ENHANCED_MERCHANT_ZERO_CAP, existing = null } = {}) {
   const isExistingProtected = (r) => {
     const e = existing && typeof existing.get === 'function' ? existing.get(r.product_id) : null;
-    return Boolean(e && (!e.hidden || Number(e.discount_percent) > 0 || e.first_published_at));
+    return Boolean(e && !e.hidden);
   };
   const isDiscountedOrProtected = (r) => Number(r.discount_percent) > 0 || isExistingProtected(r);
   const byAdv = new Map();
@@ -295,6 +328,7 @@ function capSub25Rows(rows, cap = SUB25_MERCHANT_CAP, { zeroDiscountCap = ENHANC
       else zero.push(r);
     }
     zero.sort((a, b) =>
+      ((!isRowCategoryDefaulted(b) ? 1 : 0) - (!isRowCategoryDefaulted(a) ? 1 : 0)) ||
       ((Number(b.sale_price) >= 25 ? 1 : 0) - (Number(a.sale_price) >= 25 ? 1 : 0)) ||
       (Number(b.sale_price) - Number(a.sale_price)) ||
       String(a.product_id).localeCompare(String(b.product_id)));
@@ -367,6 +401,7 @@ function applyMerchantCapsAndSlices(rows, { legacyFeedCap = 0 } = {}) {
 
 function shouldHideNewDeal(deal, staleFeedAdvIds = new Set()) {
   if (!deal) return false;
+  if (isRowCategoryDefaulted(deal)) return true;
   if (Number(deal.discount_percent) <= 0) return true;
   const staleSet = staleFeedAdvIds instanceof Set
     ? staleFeedAdvIds
@@ -399,7 +434,7 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false, minZeroDisco
   if (g('in_stock').trim() !== '1') return null;            // only buyable items
   const productName = g('product_name').trim();
   if (isExpiredMhd(productName, now)) return null;           // drop expired MHD offers
-  if (/\b(?:geschenkkarte|geschenkgutschein|gutscheinkarte|gift\s*cards?)\b/i.test(productName)) return null;
+  if (isGiftCardProduct(productName)) return null;
   if (isPrescriptionOnly(productName, g('description'))) return null; // Rx not advertisable
   const currency = (g('currency') || 'EUR').trim().toUpperCase();
   if (!ALLOWED_CURRENCIES.has(currency)) return null;       // keep the market's currency only
@@ -435,9 +470,20 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false, minZeroDisco
   // product_short_description is the fallback when the feed's main column is empty.
   const description = feedDescription(g('description')) ?? feedDescription(g('product_short_description'));
 
+  const catRes = classifyCategory({
+    categoryName: g('category_name').trim(),
+    merchantCategory: g('merchant_category').trim(),
+    advertiserName: g('merchant_name').trim(),
+    productName,
+  });
+  const baseAttrs = collectAttrs ? collectAttrs(g) : null;
+  const feedAttrs = catRes.defaulted
+    ? { ...(baseAttrs || {}), _category_defaulted: 'true' }
+    : baseAttrs;
+
   return {
     product_id: `awin:${awId}`,
-    product_name: g('product_name').trim(),
+    product_name: productName,
     shop_name: g('merchant_name').trim(),
     shop_url: deepLink,                                      // monetised AWIN tracking link
     shop_logo_url: null,
@@ -446,9 +492,7 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false, minZeroDisco
     discount_percent: discountPercent,
     reference_price_basis: allowZero ? null : rawBasis,
     currency,
-    // mapCategory now takes the advertiser and product name too — only so it can
-    // ATTRIBUTE a fall-through when it happens. They do not affect the mapping.
-    category: classifyAndTrack(g('category_name').trim(), g('merchant_category').trim(), g('merchant_name').trim(), g('product_name').trim()),
+    category: catRes.slug,
     brand: normalizeBrand(g('brand_name').trim()) || null, // census-seeded alias → canonical (FR-4.3)
     image_url: g('aw_image_url').trim() || g('merchant_image_url').trim() || null, // productserve proxy first
     gallery: gallery.length ? gallery : null,
@@ -463,7 +507,7 @@ function normalizeRow(g, collectAttrs, { allowZeroDiscount = false, minZeroDisco
     merchant_sku: g('merchant_product_id').trim() || null,
     merchant_id: g('merchant_id').trim() || null,
     // [FR-2.1] every other non-empty feed column, generically collected.
-    feed_attrs: collectAttrs ? collectAttrs(g) : null,
+    feed_attrs: feedAttrs,
     country: COUNTRY,
     city: null,
     is_sponsored: true,
@@ -636,9 +680,13 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
     feedDescription,
     advertiserCategory,
     isPrescriptionOnly,
-    onMappedCategory: (advName) => noteMapped(advName),
     fallbackCategory: (title, googleCatPath, productType, advName) =>
-      classifyAndTrack(googleCatPath || '', productType || '', advName || '', title || ''),
+      classifyCategory({
+        categoryName: googleCatPath || '',
+        merchantCategory: productType || '',
+        advertiserName: advName || '',
+        productName: title || '',
+      }),
     onUnmappedCategory: (p) => unmapped.set(p, (unmapped.get(p) || 0) + 1),
   };
 
@@ -717,28 +765,47 @@ async function runFeedListFeeds(counters, { feedUrl = FEED_URL, fetchTextFn = fe
   const staleFeeds = extractStaleFeeds(selected, now, STALE_FEED_DAYS);
   const staleFeedAdvIds = new Set(staleFeeds.map((s) => s.advertiserId));
 
-  // Apply per-merchant caps ONCE across all feeds of the same advertiser so dual-feed merchants never double caps.
-  const takenByFeed = new Map();
-  const cappedEnhanced = capSub25Rows(allEnhancedCandidates.map((c) => c.row), SUB25_MERCHANT_CAP, { existing });
-  const keptEnhancedIds = new Set(cappedEnhanced.map((r) => r.product_id));
-  for (const c of allEnhancedCandidates) {
-    if (!keptEnhancedIds.has(c.row.product_id)) continue;
-    keptEnhancedIds.delete(c.row.product_id);
-    enhancedRows.push(c.row);
-    takenByFeed.set(c.feedId, (takenByFeed.get(c.feedId) || 0) + 1);
-    counters.byCategory.set(c.row.category, (counters.byCategory.get(c.row.category) || 0) + 1);
-    counters.byMerchant.set(c.row.shop_name, (counters.byMerchant.get(c.row.shop_name) || 0) + 1);
+  function dedupeWinningCandidates(candidates) {
+    const bestByPid = new Map();
+    for (const c of candidates) {
+      const pid = c.row.product_id;
+      const prev = bestByPid.get(pid);
+      if (
+        !prev ||
+        Number(c.row.discount_percent || 0) > Number(prev.row.discount_percent || 0) ||
+        (Number(c.row.discount_percent || 0) === Number(prev.row.discount_percent || 0) &&
+          Number(c.row.sale_price || 0) > Number(prev.row.sale_price || 0))
+      ) {
+        bestByPid.set(pid, c);
+      }
+    }
+    return [...bestByPid.values()];
   }
 
-  const cappedLegacy = applyMerchantCapsAndSlices(allLegacyCandidates.map((c) => c.row), { legacyFeedCap: LEGACY_FEED_CAP });
-  const keptLegacyIds = new Set(cappedLegacy.map((r) => r.product_id));
-  for (const c of allLegacyCandidates) {
-    if (!keptLegacyIds.has(c.row.product_id)) continue;
-    keptLegacyIds.delete(c.row.product_id);
-    rows.push(c.row);
-    takenByFeed.set(c.feedId, (takenByFeed.get(c.feedId) || 0) + 1);
-    counters.byCategory.set(c.row.category, (counters.byCategory.get(c.row.category) || 0) + 1);
-    counters.byMerchant.set(c.row.shop_name, (counters.byMerchant.get(c.row.shop_name) || 0) + 1);
+  // Apply per-merchant caps ONCE across all feeds of the same advertiser while preserving the winning feed candidate.
+  const takenByFeed = new Map();
+  const bestEnhanced = dedupeWinningCandidates(allEnhancedCandidates);
+  const enhancedCandidateByPid = new Map(bestEnhanced.map((c) => [c.row.product_id, c]));
+  const cappedEnhanced = capSub25Rows(bestEnhanced.map((c) => c.row), SUB25_MERCHANT_CAP, { existing });
+  for (const r of cappedEnhanced) {
+    const win = enhancedCandidateByPid.get(r.product_id);
+    if (!win) continue;
+    enhancedRows.push(win.row);
+    takenByFeed.set(win.feedId, (takenByFeed.get(win.feedId) || 0) + 1);
+    counters.byCategory.set(win.row.category, (counters.byCategory.get(win.row.category) || 0) + 1);
+    counters.byMerchant.set(win.row.shop_name, (counters.byMerchant.get(win.row.shop_name) || 0) + 1);
+  }
+
+  const bestLegacy = dedupeWinningCandidates(allLegacyCandidates);
+  const legacyCandidateByPid = new Map(bestLegacy.map((c) => [c.row.product_id, c]));
+  const cappedLegacy = applyMerchantCapsAndSlices(bestLegacy.map((c) => c.row), { legacyFeedCap: LEGACY_FEED_CAP });
+  for (const r of cappedLegacy) {
+    const win = legacyCandidateByPid.get(r.product_id);
+    if (!win) continue;
+    rows.push(win.row);
+    takenByFeed.set(win.feedId, (takenByFeed.get(win.feedId) || 0) + 1);
+    counters.byCategory.set(win.row.category, (counters.byCategory.get(win.row.category) || 0) + 1);
+    counters.byMerchant.set(win.row.shop_name, (counters.byMerchant.get(win.row.shop_name) || 0) + 1);
   }
 
   for (const pf of perFeed) {
@@ -825,7 +892,7 @@ async function fetchExistingPrices({ supaUrl = SUPABASE_URL, key = KEY, fetchFn 
   const out = new Map();
   const headers = (extra) => ({ apikey: key, Authorization: `Bearer ${key}`, ...extra });
   for (let from = 0; ; from += 1000) {
-    const res = await fetchFn(`${supaUrl}/rest/v1/deals?source=eq.awin&select=product_id,product_name,shop_name,category,sale_price,original_price,discount_percent,reference_price_basis,last_verified,gallery,hidden,first_published_at&order=product_id.asc`,
+    const res = await fetchFn(`${supaUrl}/rest/v1/deals?source=eq.awin&select=product_id,product_name,shop_name,category,sale_price,original_price,discount_percent,reference_price_basis,last_verified,last_verify_outcome,gallery,hidden,first_published_at&order=product_id.asc`,
       { headers: headers({ Range: `${from}-${from + 999}` }) });
     if (!res.ok) throw new Error(`read existing failed: HTTP ${res.status} ${await res.text()}`);
     const rows = await res.json();
@@ -839,6 +906,7 @@ async function fetchExistingPrices({ supaUrl = SUPABASE_URL, key = KEY, fetchFn 
         discount_percent: Number(r.discount_percent),
         reference_price_basis: r.reference_price_basis || null,
         last_verified: r.last_verified || null,
+        last_verify_outcome: r.last_verify_outcome || null,
         gallery: Array.isArray(r.gallery) ? r.gallery : null,
         hidden: r.hidden === undefined ? Number(r.discount_percent) <= 0 : Boolean(r.hidden),
         first_published_at: r.first_published_at || null,
@@ -958,15 +1026,17 @@ async function main() {
     }
   }
   const enhancedRows = feedListPass ? feedListPass.enhancedRows : [];
+  const retainedAll = [...new Map(
+    [...legacyRows, ...(feedListPass ? feedListPass.rows : []), ...enhancedRows]
+      .map((r) => [r.product_id, r]),
+  ).values()];
+  recordRetainedCategoryStats(retainedAll);
 
   // Upsert in batches AFTER parsing (the parser callback is synchronous).
   if (DO_UPSERT) {
     // Dedupe by product_id: advertisers sometimes list the SAME feed twice
     // (Lyra Pet: 102589+104303) — duplicate keys in one PostgREST payload 400.
-    const all = [...new Map(
-      [...legacyRows, ...(feedListPass ? feedListPass.rows : []), ...enhancedRows]
-        .map((r) => [r.product_id, r]),
-    ).values()];
+    const all = retainedAll;
     const upsertedIds = new Set(all.map((r) => r.product_id));
     // Preserve verified prices for products we already have; the feed price is
     // only used for brand-new products (until the verifier first checks them).
@@ -976,12 +1046,14 @@ async function main() {
       const e = existing.get(d.product_id);
       if (!e) continue;
       const verifiedMs = e.last_verified ? Date.parse(e.last_verified) : NaN;
-      const freshVerified = Number.isFinite(verifiedMs) && verifiedMs >= (runNow.getTime() - PRICE_FREEZE_TTL_MS);
+      const outcomeValid = e.last_verify_outcome === 'ok-live' || e.last_verify_outcome === 'no-discount';
+      const freshVerified =
+        outcomeValid && Number.isFinite(verifiedMs) && verifiedMs >= (runNow.getTime() - PRICE_FREEZE_TTL_MS);
       if (freshVerified && Number.isFinite(e.sale_price)) {
         d.sale_price = e.sale_price;
         d.original_price = e.original_price;
         d.discount_percent = e.discount_percent;
-        if (e.reference_price_basis) d.reference_price_basis = e.reference_price_basis;
+        d.reference_price_basis = e.reference_price_basis ?? null;
         preserved++;
       } else if (Number(d.discount_percent) <= 0 && Number(e.discount_percent) > 0) {
         staleDiscountDemoteIds.add(d.product_id);
@@ -996,13 +1068,15 @@ async function main() {
     // discount land HIDDEN — populated, price-tracked, verifier-visited, but
     // not published until the live-shop verifier finds a genuine compare-at
     // discount (it un-hides + sets prices itself). Existing rows whose
-    // verifier-only discount expired (>72h unverified) also re-hide cleanly.
+    // verifier-only discount expired (>72h unverified) or whose category is
+    // still defaulted also stay/re-hide cleanly.
     // Separate flushes: PostgREST needs uniform keys per request.
     const updates = [];
     const hiddenNew = [];
     const staleAdvIds = feedListPass?.staleFeedAdvIds ?? new Set();
     for (const d of all) {
       if (
+        isRowCategoryDefaulted(d) ||
         (!existing.has(d.product_id) && shouldHideNewDeal(d, staleAdvIds)) ||
         staleDiscountDemoteIds.has(d.product_id)
       ) {

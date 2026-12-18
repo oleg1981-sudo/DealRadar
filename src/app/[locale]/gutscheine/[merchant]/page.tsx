@@ -1,8 +1,9 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
+import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getAllActiveAndRevokedPromotions, type MerchantPromotion } from '@/lib/db/promotions.repo';
-import { queryDeals } from '@/lib/db/deals.repo';
+import { distinctShops, queryDeals } from '@/lib/db/deals.repo';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { VoucherBox } from '@/components/deals/VoucherBox';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
@@ -43,14 +44,19 @@ function splitMerchantPromos(matched: MerchantPromotion[], nowMs: number) {
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  const t = await getTranslations({ locale: params.locale, namespace: 'vouchersHub' });
-  const allPromos = await getAllActiveAndRevokedPromotions();
+  const [t, allPromos, shops] = await Promise.all([
+    getTranslations({ locale: params.locale, namespace: 'vouchersHub' }),
+    getAllActiveAndRevokedPromotions(),
+    distinctShops('DE').catch(() => [] as string[]),
+  ]);
   const matched = matchMerchantPromos(allPromos, params.merchant);
+  const matchedShopName = shops.find((s) => slugify(s) === params.merchant) ?? null;
+  if (matched.length === 0 && !matchedShopName) return {};
   const { active, revoked } = splitMerchantPromos(matched, Date.now());
   const shouldIndex = active.length > 0 || revoked.length > 0;
 
   const namedPromo = matched.find((p) => p.advertiserName);
-  const merchantLabel = namedPromo?.advertiserName || params.merchant.replace(/-/g, ' ');
+  const merchantLabel = namedPromo?.advertiserName || matchedShopName || params.merchant.replace(/-/g, ' ');
   return {
     title: t('merchantMetaTitle', { merchant: merchantLabel }),
     description: t('merchantMetaDescription', { merchant: merchantLabel }),
@@ -61,20 +67,25 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function MerchantVoucherHubPage({ params }: Props) {
   setRequestLocale(params.locale);
-  const t = await getTranslations({ locale: params.locale, namespace: 'vouchersHub' });
+  const [t, allPromos, shops] = await Promise.all([
+    getTranslations({ locale: params.locale, namespace: 'vouchersHub' }),
+    getAllActiveAndRevokedPromotions(),
+    distinctShops('DE').catch(() => [] as string[]),
+  ]);
   const base = siteUrl();
-  const allPromos = await getAllActiveAndRevokedPromotions();
   const matched = matchMerchantPromos(allPromos, params.merchant);
+  const matchedShopName = shops.find((s) => slugify(s) === params.merchant) ?? null;
   const namedPromo = matched.find((p) => p.advertiserName);
-  const merchantName = namedPromo?.advertiserName || params.merchant.replace(/-/g, ' ');
-  const advertiserId = matched[0]?.advertiserId;
+  const advertiserId = matched[0]?.advertiserId || (/^\d+$/.test(params.merchant) ? params.merchant : undefined);
 
-  const { active: activePromos, revoked: revokedPromos } = splitMerchantPromos(matched, Date.now());
+  if (matched.length === 0 && !matchedShopName && !advertiserId) {
+    notFound();
+  }
 
   const deals = await queryDeals({
     country: 'DE',
-    shop: namedPromo?.advertiserName || undefined,
-    q: namedPromo?.advertiserName ? undefined : params.merchant.split('-')[0],
+    merchantId: advertiserId,
+    shop: !advertiserId ? (namedPromo?.advertiserName || matchedShopName || undefined) : undefined,
     limit: 24,
     sort: 'discount',
   }).catch(() => []);
@@ -82,6 +93,14 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
   const scopedDeals = advertiserId
     ? deals.filter((d) => !d.merchantId || d.merchantId === advertiserId)
     : deals;
+
+  if (matched.length === 0 && scopedDeals.length === 0) {
+    notFound();
+  }
+
+  const merchantName =
+    namedPromo?.advertiserName || matchedShopName || scopedDeals[0]?.shopName || params.merchant.replace(/-/g, ' ');
+  const { active: activePromos, revoked: revokedPromos } = splitMerchantPromos(matched, Date.now());
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-10">
@@ -145,7 +164,7 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                 />
               );
             }
-            const fallbackDeal = scopedDeals[0] ?? null;
+            const fallbackDeal = !promo.code ? (scopedDeals[0] ?? null) : null;
             const fallbackGoHref = fallbackDeal
               ? `${base}/go/${encodeURIComponent(fallbackDeal.slug ?? fallbackDeal.productId)}?c=voucher`
               : null;
@@ -174,7 +193,7 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                       data-analytics-item={gaItemAttr(fallbackDeal)}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-amber-800"
                     >
-                      {promo.code ? t('voucherCopyAndGo') : t('viewDeal')}
+                      {t('viewDeal')}
                     </a>
                   </div>
                 )}

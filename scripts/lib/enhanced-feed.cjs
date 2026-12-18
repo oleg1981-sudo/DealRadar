@@ -20,6 +20,7 @@
 'use strict';
 
 const { normalizeBrand } = require('./brand-normalize.cjs');
+const { isGiftCardProduct } = require('./awin-category.cjs');
 
 const PRICE_RE = /^(\d+(?:[.,]\d+)?) ?([A-Z]{3})$/;
 
@@ -113,7 +114,7 @@ function normalizeEnhancedRow(g, ctx) {
 
   // Drop prescription-only medicines (HWG) and store gift cards (non-product, 0% commission).
   if (ctx.isPrescriptionOnly && ctx.isPrescriptionOnly(g('title'), g('description'))) return null;
-  if (/\b(?:geschenkkarte|geschenkgutschein|gutscheinkarte|gift\s*cards?)\b/i.test(g('title'))) return null;
+  if (isGiftCardProduct(g('title'))) return null;
 
   const price = parseEnhancedPrice(g('price'));
   if (!price || !ctx.allowedCurrencies.has(price.currency)) return null;
@@ -133,20 +134,31 @@ function normalizeEnhancedRow(g, ctx) {
     ctx.onUnmappedCategory(g('google_product_category').trim());
   }
   let category;
+  let categoryDefaulted = false;
   if (advCat || googleCat) {
     category = advCat ?? googleCat;
     if (ctx.onMappedCategory) ctx.onMappedCategory(g('advertiser_name'));
   } else {
-    category = ctx.fallbackCategory(
+    const fb = ctx.fallbackCategory(
       g('title'),
       g('google_product_category'),
       g('product_type'),
       g('advertiser_name'),
     );
+    if (fb && typeof fb === 'object') {
+      category = fb.slug;
+      categoryDefaulted = Boolean(fb.defaulted);
+    } else {
+      category = fb;
+    }
   }
 
   const gallery = [...new Set([g('image_link').trim(), ...parseAdditionalImages(g('additional_image_link'))]
     .filter((u) => /^https?:\/\//.test(u)))];
+  const baseAttrs = ctx.collectAttrs ? ctx.collectAttrs(g) : null;
+  const feedAttrs = categoryDefaulted
+    ? { ...(baseAttrs || {}), _category_defaulted: 'true' }
+    : baseAttrs;
 
   return {
     product_id: `awin:${ctx.country}:adv${advertiserId}:${id}`,
@@ -173,7 +185,7 @@ function normalizeEnhancedRow(g, ctx) {
     // [FR-2.1] every other non-empty feed column (generic collector bound to
     // the feed's real header list by the caller); key always present so bulk
     // upsert signatures stay homogeneous.
-    feed_attrs: ctx.collectAttrs ? ctx.collectAttrs(g) : null,
+    feed_attrs: feedAttrs,
     country: ctx.country,
     city: null,
     is_sponsored: true,

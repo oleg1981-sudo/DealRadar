@@ -73,6 +73,7 @@ function fromRow(r: Record<string, unknown>): NormalizedDeal {
     historicalLowPrice: r.historical_low_price == null ? null : Number(r.historical_low_price),
     merchantId: (r.merchant_id as string) ?? null, affiliateSubid: (r.affiliate_subid as string) ?? null,
     lastVerified: (r.last_verified as string) ?? null,
+    lastVerifyOutcome: (r.last_verify_outcome as string) ?? null,
     referencePriceBasis: (r.reference_price_basis as NormalizedDeal['referencePriceBasis']) ?? null,
     hidden: Boolean(r.hidden),
   };
@@ -93,6 +94,8 @@ export interface DealFilters extends DealQuery {
   brand?: string;
   /** Exact shop_name — the store filter. */
   shop?: string;
+  /** Exact merchant_id (AWIN advertiser ID). */
+  merchantId?: string;
   minPrice?: number;
   maxPrice?: number;
   sort?: 'discount' | 'price-asc' | 'price-desc' | 'newest' | 'random';
@@ -147,6 +150,7 @@ function applyDealFilters(q: any, filters: DealFilters): any {
   // Exact match on the stored name, so no sanitising is needed the way the
   // interpolated city/token filters require — .eq() is parameterised.
   if (filters.shop) q = q.eq('shop_name', filters.shop);
+  if (filters.merchantId) q = q.eq('merchant_id', filters.merchantId);
   // Token-AND match: each term must appear in the product name or brand, so
   // menu terms like "OLED TVs" match "LG 4K OLED TV 55\"". Tokens are stripped
   // to letters/digits only by queryTokens (no PostgREST specials, no LIKE
@@ -427,6 +431,29 @@ export async function getDealBySlug(slug: string, country?: CountryCode): Promis
     // genuinely absent row (data == null, no error) is a real, cacheable 404.
     console.error(`[deals.repo] getDealBySlug failed for ${slug}:`, error.message);
     throw new Error(`getDealBySlug(${slug}): ${error.message}`);
+  }
+  if (!data) return null;
+  const deal = fromRow(data);
+  return isActiveCountry(deal.country) ? deal : null;
+}
+
+export async function getDealByProductId(productId: string): Promise<NormalizedDeal | null> {
+  if (!productId) return null;
+  if (!supabaseConfigured()) {
+    const targetCountry = ACTIVE_COUNTRIES[0];
+    if (!targetCountry) return null;
+    const deals = await fetchDealsAcrossProviders({ country: targetCountry, limit: 500 });
+    return deals.find((d) => d.productId === productId) || null;
+  }
+  const { data, error } = await supabase()
+    .from(TABLE)
+    .select('*')
+    .eq('product_id', productId)
+    .in('country', ACTIVE_COUNTRIES)
+    .maybeSingle();
+  if (error) {
+    console.error(`[deals.repo] getDealByProductId failed for ${productId}:`, error.message);
+    throw new Error(`getDealByProductId(${productId}): ${error.message}`);
   }
   if (!data) return null;
   const deal = fromRow(data);

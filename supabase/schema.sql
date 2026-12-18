@@ -251,7 +251,11 @@ returns trigger language plpgsql
 set search_path = public
 as $$
 begin
-  if (TG_OP = 'INSERT') or (OLD.sale_price is distinct from NEW.sale_price) then
+  if (TG_OP = 'INSERT')
+     or (OLD.sale_price is distinct from NEW.sale_price)
+     or (OLD.original_price is distinct from NEW.original_price)
+     or (OLD.currency is distinct from NEW.currency)
+  then
     insert into public.price_history (product_id, day, sale_price, original_price, currency, recorded_at)
     values (NEW.product_id, CURRENT_DATE, NEW.sale_price, NEW.original_price, NEW.currency, now())
     on conflict (product_id, day) do update set
@@ -266,7 +270,7 @@ $$;
 
 drop trigger if exists trigger_record_price_history on public.deals;
 create trigger trigger_record_price_history
-  after insert or update of sale_price on public.deals
+  after insert or update of sale_price, original_price, currency on public.deals
   for each row execute function public.record_price_history();
 
 -- RPC function to batch calculate and update 90-day historical low prices,
@@ -276,17 +280,19 @@ returns void language sql
 set search_path = public
 as $$
   with lows as (
-    select product_id, min(sale_price) as min_price
+    select product_id, currency, min(sale_price) as min_price
     from public.price_history
     where day >= (current_date - interval '90 days')::date
-    group by product_id
+    group by product_id, currency
   )
   update public.deals d
   set historical_low_price = l.min_price
   from (
     select d0.product_id, lows.min_price
     from public.deals d0
-    left join lows on lows.product_id = d0.product_id
+    left join lows
+      on lows.product_id = d0.product_id
+     and lows.currency = d0.currency
     where d0.historical_low_price is distinct from lows.min_price
   ) l
   where d.product_id = l.product_id
@@ -387,6 +393,7 @@ declare deleted integer;
 begin
   delete from public.price_alerts
    where created_at < now() - make_interval(days => retention_days)
+      or (confirmed = false and created_at < now() - interval '14 days')
       or (notified = true and notified_at < now() - make_interval(days => notified_days));
   get diagnostics deleted = row_count;
   return deleted;
@@ -468,7 +475,8 @@ returns trigger language plpgsql
 set search_path = public
 as $$
 declare
-  active_count int;
+  confirmed_count int;
+  pending_count int;
 begin
   -- If this is an update or the user is just re-subscribing/updating their existing
   -- alert for this product, let it pass (upsert logic).
@@ -479,11 +487,13 @@ begin
     return NEW;
   end if;
 
-  select count(*) into active_count
+  select count(*) filter (where confirmed = true),
+         count(*) filter (where confirmed = false and created_at >= now() - interval '7 days')
+    into confirmed_count, pending_count
   from public.price_alerts
   where email = NEW.email and notified = false;
 
-  if active_count >= 50 then
+  if confirmed_count >= 50 or pending_count >= 10 then
     raise exception 'Limit of 50 active alerts exceeded' using errcode = 'P0001';
   end if;
   return NEW;
@@ -611,6 +621,12 @@ alter table public.price_alerts
 
 create index if not exists price_alerts_confirmed_pending_idx
   on public.price_alerts (product_id) where notified = false and confirmed = true;
+
+-- Reset any historical alert rows that were marked confirmed without a recorded DOI timestamp.
+update public.price_alerts
+   set confirmed = false
+ where confirmed = true
+   and confirmed_at is null;
 
 -- Operational anonymous click ledger (zero PII, IPs, or cookies).
 create table if not exists public.outbound_clicks (
@@ -774,7 +790,11 @@ as $$
            d.gallery,
            d.feed_attrs,
            d.historical_low_price,
-           coalesce(nullif(trim(d.ean_code), ''), regexp_replace(d.slug, '-awin-.*$', '')) as sku_key,
+           coalesce(
+             nullif(trim(d.ean_code), ''),
+             case when nullif(trim(d.merchant_sku), '') is not null then d.shop_name || ':' || trim(d.merchant_sku) end,
+             regexp_replace(d.slug, '-awin-.*$', '')
+           ) as sku_key,
            ap.commission_max_pct,
            ap.approval_rate,
            ap.epc_eur,
@@ -793,14 +813,21 @@ as $$
     left join lateral (
       select regexp_match(
         d.product_name || ' ' || coalesce(d.slug, ''),
-        '\ymhd[- /[:space:]:]*([0-9]{1,2})[- /.[:space:]]+([0-9]{1,2})[- /.[:space:]]+(20[0-9]{2})\y',
+        '\y(?:mhd|mindesthaltbarkeitsdatum)(?:[[:space:]:/-]+(?:bis|ende))?[[:space:]:/-]+(20[0-9]{2})-([0-9]{1,2})(?:-([0-9]{1,2}))?\y',
+        'i'
+      ) as mi
+    ) mhd_iso on true
+    left join lateral (
+      select regexp_match(
+        d.product_name || ' ' || coalesce(d.slug, ''),
+        '\y(?:mhd|mindesthaltbarkeitsdatum)(?:[[:space:]:/-]+(?:bis|ende))?[[:space:]:/-]*([0-9]{1,2})[- /.[:space:]]+([0-9]{1,2})[- /.[:space:]]+((?:20)?[0-9]{2})\y',
         'i'
       ) as mf
     ) mhd_full on true
     left join lateral (
       select regexp_match(
         d.product_name || ' ' || coalesce(d.slug, ''),
-        '\ymhd[- /[:space:]]*([0-9]{1,2})[- /.[:space:]]*(20[0-9]{2})\y',
+        '\y(?:mhd|mindesthaltbarkeitsdatum)(?:[[:space:]:/-]+(?:bis|ende))?[[:space:]:/-]*([0-9]{1,2})[- /.[:space:]]+((?:20)?[0-9]{2})\y',
         'i'
       ) as m
     ) mhd on true
@@ -808,21 +835,45 @@ as $$
       and d.country = any (p_countries)
       and d.slug is not null
       and d.image_url is not null
-      -- Exclude expired MHD (Mindesthaltbarkeitsdatum) listings safely (DD.MM.YYYY and MM/YYYY).
+      -- Exclude expired MHD (Mindesthaltbarkeitsdatum) listings safely (ISO, DD.MM.YY(YY) and MM/YY(YY)).
       and coalesce(
             case
+              when mhd_iso.mi is not null and mhd_iso.mi[2]::int between 1 and 12
+              then case
+                     when mhd_iso.mi[3] is not null and mhd_iso.mi[3]::int between 1 and 31
+                     then (
+                       make_date(mhd_iso.mi[1]::int, mhd_iso.mi[2]::int, 1)
+                       + (least(
+                            mhd_iso.mi[3]::int,
+                            extract(day from (make_date(mhd_iso.mi[1]::int, mhd_iso.mi[2]::int, 1) + interval '1 month - 1 day'))::int
+                          ) - 1)
+                     ) < current_date
+                     else make_date(mhd_iso.mi[1]::int, mhd_iso.mi[2]::int, 1) < date_trunc('month', current_date)::date
+                   end
               when mhd_full.mf is not null
                and mhd_full.mf[1]::int between 1 and 31
                and mhd_full.mf[2]::int between 1 and 12
               then (
-                make_date(mhd_full.mf[3]::int, mhd_full.mf[2]::int, 1)
+                make_date(
+                  case when length(mhd_full.mf[3]) = 2 then 2000 + mhd_full.mf[3]::int else mhd_full.mf[3]::int end,
+                  mhd_full.mf[2]::int,
+                  1
+                )
                 + (least(
                      mhd_full.mf[1]::int,
-                     extract(day from (make_date(mhd_full.mf[3]::int, mhd_full.mf[2]::int, 1) + interval '1 month - 1 day'))::int
+                     extract(day from (make_date(
+                       case when length(mhd_full.mf[3]) = 2 then 2000 + mhd_full.mf[3]::int else mhd_full.mf[3]::int end,
+                       mhd_full.mf[2]::int,
+                       1
+                     ) + interval '1 month - 1 day'))::int
                    ) - 1)
               ) < current_date
               when mhd.m is not null and mhd.m[1]::int between 1 and 12
-              then make_date(mhd.m[2]::int, mhd.m[1]::int, 1) < date_trunc('month', current_date)::date
+              then make_date(
+                     case when length(mhd.m[2]) = 2 then 2000 + mhd.m[2]::int else mhd.m[2]::int end,
+                     mhd.m[1]::int,
+                     1
+                   ) < date_trunc('month', current_date)::date
             end,
             false
           ) = false
@@ -879,7 +930,7 @@ as $$
   from ranked r
   where r.merchant_rn <= 150
     and (coalesce(r.epc_eur, 0.25) >= 0.15 or r.merchant_rn <= 25)
-  order by r.score desc, r.rn asc, r.slug asc
+  order by r.rn asc, r.score desc, r.slug asc
   limit greatest(p_limit, 0)
   offset greatest(p_offset, 0);
 $$;
@@ -966,10 +1017,19 @@ begin
       )
     order by d.last_updated asc, d.product_id asc
     limit v_limit
+    for update of d skip locked
   )
   delete from public.deals d
   using doomed
-  where d.product_id = doomed.product_id;
+  where d.product_id = doomed.product_id
+    and d.hidden = true
+    and d.first_published_at is null
+    and not exists (
+      select 1
+      from public.price_alerts pa
+      where pa.product_id = d.product_id
+        and pa.notified = false
+    );
 
   get diagnostics v_deleted = row_count;
   return v_deleted;

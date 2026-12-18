@@ -62,7 +62,9 @@ const TABLE_ROW_LIMITS = {
   transactions: DEFAULT_DB_ROW_LIMIT,
   price_alerts: DEFAULT_DB_ROW_LIMIT,
 };
-const AWIN_EGRESS_LIMIT_BYTES = 350 * 1024 * 1024; // 350 MB/run
+// Calibrated for combined cid + 124 per-fid Google/AWIN feeds across 112 joined DACH programmes
+// (previously 350 MB measured cid alone before per-fid feedBytes were summed).
+const AWIN_EGRESS_LIMIT_BYTES = (Number(process.env.AWIN_EGRESS_LIMIT_MB) || 600) * 1024 * 1024;
 const AWIN_METRIC_MAX_AGE_HOURS = 48; // ingest runs daily; beyond this, treat as "no recent data"
 const GH_ACTIONS_MINUTES_LIMIT = 2000; // per month
 const VERTEX_TOKEN_LIMIT = 20_000_000; // per month

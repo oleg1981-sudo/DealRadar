@@ -111,7 +111,7 @@ export async function GET(req: NextRequest) {
       const byGtin = await lookupDealsByGtin(gtin, market);
       deals = byGtin.filter((d) => !d.hidden);
     } else {
-      const candidateLimit = Math.min(80, limit * 4);
+      const candidateLimit = 80;
       const [discountPool, highTicketPool, kpis] = await Promise.all([
         queryDeals({
           country: market,
@@ -146,12 +146,17 @@ export async function GET(req: NextRequest) {
 
     slice = deals.slice(0, limit);
     const merchantIds = [...new Set(slice.map((d) => d.merchantId).filter((m): m is string => Boolean(m)))];
+    const currencyByProduct = new Map(slice.map((d) => [d.productId, d.currency]));
     const [promoEntries, batchHistory] = await Promise.all([
       Promise.all(
         merchantIds.map(async (mid) => [mid, await getPromotionsForMerchant(mid).catch(() => [])] as const),
       ),
       slice.length > 1 && typeof queryPriceHistoryBatch === 'function'
-        ? queryPriceHistoryBatch(slice.map((d) => d.productId)).catch(() => null)
+        ? queryPriceHistoryBatch(
+            slice.map((d) => d.productId),
+            90,
+            currencyByProduct,
+          ).catch(() => null)
         : Promise.resolve(null),
     ]);
     promoMap = new Map<string, MerchantPromotion[]>(promoEntries.map(([k, v]) => [k, [...v]]));
@@ -159,7 +164,9 @@ export async function GET(req: NextRequest) {
     if (batchHistory) {
       histories = slice.map((d) => batchHistory.get(d.productId) ?? []);
     } else {
-      histories = await Promise.all(slice.map((d) => queryPriceHistory(d.productId).catch(() => [])));
+      histories = await Promise.all(
+        slice.map((d) => queryPriceHistory(d.productId, 90, d.currency).catch(() => [])),
+      );
     }
   } catch (err) {
     console.error('[api/v1/offers] lookup failed:', err instanceof Error ? err.message : String(err));
@@ -174,10 +181,17 @@ export async function GET(req: NextRequest) {
 
   const base = siteUrl();
   let minTtl = 3600;
+  let minTransition: number | null = null;
   const offers = slice.map((deal, idx) => {
     const promos = deal.merchantId ? promoMap.get(deal.merchantId) ?? [] : [];
     const offer = resolveVerifiedOffer({ deal, history: histories[idx], promotions: promos, baseUrl: base });
     if (offer.cacheTtlSeconds < minTtl) minTtl = offer.cacheTtlSeconds;
+    if (
+      offer.nextTransitionSeconds !== null &&
+      (minTransition === null || offer.nextTransitionSeconds < minTransition)
+    ) {
+      minTransition = offer.nextTransitionSeconds;
+    }
     const canonical = dealCanonicalUrl(base, deal.slug ?? deal.productId, deal.country);
     return {
       product_id: deal.productId,
@@ -227,13 +241,13 @@ export async function GET(req: NextRequest) {
   const bodyStr = JSON.stringify(payload);
   const etag = `W/"${crypto.createHash('sha256').update(bodyStr).digest('hex').slice(0, 16)}"`;
   const ifNoneMatch = req.headers.get('if-none-match');
-  const maxAge = Math.max(1, Math.min(300, minTtl));
-  const swr = Math.min(maxAge, 300);
+  const maxAge = Math.max(1, Math.min(300, minTransition ?? minTtl));
+  const swr = minTransition !== null ? Math.max(0, Math.min(300, minTransition - maxAge)) : Math.min(maxAge, 300);
   const headers = {
     ...STANDARD_API_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     ETag: etag,
-    'Cache-Control': `public, s-maxage=${maxAge}, stale-while-revalidate=${swr}`,
+    'Cache-Control': `public, max-age=${maxAge}, s-maxage=${maxAge}, stale-while-revalidate=${swr}`,
   };
 
   if (ifNoneMatch === etag) {

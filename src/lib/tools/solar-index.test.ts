@@ -40,7 +40,34 @@ describe('solar €/kWh index', () => {
     expect(parseEnergyWh('Powerstation 1.280 Wh LiFePO4, erweiterbar auf bis zu 12 kWh')).toBe(1280);
     expect(parseEnergyWh('Balkonspeicher 2.048 Wh (bis zu 10,24 kWh erweiterbar)')).toBe(2048);
     expect(parseEnergyWh('Solar Speicher 5,12 kWh 48V')).toBe(5120);
+    expect(parseEnergyWh('Balkonkraftwerk Jahresertrag ca. 1250 kWh')).toBeNull();
     expect(parseEnergyWh('10m Solarkabel 6mm²')).toBeNull();
+  });
+
+  it('includes Balkonspeicher compounds and prioritizes explicit title Wh over conflicting expansion attributes', () => {
+    const rows = buildSolarIndexRows([
+      makeSolarDeal({
+        productId: 'bs-1',
+        slug: 'bs-1',
+        productName: 'Balkonspeicher 2.048 Wh',
+        description: '',
+        salePrice: 599,
+      }),
+      makeSolarDeal({
+        productId: 'ps-1',
+        slug: 'ps-1',
+        productName: 'Powerstation 1.280 Wh',
+        description: '',
+        feedAttrs: { MaxErweiterung: '12 kWh' },
+        salePrice: 640,
+      }),
+    ]);
+
+    expect(rows).toHaveLength(2);
+    const bs = rows.find((r) => r.deal.slug === 'bs-1');
+    const ps = rows.find((r) => r.deal.slug === 'ps-1');
+    expect(bs?.capacityWh).toBe(2048);
+    expect(ps?.capacityWh).toBe(1280);
   });
 
   it('ranks deals by effective €/kWh after applying valid merchant vouchers', () => {

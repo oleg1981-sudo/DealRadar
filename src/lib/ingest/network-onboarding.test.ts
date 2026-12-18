@@ -180,38 +180,66 @@ describe('AWIN invitation filtering, multi-network onboarding & alert broadcast 
       acceptInvitations({ token: 'fake-token', approvedIds: [], dryRun: false }),
     ).rejects.toThrow('AWIN Publisher Terms §3.7.4');
 
+    let failDetails = false;
     const postCalls: string[] = [];
     const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method === 'POST') {
         postCalls.push(url);
         return new Response(JSON.stringify({ accepted: true }), { status: 200 });
       }
+      if (url.includes('programmedetails')) {
+        if (failDetails) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            commissionRange: [{ min: 5, max: 8, type: 'percentage' }],
+            kpi: { averageOrderValue: 85, approvalPercentage: 88 },
+          }),
+          { status: 200 },
+        );
+      }
       return new Response(
         JSON.stringify({
           results: [
             { id: 117497, name: 'Blimburn Seeds DE', primaryRegion: { countryCode: 'DE' }, currencyCode: 'EUR' },
             { id: 14366, name: 'Sportspar DE', primaryRegion: { countryCode: 'DE' }, currencyCode: 'EUR' },
+            { id: 77777, name: 'Unknown Terms Inv' },
           ],
         }),
         { status: 200 },
       );
     });
 
-    // Dry-run executes zero POST calls
+    // Dry-run executes zero POST calls and rejects invitations missing region/currency
     const dryRes = await acceptInvitations({
       token: 'fake-token',
-      approvedIds: [117497, 14366, 999999],
+      approvedIds: [117497, 14366, 77777, 999999],
       dryRun: true,
       fetchImpl,
     });
     expect(dryRes).toMatchObject([
       { id: 117497, status: 'rejected', reason: 'blocked_programme' },
       { id: 14366, status: 'dry-run' },
+      { id: 77777, status: 'rejected', reason: 'economic_gate_failed' },
       { id: 999999, status: 'skipped', reason: 'not_in_invite_pending' },
     ]);
     expect(postCalls).toHaveLength(0);
 
-    // Live apply executes POST strictly for approved, brand-safe INVITE_PENDING IDs
+    // HTTP 503 on programmedetails fails closed (never defaults to DE/EUR consider)
+    failDetails = true;
+    const outageRes = await acceptInvitations({
+      token: 'fake-token',
+      approvedIds: [14366],
+      dryRun: true,
+      fetchImpl,
+    });
+    expect(outageRes).toMatchObject([
+      { id: 14366, status: 'rejected', reason: 'details_unavailable', httpStatus: 503 },
+    ]);
+    failDetails = false;
+
+    // Live apply executes POST strictly for approved, brand-safe INVITE_PENDING IDs with verified terms
     const liveRes = await acceptInvitations({
       token: 'fake-token',
       approvedIds: [117497, 14366, 999999],

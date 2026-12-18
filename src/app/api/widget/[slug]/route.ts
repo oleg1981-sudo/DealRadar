@@ -13,8 +13,23 @@ export async function GET(req: NextRequest, { params }: { params: { slug: string
 
   const base = siteUrl();
   const items = await resolveSetupItems(setup, base, 'widget');
+  let minTransition: number | null = null;
+  let minTtl = 1800;
+  for (const item of items) {
+    if (typeof item.cacheTtlSeconds === 'number' && item.cacheTtlSeconds < minTtl) {
+      minTtl = item.cacheTtlSeconds;
+    }
+    if (
+      item.nextTransitionSeconds != null &&
+      (minTransition === null || item.nextTransitionSeconds < minTransition)
+    ) {
+      minTransition = item.nextTransitionSeconds;
+    }
+  }
+  const ttl = Math.max(1, Math.min(1800, minTransition ?? minTtl));
+  const swr = minTransition !== null ? Math.max(0, Math.min(3600, minTransition - ttl)) : Math.min(ttl, 3600);
   const headers = {
-    'Cache-Control': 'public, s-maxage=1800, stale-while-revalidate=3600',
+    'Cache-Control': `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`,
     'X-Robots-Tag': 'noindex, nofollow',
   };
 

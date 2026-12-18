@@ -79,7 +79,7 @@
     "breadcrumbHome": "Hjem",
     "ninetyDayLow": "Laveste pris på 90 dager på DealRadar.",
     "notLowestNote": "Laveste på 90 dager: {price}.",
-    "verifiedAt": "Bekreftet kl. {time} CET.",
+    "verifiedAt": "Bekreftet kl. {time}.",
     "priceNote": "Pris og tilgjengelighet kan endre seg — bekreft hos butikken.",
     "dealUnavailable": "Dette tilbudet er ikke lenger tilgjengelig.",
     "attrsTitle": "Produktegenskaper",

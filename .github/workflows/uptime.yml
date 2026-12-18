@@ -24,6 +24,8 @@ concurrency:
   group: uptime
   cancel-in-progress: false
 
+permissions: {}
+
 jobs:
   probe:
     if: github.repository_owner == 'oleg1981-sudo'

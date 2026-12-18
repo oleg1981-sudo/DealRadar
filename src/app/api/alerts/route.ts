@@ -39,7 +39,7 @@ export async function POST(req: NextRequest) {
   if (!EMAIL_RE.test(email) || email.length > 254) {
     return NextResponse.json({ error: 'invalid_email' }, { status: 400 });
   }
-  if (!productId || !Number.isFinite(price) || price < 0) {
+  if (!productId || !Number.isFinite(price) || price <= 0) {
     return NextResponse.json({ error: 'invalid_product' }, { status: 400 });
   }
 
@@ -52,9 +52,16 @@ export async function POST(req: NextRequest) {
     await createPriceAlert({ email, productId, productName, targetPrice: price, currency, locale });
     return NextResponse.json({ ok: true });
   } catch (e) {
-    console.error('[api/alerts]', e);
     const msg = e instanceof Error ? e.message : '';
-    if (msg.includes('Limit of 50 active') || msg.includes('too_many_alerts')) {
+    if (msg === 'invalid_product') {
+      return NextResponse.json({ error: 'invalid_product' }, { status: 400 });
+    }
+    console.error('[api/alerts]', e);
+    if (
+      msg.includes('Limit of 50 active') ||
+      msg.includes('Limit of 10 pending') ||
+      msg.includes('too_many_alerts')
+    ) {
       return NextResponse.json({ error: 'too_many_alerts' }, { status: 429 });
     }
     return NextResponse.json({ error: 'internal' }, { status: 500 });

@@ -92,6 +92,7 @@ export interface NormalizedDeal {
   merchantId?: string | null;
   affiliateSubid?: string | null;
   lastVerified?: string | null;
+  lastVerifyOutcome?: string | null;
   referencePriceBasis?: 'uvp' | 'merchant_previous' | 'observed_history' | null;
   /**
    * True when the daily live-shop verifier marked this deal gone/sold-out/

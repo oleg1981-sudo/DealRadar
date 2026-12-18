@@ -263,7 +263,10 @@ describe('promo-match allowlist unlock & expiry lifecycle', () => {
         return new Response(null, { status: 204 });
       }
       if (url.includes('ops_metrics')) {
-        return new Response(JSON.stringify([{ meta: { advertiserIds: ['44051'] } }]), { status: 200 });
+        return new Response(
+          JSON.stringify([{ recorded_at: '2026-12-17T10:00:00Z', meta: { advertiserIds: ['44051'] } }]),
+          { status: 200 },
+        );
       }
       if (url.includes('merchant_promotions')) {
         return new Response(JSON.stringify(promotions), { status: 200 });
@@ -522,5 +525,82 @@ describe('revoked code sanitization and promo-match qualifier parity', () => {
     );
     expect(res).toEqual({ committed: 1, isolatedErrors: 0 });
     expect((postedBodies[postedBodies.length - 1] as { product_id: null }[])[0].product_id).toBeNull();
+  });
+
+  it('prevents free-shipping minSpend or banner copy from turning into fabricated fixed discounts and fails closed on missing stale-feed metrics', async () => {
+    // R2-07: "Gratisversand bei 50 € Bestellwert" must extract minSpend=50 and free_shipping (0), never fixed 50
+    expect(inferMinSpend('Gratisversand bei 50 € Bestellwert', '')).toBe(50);
+    expect(inferDiscount('Gratisversand bei 50 € Bestellwert', '')).toEqual({
+      type: 'free_shipping',
+      value: 0,
+    });
+    const freeShipPromo = normalizePromotion({
+      promotionId: 'ship-50',
+      advertiserId: 19810,
+      advertiserName: 'SharkNinja DE',
+      voucherCode: 'FREESHIP',
+      title: 'Gratisversand bei 50 € Bestellwert',
+    });
+    expect(freeShipPromo.min_spend).toBe(50);
+    expect(freeShipPromo.discount_type).toBe('free_shipping');
+    expect(computeVoucherSavings(100, freeShipPromo)).toBe(0);
+
+    // R-6 & R-7: Euro variants, ceiling/comparison banners, and 19% MwSt math
+    expect(inferMinSpend('10% Rabatt ab 100 Euro Bestellwert', '')).toBe(100);
+    expect(inferMinSpend('Gutschein', 'Mindestumsatz 150€ · Warenwert von 150 Euro')).toBe(150);
+    expect(inferDiscount('Bis zu -50% im Winter Sale + 10% extra mit Code WINTER10', '')).toEqual({
+      type: 'percentage',
+      value: 10,
+    });
+    expect(inferDiscount('Jetzt nur 1.299 € statt 1.499 €', '')).toEqual({
+      type: null,
+      value: null,
+    });
+    expect(inferDiscount('19% MwSt geschenkt auf TV & Audio', '')).toEqual({
+      type: 'percentage',
+      value: 15.97,
+    });
+    expect(computeVoucherSavings(200, { code: 'ERR95', discount_type: 'percentage', discount_value: 95 })).toBe(0);
+
+    // R2-02: empty ops_metrics fails closed (treats unverified row as stale and refuses unlock)
+    const unverifiedHollyland = [
+      {
+        product_id: 'awin:DE:adv128051:lark',
+        product_name: 'Hollyland Lark M2S',
+        shop_name: 'Hollyland DE',
+        merchant_id: '128051',
+        sale_price: 100,
+        original_price: 100,
+        discount_percent: 0,
+        hidden: true,
+        description: 'Wireless microphone',
+        last_verified: null,
+        last_verify_outcome: null,
+      },
+    ];
+    const promos = [
+      {
+        promotion_id: 'hl-10',
+        advertiser_id: '128051',
+        code: 'HOLLY10',
+        title: '10% auf alles',
+        discount_type: 'percentage',
+        discount_value: 10,
+        status: 'active',
+        ends_at: '2026-12-31T23:59:59Z',
+      },
+    ];
+    const closedSummary = await matchAndUnlockAllowlistDeals({
+      supabaseUrl: 'https://supa.example.co',
+      serviceRoleKey: 'test-key',
+      now: new Date('2026-12-17T12:00:00Z'),
+      fetchFn: async (url: string) => {
+        if (url.includes('ops_metrics')) return new Response('[]', { status: 200 });
+        if (url.includes('merchant_promotions')) return new Response(JSON.stringify(promos), { status: 200 });
+        return new Response(JSON.stringify(unverifiedHollyland), { status: 200 });
+      },
+    });
+    expect(closedSummary.unlocked).toBe(0);
+    expect(closedSummary.skippedStale).toBe(1);
   });
 });

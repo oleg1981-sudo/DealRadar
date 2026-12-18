@@ -50,33 +50,60 @@ export async function queryPriceHistory(
     }));
 }
 
-/** Batch-load recorded daily prices for multiple products in a single round-trip. */
+/** Batch-load recorded daily prices for multiple products with PostgREST pagination and per-product 90-day caps. */
 export async function queryPriceHistoryBatch(
   productIds: string[],
   days = 90,
+  currencyByProduct?: Map<string, string>,
 ): Promise<Map<string, PricePoint[]>> {
   const out = new Map<string, PricePoint[]>();
   const uniqueIds = [...new Set(productIds.filter(Boolean))];
   if (!supabaseConfigured() || uniqueIds.length === 0) return out;
 
-  const { data, error } = await supabase()
-    .from('price_history')
-    .select('product_id, day, sale_price, original_price')
-    .in('product_id', uniqueIds)
-    .gte('day', cutoffDayIso(days))
-    .order('day', { ascending: true })
-    .limit(Math.min(5000, uniqueIds.length * (days + 2)));
-  if (error) throw new Error(`[price-history.repo] batch query failed: ${error.message}`);
+  const safeDays = Math.max(1, Math.floor(days));
+  const cutoff = cutoffDayIso(safeDays);
+  const PAGE = 1000;
+  const ID_CHUNK = 80;
+  const descByProduct = new Map<string, PricePoint[]>();
 
-  for (const r of data ?? []) {
-    const pid = String(r.product_id);
-    const list = out.get(pid) ?? [];
-    list.push({
-      day: r.day as string,
-      salePrice: Number(r.sale_price),
-      originalPrice: Number(r.original_price),
-    });
-    out.set(pid, list);
+  for (let c = 0; c < uniqueIds.length; c += ID_CHUNK) {
+    const idSlice = uniqueIds.slice(c, c + ID_CHUNK);
+    for (let from = 0; ; from += PAGE) {
+      let q = supabase()
+        .from('price_history')
+        .select('product_id, day, sale_price, original_price, currency')
+        .in('product_id', idSlice)
+        .gte('day', cutoff)
+        .order('product_id', { ascending: true })
+        .order('day', { ascending: false });
+      q = typeof (q as { range?: unknown }).range === 'function'
+        ? q.range(from, from + PAGE - 1)
+        : q.limit(PAGE);
+      const { data, error } = await q;
+      if (error) throw new Error(`[price-history.repo] batch query failed: ${error.message}`);
+      const rows = data ?? [];
+      for (const r of rows) {
+        const pid = String(r.product_id);
+        const expectedCur = currencyByProduct?.get(pid);
+        if (expectedCur && r.currency && String(r.currency).toUpperCase() !== expectedCur.toUpperCase()) {
+          continue;
+        }
+        const list = descByProduct.get(pid) ?? [];
+        if (list.length < safeDays) {
+          list.push({
+            day: r.day as string,
+            salePrice: Number(r.sale_price),
+            originalPrice: Number(r.original_price),
+          });
+          descByProduct.set(pid, list);
+        }
+      }
+      if (rows.length < PAGE || typeof (q as { range?: unknown }).range !== 'function') break;
+    }
+  }
+
+  for (const [pid, list] of descByProduct.entries()) {
+    out.set(pid, [...list].reverse());
   }
   return out;
 }

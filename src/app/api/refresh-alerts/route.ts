@@ -9,7 +9,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getRecentlyUpdatedDeals, updateHistoricalLows } from '@/lib/db/deals.repo';
-import { notifyPendingAlerts, notifyPriceDrops } from '@/lib/db/alerts.repo';
+import { notifyPendingAlerts } from '@/lib/db/alerts.repo';
 import { timingSafeEqualStr } from '@/lib/utils/crypto';
 
 export const runtime = 'nodejs';
@@ -31,17 +31,18 @@ export async function POST(req: NextRequest) {
   }
 
   const sinceIso = new Date(Date.now() - sinceMinutes * 60_000).toISOString();
-  const historicalLowsOk = await updateHistoricalLows();
-  const deals = await getRecentlyUpdatedDeals(sinceIso);
-  const recentSent = await notifyPriceDrops(deals);
-  const pendingSent = await notifyPendingAlerts();
+  const [historicalLowsOk, deals] = await Promise.all([
+    updateHistoricalLows(),
+    getRecentlyUpdatedDeals(sinceIso),
+  ]);
+  const alertsSent = await notifyPendingAlerts();
 
   return NextResponse.json(
     {
       ok: historicalLowsOk,
       historicalLowsOk,
       scanned: deals.length,
-      alertsSent: recentSent + pendingSent,
+      alertsSent,
       at: new Date().toISOString(),
     },
     { status: historicalLowsOk ? 200 : 500 },

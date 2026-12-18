@@ -1,13 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDealBySlug, queryDeals } from '@/lib/db/deals.repo';
+import { getDealByProductId, getDealBySlug, queryDeals } from '@/lib/db/deals.repo';
 import { lookupDealsByGtin } from '@/lib/db/gtin';
 import { queryPriceHistory } from '@/lib/db/price-history.repo';
 import { getAllActiveAndRevokedPromotions, getPromotionsForMerchant } from '@/lib/db/promotions.repo';
 import { rateLimitPublicApi } from '@/lib/cache/redis';
 import { isActiveCountry } from '@/lib/geo/countries';
-import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
+import {
+  computeVoucherSavings,
+  isPromotionApplicableToDeal,
+  resolveVerifiedOffer,
+} from '@/lib/offers/resolve-verified-offer';
 import { CATEGORY_SLUGS, type CategorySlug, type CountryCode } from '@/lib/providers/types';
 import { dealCanonicalUrl } from '@/lib/seo/deal-url';
+import { extractAdvertiserId } from '@/lib/utils/deal-yield';
 import { clientIp } from '@/lib/utils/request-ip';
 import { siteUrl } from '@/lib/utils/site-url';
 
@@ -154,8 +159,10 @@ async function runTool(name: string, args: Record<string, unknown>) {
     }
     if (!deal) return { found: false, offers: [] };
     const [history, promos] = await Promise.all([
-      queryPriceHistory(deal.productId).catch(() => []),
-      deal.merchantId ? getPromotionsForMerchant(deal.merchantId).catch(() => []) : Promise.resolve([]),
+      queryPriceHistory(deal.productId, 90, deal.currency).catch(() => []),
+      (deal.merchantId || extractAdvertiserId(deal))
+        ? getPromotionsForMerchant(deal.merchantId || extractAdvertiserId(deal)).catch(() => [])
+        : Promise.resolve([]),
     ]);
     const offer = resolveVerifiedOffer({ deal, history, promotions: promos, baseUrl: base });
     return {
@@ -183,10 +190,14 @@ async function runTool(name: string, args: Record<string, unknown>) {
 
   if (name === 'compare_observed_prices') {
     const slug = typeof args.slug === 'string' ? args.slug.trim() : '';
-    const deal = slug ? await getDealBySlug(slug) : null;
-    const pid = deal?.productId || (typeof args.product_id === 'string' ? args.product_id.trim() : '');
+    const rawPid = typeof args.product_id === 'string' ? args.product_id.trim() : '';
+    let deal = slug ? await getDealBySlug(slug) : null;
+    if (!deal && rawPid && typeof getDealByProductId === 'function') {
+      deal = await getDealByProductId(rawPid).catch(() => null);
+    }
+    const pid = deal?.productId || rawPid;
     if (!pid) return { found: false, points: [] };
-    const history = await queryPriceHistory(pid).catch(() => []);
+    const history = await queryPriceHistory(pid, 90, deal?.currency).catch(() => []);
     if (!deal && history.length === 0) return { found: false, points: [] };
     const offer = deal ? resolveVerifiedOffer({ deal, history, promotions: [], baseUrl: base }) : null;
     const prices = history.map((h) => h.salePrice);
@@ -223,27 +234,65 @@ async function runTool(name: string, args: Record<string, unknown>) {
         disclosure: DISCLOSURE,
       };
     }
-    const advertiserId = deal?.merchantId || (/^\d+$/.test(merchantArg) ? merchantArg : '');
+
+    const dealAdvId = deal ? (deal.merchantId || extractAdvertiserId(deal) || '') : '';
+    const advertiserId = deal ? dealAdvId : (/^\d+$/.test(merchantArg) ? merchantArg : '');
+    if (deal && !advertiserId) {
+      return {
+        found: true,
+        merchant: deal.shopName || null,
+        active_count: 0,
+        active_promotions: [],
+        revoked_promotions: [],
+        go_url: deal.slug && !deal.hidden ? `${base}/go/${encodeURIComponent(deal.slug)}?c=mcp` : null,
+        disclosure: DISCLOSURE,
+      };
+    }
+
     let promos = advertiserId
       ? await getPromotionsForMerchant(advertiserId).catch(() => [])
       : await getAllActiveAndRevokedPromotions().catch(() => []);
     if (!advertiserId && merchantArg) {
       const needle = merchantArg.toLowerCase();
-      promos = promos.filter((p) => (p.advertiserName || '').toLowerCase().includes(needle));
+      const matchedAdvIds = new Set(
+        promos
+          .filter((p) => (p.advertiserName || '').toLowerCase().includes(needle))
+          .map((p) => p.advertiserId)
+          .filter(Boolean),
+      );
+      if (matchedAdvIds.size === 0) {
+        const shopDeals = await queryDeals({ country: 'DE', q: merchantArg, limit: 10 }).catch(() => []);
+        for (const d of shopDeals) {
+          if ((d.shopName || '').toLowerCase().includes(needle)) {
+            const aid = d.merchantId || extractAdvertiserId(d);
+            if (aid) matchedAdvIds.add(aid);
+          }
+        }
+      }
+      promos = promos.filter(
+        (p) =>
+          (p.advertiserId && matchedAdvIds.has(p.advertiserId)) ||
+          (p.advertiserName || '').toLowerCase().includes(needle),
+      );
     }
     const nowMs = Date.now();
     const revoked = promos.filter((p) => p.status === 'revoked');
     const revokedCodes = new Set(
       revoked.map((p) => p.code?.trim().toUpperCase()).filter((c): c is string => Boolean(c)),
     );
-    const active = promos.filter(
-      (p) =>
-        p.status === 'active' &&
-        (!p.code || !revokedCodes.has(p.code.trim().toUpperCase())) &&
-        (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
-        (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs) &&
-        (!deal || !p.code || isPromotionApplicableToDeal(deal, p)),
-    );
+    const active = deal?.hidden
+      ? []
+      : promos.filter(
+          (p) =>
+            p.status === 'active' &&
+            (!p.code || !revokedCodes.has(p.code.trim().toUpperCase())) &&
+            (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
+            (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs) &&
+            (!deal ||
+              ((p.minSpend == null || deal.salePrice >= p.minSpend) &&
+                (!p.code || computeVoucherSavings(deal.salePrice, p) > 0) &&
+                isPromotionApplicableToDeal(deal, p))),
+        );
     return {
       found: true,
       merchant: merchantArg || deal?.shopName || advertiserId || null,

@@ -29,6 +29,20 @@ const KNOWN_ROOT_SEGMENTS = new Set<string>([
   'apple-icon.png',
   'favicon.ico',
 ]);
+const KNOWN_LOCALE_SEGMENTS = new Set<string>([
+  'category',
+  'deal',
+  'developers',
+  'gutscheine',
+  'imprint',
+  'privacy',
+  'search',
+  'setups',
+  'solar-speicher-preisindex',
+  'stuhl-passt-unter-schreibtisch',
+  'terms',
+  'traveldeal',
+]);
 
 function parseAcceptQuality(accept: string, targetMime: string): { q: number; index: number } | null {
   const parts = accept.split(',');
@@ -114,7 +128,11 @@ export default function middleware(req: NextRequest) {
   // (e.g. Cloudflare default cache keys without Custom Cache Key on Accept); direct `/.../md` URLs stay CDN-cacheable.
   if (wantsMarkdown(req)) {
     if (HOME_PATH.test(pathname)) {
-      const res = NextResponse.rewrite(new URL('/api/md-home', req.url));
+      const requestHeaders = new Headers(req.headers);
+      requestHeaders.set('x-dr-md-negotiated', '1');
+      const res = NextResponse.rewrite(new URL('/api/md-home', req.url), {
+        request: { headers: requestHeaders },
+      });
       appendVaryAccept(res);
       setNoStoreCdn(res);
       return res;
@@ -130,9 +148,21 @@ export default function middleware(req: NextRequest) {
       setNoStoreCdn(res);
       return res;
     }
-    const firstSegment = pathname.split('/')[1] || '';
-    if (firstSegment && !KNOWN_ROOT_SEGMENTS.has(firstSegment)) {
-      const res = NextResponse.rewrite(new URL(`/api/md-404?path=${encodeURIComponent(pathname)}`, req.url));
+    const segments = pathname.split('/').filter(Boolean);
+    const firstSegment = segments[0] || '';
+    const secondSegment = segments[1] || '';
+    const isUnknownRoot = Boolean(firstSegment && !KNOWN_ROOT_SEGMENTS.has(firstSegment));
+    const isUnknownLocalized =
+      Boolean(firstSegment && (routing.locales as readonly string[]).includes(firstSegment)) &&
+      Boolean(secondSegment && !KNOWN_LOCALE_SEGMENTS.has(secondSegment));
+    if (isUnknownRoot || isUnknownLocalized) {
+      const requestHeaders = new Headers(req.headers);
+      requestHeaders.set('x-dr-md-negotiated', '1');
+      requestHeaders.set('x-dr-original-path', pathname);
+      const res = NextResponse.rewrite(
+        new URL(`/api/md-404?path=${encodeURIComponent(pathname)}`, req.url),
+        { request: { headers: requestHeaders } },
+      );
       appendVaryAccept(res);
       setNoStoreCdn(res);
       return res;

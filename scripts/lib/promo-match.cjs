@@ -17,18 +17,26 @@ const HIGH_EV_ALLOWLIST_CAPS = {
 
 const HIGH_EV_LEGACY_ALLOWLIST = new Set(Object.keys(HIGH_EV_ALLOWLIST_CAPS));
 const STALE_VERIFY_WINDOW_MS = 48 * 3600 * 1000;
+const FEED_SEEN_FRESH_MS = 3 * 24 * 3600 * 1000;
+const STALE_METRICS_MAX_AGE_MS = 48 * 3600 * 1000;
 
 const MULTI_BUY_BUNDLE_RE =
-  /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st[üu]ck))\b/i;
+  /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st(?:[üu]|ue)ck))\b/i;
 
 const NEW_CUSTOMER_ONLY_RE =
-  /\b(?:nur\s+f[üu]r\s+neukunden|neukunden(?:gutschein|rabatt)?\b|alle\s+neukunden\b|(?:f[üu]r\s+)?die\s+erste\s+bestellung\b|1\.\s*bestellung\b|new\s+customers?\s+only\b|first\s+order\b|welcome\s+order\b|willkommensgutschein\b)/i;
+  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|welcome\s+(?:order|offer|code|discount|voucher)\b|willkommens(?:rabatt|gutschein|bonus|code|aktion)\w*)/i;
 
 const GENERIC_TARGET_RE =
-  /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
+  /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|ihre\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
 
 const BOILERPLATE_EXCLUSION_RE =
-  /^(?:andere[nr]?\s+(?:aktionen|rabatte|gutscheine|codes)|mit\s+anderen\s+(?:aktionen|rabatten|gutscheinen)|kombinierbar|geschenkgutscheine|gutscheinkarten|gift\s+cards?|versand(?:kosten)?|shipping)\b/i;
+  /^(?:(?:mit\s+)?andere[nr]?\s+(?:aktionen|rabatt(?:en|aktionen|codes)?|gutschein(?:en|codes)?|codes?)(?:\s+kombinierbar)?|kombinierbar|(?:e-?|wert|geschenk)[-\s]*gutscheine?|gutscheinkarten?|geschenkkarten?|e?-?gift[-\s]*cards?|versand(?:kosten)?|shipping)\s*$/i;
+
+const EXCLUSION_FILLER_WORDS = new Set([
+  'produkt', 'produkte', 'produkten', 'artikel', 'artikeln', 'ware', 'waren',
+  'modell', 'modelle', 'modellen', 'items', 'item', 'products', 'product',
+  'aktion', 'rabatt', 'gutschein', 'ausgeschlossen', 'ausgenommen',
+]);
 
 const UNIT_OR_GENERIC_TOKEN_RE = /^(?:\d+(?:hz|ah|kwh|wh|mah|gb|tb|mb|mm|cm|kg|w|v)|lifepo4|3-in-1|2-in-1|202\d)$/i;
 
@@ -70,8 +78,10 @@ function normalizeDeal(d) {
     hidden: Boolean(d?.hidden),
     description: d?.description ?? null,
     descriptionHtml: d?.description_html ?? d?.descriptionHtml ?? null,
+    lastUpdated: d?.last_updated ?? d?.lastUpdated ?? null,
     lastVerified: d?.last_verified ?? d?.lastVerified ?? null,
     lastVerifyOutcome: d?.last_verify_outcome ?? d?.lastVerifyOutcome ?? null,
+    feedAttrs: d?.feed_attrs ?? d?.feedAttrs ?? null,
   };
 }
 
@@ -120,34 +130,106 @@ function extractExplicitSkuTokens(text, code) {
   return [...new Set(out)];
 }
 
-function hasExclusionConflict(deal, canonDealHaystack, fullPromoText) {
-  const re =
-    /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar)\s+(?:auf|f[üu]r)|gilt\s+nicht\s+(?:auf|f[üu]r)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*([^\n.;]{2,240})/gi;
-  let m;
-  while ((m = re.exec(fullPromoText)) !== null) {
-    const clause = m[1].trim();
-    if (!clause || BOILERPLATE_EXCLUSION_RE.test(clause)) continue;
+function prepareExclusionText(raw) {
+  return String(raw || '')
+    .replace(/\bz\.\s*b\./gi, 'zb')
+    .replace(/\bu\.\s*a\./gi, 'ua')
+    .replace(/\bd\.\s*h\./gi, 'dh')
+    .replace(/\binkl\./gi, 'inkl')
+    .replace(/\bexkl\./gi, 'exkl')
+    .replace(/\bca\./gi, 'ca')
+    .replace(/\bnr\./gi, 'nr')
+    .replace(/\b(\d{1,3})\.(\d{3})\b/g, '$1$2');
+}
 
-    if (/^-\s+\S/.test(clause)) return true;
+function evaluateExclusionClause(deal, canonDealHaystack, rawClause) {
+  const clause = String(rawClause || '').trim();
+  if (!clause || BOILERPLATE_EXCLUSION_RE.test(clause)) return false;
 
-    if (/\b(?:reduzierte|sale|outlet|bereits\s+reduziert)\b/i.test(clause) && deal.discountPercent > 0) {
+  if (/^-\s+\S/.test(clause)) return true;
+
+  const capMatch = clause.match(/(?:[üu]ber|ab|over|above)\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i);
+  if (capMatch) {
+    const cap = Number(capMatch[1].replace(/,-$/, '').replace(',', '.'));
+    if (Number.isFinite(cap) && cap > 0 && deal.salePrice > cap) return true;
+  }
+
+  const subClauses = clause.split(/\s+(?:und|oder|sowie|and|or)\s+|[,/]/i);
+  for (const rawSub of subClauses) {
+    const sub = rawSub.trim();
+    if (!sub || BOILERPLATE_EXCLUSION_RE.test(sub)) continue;
+
+    if (
+      /\b(?:reduziert\w*|bereits\s+reduziert\w*|sale(?:-?artikel|-?ware|-?produkte|\s+items?)?|outlet\w*|rabattiert\w*|aktionsware|sonderangebot\w*|discounted|clearance)\b/i.test(sub) &&
+      deal.discountPercent > 0
+    ) {
       return true;
     }
 
-    const capMatch = clause.match(/(?:[üu]ber|ab|over|above)\s*(\d{1,5}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b)/i);
-    if (capMatch) {
-      const cap = Number(capMatch[1].replace(/,-$/, '').replace(',', '.'));
-      if (Number.isFinite(cap) && cap > 0 && deal.salePrice > cap) return true;
-    }
-
-    const exclTokens = canonicalizeModelText(clause)
+    const subTokens = canonicalizeModelText(sub)
       .split(/[^a-z0-9äöüß]+/)
-      .filter((t) => t.length >= 3 && !TARGET_STOP_WORDS.has(t));
-    if (exclTokens.some((t) => hasWholeToken(canonDealHaystack, t))) {
+      .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t) && !EXCLUSION_FILLER_WORDS.has(t));
+    if (subTokens.length > 0 && subTokens.every((t) => hasWholeToken(canonDealHaystack, t))) {
       return true;
     }
   }
   return false;
+}
+
+function hasExclusionConflict(deal, canonDealHaystack, fullPromoText) {
+  const prepared = prepareExclusionText(fullPromoText);
+  const prefixRe =
+    /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcludes?\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*([^\n.;!]{2,260})/gi;
+  let m;
+  while ((m = prefixRe.exec(prepared)) !== null) {
+    if (evaluateExclusionClause(deal, canonDealHaystack, m[1])) return true;
+  }
+
+  const postfixRe =
+    /(?:^|[\n.;!])\s*([^\n.;!:]{2,160}?)\s+\b(?:sind|ist|werden|bleiben|are|is)\b[^\n.;!]{0,60}?\b(?:ausgeschlossen|ausgenommen|excluded)\b/gi;
+  while ((m = postfixRe.exec(prepared)) !== null) {
+    if (evaluateExclusionClause(deal, canonDealHaystack, m[1])) return true;
+  }
+
+  return false;
+}
+
+function matchesTargetPhrase(rawPhrase, deal, canonDealHaystack, dealCompact) {
+  const rawTarget = String(rawPhrase || '')
+    .replace(/\b(?:mit\s+(?:dem\s+)?(?:code|gutschein\w*)?|with\s+(?:the\s+)?code)\b.*$/i, '')
+    .replace(/\b(?:ab|bei)\s+(?:einem\s+)?\d.*$/i, '')
+    .replace(/[!.:;]+$/, '')
+    .trim();
+  if (!rawTarget || GENERIC_TARGET_RE.test(rawTarget)) return true;
+
+  const brandWords = new Set(
+    `${deal.brand} ${deal.shopName}`
+      .toLowerCase()
+      .split(/[^a-z0-9äöüß]+/)
+      .filter((w) => w.length >= 2),
+  );
+  const preBrandTokens = canonicalizeModelText(rawTarget)
+    .split(/[^a-z0-9äöüß]+/)
+    .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t));
+  if (preBrandTokens.length === 0) return false;
+
+  const tokens = preBrandTokens.filter((t) => !brandWords.has(t));
+  if (tokens.length === 0) return true;
+
+  const specTokens = tokens.filter((t) => /^\d+(?:ah|kwh|wh|gb|tb|hz)$/i.test(t));
+  if (specTokens.length > 0 && !specTokens.some((s) => dealCompact.includes(s))) {
+    return false;
+  }
+  const specSet = new Set(specTokens);
+
+  const mandatoryTokens = tokens.filter((t) => !specSet.has(t) && (MODEL_QUALIFIER_RE.test(t) || /\d/.test(t)));
+  if (mandatoryTokens.length > 0 && !mandatoryTokens.every((q) => hasWholeToken(canonDealHaystack, q))) {
+    return false;
+  }
+
+  const matched = tokens.filter((t) => specSet.has(t) ? dealCompact.includes(t) : hasWholeToken(canonDealHaystack, t));
+  const needed = Math.max(1, Math.ceil(tokens.length * 0.6));
+  return matched.length >= needed;
 }
 
 function isPromotionApplicableToDeal(rawDeal, rawPromo) {
@@ -183,13 +265,12 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
     ) {
       return false;
     }
-    return skus.some((sku) => {
+    const skuOk = skus.some((sku) => {
       const lower = sku.toLowerCase();
       return hasWholeToken(dealHaystack, lower) || hasWholeToken(dealDehyphenated, lower);
     });
-  }
-
-  if (
+    if (!skuOk) return false;
+  } else if (
     promo.discountType === 'fixed' &&
     promo.discountValue != null &&
     promo.minSpend == null &&
@@ -199,45 +280,20 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
     return false;
   }
 
+  // Enforce explicit positive scope restrictions in terms/description ("Nur gültig für Staubsauger", "Gültig nur für Lark M2").
+  const scopeRe =
+    /\b(?:nur\s+g[üu]ltig\s+(?:auf|f[üu]r|bei)|g[üu]ltig\s+nur\s+(?:auf|f[üu]r|bei)|gilt\s+nur\s+(?:auf|f[üu]r|bei)|valid\s+only\s+(?:on|for))\s*:?\s*([^\n.;!]{2,200})/gi;
+  let sm;
+  while ((sm = scopeRe.exec(`${description}\n${terms}`)) !== null) {
+    if (!matchesTargetPhrase(sm[1], deal, canonDealHaystack, dealCompact)) return false;
+  }
+
+  if (skus.length > 0) return true;
+
   const targetMatch = title.match(/\b(?:auf|f[üu]r|on)\s+(.+)$/i);
   if (!targetMatch) return true;
 
-  const rawTarget = targetMatch[1]
-    .replace(/\b(?:mit\s+dem(?:\s+code)?|with\s+(?:the\s+)?code)\b.*$/i, '')
-    .replace(/[!.:;]+$/, '')
-    .trim();
-  if (!rawTarget || GENERIC_TARGET_RE.test(rawTarget)) return true;
-
-  const brandWords = new Set(
-    `${deal.brand} ${deal.shopName}`
-      .toLowerCase()
-      .split(/[^a-z0-9äöüß]+/)
-      .filter((w) => w.length >= 2),
-  );
-  const tokens = canonicalizeModelText(rawTarget)
-    .split(/[^a-z0-9äöüß]+/)
-    .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t) && !brandWords.has(t));
-
-  if (tokens.length === 0) return true;
-
-  const qualifierTokens = tokens.filter((t) => MODEL_QUALIFIER_RE.test(t));
-  if (qualifierTokens.length > 0 && !qualifierTokens.every((q) => hasWholeToken(canonDealHaystack, q))) {
-    return false;
-  }
-
-  const numericTokens = tokens.filter((t) => /^\d{2,4}$/.test(t));
-  if (numericTokens.length > 0 && !numericTokens.every((n) => hasWholeToken(canonDealHaystack, n))) {
-    return false;
-  }
-
-  const specTokens = tokens.filter((t) => /^\d+(?:ah|kwh|wh|gb|tb|hz)$/i.test(t));
-  if (specTokens.length > 0 && !specTokens.some((s) => dealCompact.includes(s))) {
-    return false;
-  }
-
-  const matched = tokens.filter((t) => hasWholeToken(canonDealHaystack, t));
-  const needed = Math.max(1, Math.ceil(tokens.length * 0.6));
-  return matched.length >= needed;
+  return matchesTargetPhrase(targetMatch[1], deal, canonDealHaystack, dealCompact);
 }
 
 function computeVoucherSavings(salePrice, rawPromo) {
@@ -245,8 +301,8 @@ function computeVoucherSavings(salePrice, rawPromo) {
   if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
   if (promo.minSpend != null && salePrice < promo.minSpend) return 0;
   if (promo.discountType === 'percentage') {
-    const pct = Math.min(90, Math.max(0, promo.discountValue));
-    return Number((salePrice * (pct / 100)).toFixed(2));
+    if (promo.discountValue > 70) return 0;
+    return Number((salePrice * (promo.discountValue / 100)).toFixed(2));
   }
   if (promo.discountType === 'fixed') {
     if (promo.discountValue >= salePrice) return 0;
@@ -314,9 +370,16 @@ function evaluateAllowlistLifecycle(deals, promotions, {
 
     if (hasMatch) matched++;
 
-    const isUnavailableOutcome = d.lastVerifyOutcome === 'out-of-stock' || d.lastVerifyOutcome === 'gone';
+    const isUnavailableOutcome =
+      d.lastVerifyOutcome === 'out-of-stock' ||
+      d.lastVerifyOutcome === 'gone' ||
+      d.lastVerifyOutcome === 'fetch-error' ||
+      d.lastVerifyOutcome === 'no-price';
+    const isDefaultedCategory = Boolean(d.feedAttrs && d.feedAttrs._category_defaulted === 'true');
+    const updatedMs = d.lastUpdated ? Date.parse(d.lastUpdated) : NaN;
+    const staleUnseenInFeed = Number.isFinite(updatedMs) && updatedMs < (nowMs - FEED_SEEN_FRESH_MS);
 
-    if (d.hidden && hasMatch && hasDesc && !isUnavailableOutcome) {
+    if (d.hidden && hasMatch && hasDesc && !isUnavailableOutcome && !isDefaultedCategory && !staleUnseenInFeed) {
       if (staleMetadataUnavailable || staleSet.has(advId)) {
         const verifiedMs = d.lastVerified ? Date.parse(d.lastVerified) : NaN;
         const freshVerify = Number.isFinite(verifiedMs) && verifiedMs >= (nowMs - STALE_VERIFY_WINDOW_MS);
@@ -329,7 +392,7 @@ function evaluateAllowlistLifecycle(deals, promotions, {
       } else {
         unlockIds.push(d.productId);
       }
-    } else if (!d.hidden && (!hasMatch || isUnavailableOutcome) && !(d.originalPrice > d.salePrice)) {
+    } else if (!d.hidden && (!hasMatch || isUnavailableOutcome || isDefaultedCategory) && !(d.originalPrice > d.salePrice)) {
       rehideIds.push(d.productId);
     }
   }
@@ -362,7 +425,10 @@ async function patchVisibilityBatch(baseUrl, headers, ids, hidden, nowIso, fetch
   const safeIds = ids.filter((id) => /^[\w:.-]+$/.test(id));
   for (let i = 0; i < safeIds.length; i += 80) {
     const chunk = safeIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
-    const res = await fetchFn(`${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})`, {
+    const outcomeGuard = hidden
+      ? ''
+      : '&or=(last_verify_outcome.is.null,last_verify_outcome.in.(ok-live,no-discount))';
+    const res = await fetchFn(`${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})${outcomeGuard}`, {
       method: 'PATCH',
       headers: { ...headers, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
       body: JSON.stringify({ hidden, last_updated: nowIso }),
@@ -371,13 +437,16 @@ async function patchVisibilityBatch(baseUrl, headers, ids, hidden, nowIso, fetch
   }
 }
 
-async function fetchStaleFeedAdvertiserIds(baseUrl, headers, fetchFn = fetch) {
+async function fetchStaleFeedAdvertiserIds(baseUrl, headers, fetchFn = fetch, nowMs = Date.now()) {
   try {
-    const res = await fetchFn(`${baseUrl}/rest/v1/ops_metrics?key=eq.awin_stale_feeds&select=meta`, { headers });
+    const res = await fetchFn(`${baseUrl}/rest/v1/ops_metrics?key=eq.awin_stale_feeds&select=recorded_at,meta`, { headers });
     if (!res.ok) return null;
     const rows = await res.json();
-    const meta = rows?.[0]?.meta;
-    if (!meta) return new Set();
+    const row = rows?.[0];
+    const meta = row?.meta;
+    if (!meta || typeof meta !== 'object') return null;
+    const recMs = row.recorded_at ? Date.parse(row.recorded_at) : (meta.ranAt ? Date.parse(meta.ranAt) : NaN);
+    if (!Number.isFinite(recMs) || recMs < nowMs - STALE_METRICS_MAX_AGE_MS) return null;
     const ids = new Set();
     for (const id of meta.advertiserIds || []) ids.add(String(id));
     for (const f of meta.feeds || []) {
@@ -409,10 +478,12 @@ async function matchAndUnlockAllowlistDeals({
     return { checked: 0, matched: 0, unlocked: 0, skippedStale: 0, rehidden: 0, dryRun: Boolean(dryRun), unlockedIds: [], rehiddenIds: [] };
   }
 
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowIso = nowDate.toISOString();
   const headers = { apikey: key, Authorization: `Bearer ${key}` };
   const rawStale = staleFeedAdvIds != null
     ? (staleFeedAdvIds instanceof Set ? staleFeedAdvIds : new Set((staleFeedAdvIds || []).map(String)))
-    : await fetchStaleFeedAdvertiserIds(baseUrl, headers, fetchFn);
+    : await fetchStaleFeedAdvertiserIds(baseUrl, headers, fetchFn, nowDate.getTime());
   const staleMetadataUnavailable = rawStale === null;
   const resolvedStale = rawStale || new Set();
 
@@ -427,12 +498,9 @@ async function matchAndUnlockAllowlistDeals({
   const deals = await fetchPaged(
     baseUrl,
     headers,
-    `deals?source=eq.awin&merchant_id=in.(${advList})&discount_percent=eq.0&sale_price=gte.80&select=product_id,product_name,shop_name,brand,slug,mpn,model_number,merchant_id,sale_price,original_price,discount_percent,hidden,description,description_html,last_verified,last_verify_outcome&order=product_id.asc`,
+    `deals?source=eq.awin&merchant_id=in.(${advList})&discount_percent=eq.0&sale_price=gte.80&select=product_id,product_name,shop_name,brand,slug,mpn,model_number,merchant_id,sale_price,original_price,discount_percent,hidden,description,description_html,last_updated,last_verified,last_verify_outcome,feed_attrs&order=product_id.asc`,
     fetchFn,
   );
-
-  const nowDate = now instanceof Date ? now : new Date(now);
-  const nowIso = nowDate.toISOString();
   const result = evaluateAllowlistLifecycle(deals, promotions, {
     allowlistIds: allowSet,
     staleFeedAdvIds: resolvedStale,
