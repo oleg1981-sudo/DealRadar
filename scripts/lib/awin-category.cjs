@@ -59,6 +59,8 @@ const CATEGORY_RULES = [
   [/\bgesichtsreiniger\w*|\breinigungsschaum\w*|\breinigungsgel\w*|\breinigungsmilch\w*|\bmizellenwasser\w*|\babschmink\w*|\bparf(?:[üu]|ue)m\w*|\bfragrances?\b|\bperfumes?\b|\bkosmetik\w*|\bcosmetics?\b|\bmake-?up\b|\bmascara\b|\beyeliner\b|\blippenstift\w*|\bnagellack\w*|\bskincare\b|\bhautpflege\w*|\bgesichtspflege\w*|\bhaarpflege\w*|\bhair\s*care\b|\bk(?:[öo]|oe)rperpflege\w*|\bshampoos?\b|\bconditioners?\b|\bduschgel\w*|\bbody\s*lotions?\b/i, 'beauty'],
   // Health & supplements must precede "tablets" (Tabletten) and "sports" (Sportnahrung), without swallowing "Health & Beauty".
   [/\b(?:health(?!\s*(?:&|and)\s*(?:beauty|personal\s+care))|pharma\w*|apotheke\w*|supplements?|medical|medizin\w*|gesundheit\w*|sportnahrung\w*|nahrungserg(?:[äa]|ae)nzung\w*|tabletten|weichkapseln|hartkapseln|blood\s+pressure|blood\s+glucose|glucose|thermometers?|oximeters?)\b/i, 'health'],
+  // Media storage racks, shelves & cabinets ("CD-DVD Aufbewahrungsschrank", "DVD Regal") belong in home-garden, ahead of DVD/Blu-ray media.
+  [/\b(?:s(?:[äa]|ae)ulenregal\w*|aufbewahrungsschr(?:ank|(?:[äa]|ae)nke)|medienregal\w*|(?:cd|dvd|blu-?ray)[-\s/]*(?:cd|dvd|blu-?ray)?[-\s]*(?:regal\w*|schr(?:ank|(?:[äa]|ae)nke)|aufbewahrung\w*|st(?:[äa]|ae)nder\w*|kommode\w*|turm\w*)|(?:dvd|cd|media)\s+(?:storage|racks?|shel(?:f|ves)|cabinets?|towers?))\b/i, 'home-garden'],
   [/\b(?:video\s+games?|game\s+consoles?|gaming\s+consoles?|handheld\s+consoles?|spielekonsolen?|blu-?rays?|\bdvds?\b)\b/i, 'electronics'],
   // Toys & kids ride-ons must precede electronics ("Electronic Toys") and automotive ("Kinderauto").
   [/\b(?:toys?|toy\s+models?|scale\s+models?|board\s+games?|card\s+games?|games?|lego|puzzles?|spielzeug\w*|spielwaren\w*|brettspiele?|gesellschaftsspiele?|kartenspiele?|kinderspiele?|familienspiele?|b(?:[üu]|ue)gelperlen|pl(?:[üu]|ue)sch\w*|kinderfahrzeuge?|kinderautos?|kinder[-\s]?elektroautos?|rutschautos?|rutschen?|schaukeln?|bauk(?:[äa]|ae)sten|kuscheltiere?)\b/i, 'toys'],
@@ -82,7 +84,8 @@ const CATEGORY_RULES = [
 ];
 
 const NAME_CATEGORY_OVERRIDES = [
-  // Solar garden/outdoor decorative lamps & fountains belong in home-garden, ahead of solar power/PV modules.
+  // Solar garden/outdoor decorative lamps & fountains and CD/DVD storage furniture belong in home-garden, ahead of PV/media electronics.
+  [/\b(?:s(?:[äa]|ae)ulenregal\w*|aufbewahrungsschr(?:ank|(?:[äa]|ae)nke)|medienregal\w*|(?:cd|dvd|blu-?ray)[-\s/]*(?:cd|dvd|blu-?ray)?[-\s]*(?:regal\w*|schr(?:ank|(?:[äa]|ae)nke)|aufbewahrung\w*|st(?:[äa]|ae)nder\w*|kommode\w*|turm\w*)|(?:dvd|cd|media)\s+(?:storage|racks?|shel(?:f|ves)|cabinets?|towers?))\b/i, 'home-garden'],
   [/\bsolar[-\s]*(?:garten|au[ßs]en|wand|erdspie[ßs]|deko|party|balkon|terrassen|teich|vogel)?[-\s]*(?:leuchte\w*|lampe\w*|licht(?:er|erkette\w*)?|laterne\w*|strahler\w*|fackel\w*|springbrunnen\w*|gartenbrunnen\w*|brunnen\w*|teichpumpe\w*|wasserspiel\w*)\b|\bsolar\b.*\b(?:springbrunnen\w*|gartenbrunnen\w*|vogeltr(?:[äa]|ae)nke\w*|wasserspiel\w*)\b/i, 'home-garden'],
   [/\b(?:balkonkraftwerk\w*|solarmodul\w*|solarpanel\w*|wechselrichter\w*|erweiterungsakku\w*|photovoltaik\w*|solar\b|beamer[-\s]?leinwand|projektionsleinwand|blu-?rays?|uhd[-\s]*blu-?ray|\bdvds?\b|game\s+consoles?|gaming\s+consoles?|spielekonsolen?)\b/i, 'electronics'],
   [/\b(?:alt(?:[öo]|oe)l[-\s]?absauger|(?:[öo]|oe)labscheider)\b/i, 'automotive'],

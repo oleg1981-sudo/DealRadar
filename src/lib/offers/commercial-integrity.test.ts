@@ -554,6 +554,13 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     expect(classifyCategory({ advertiserName: 'Baby Shop', categoryName: 'Baby & Toddler', productName: 'Schlafsack Baby Baumwolle' }).slug).toBe('fashion');
     expect(classifyCategory({ advertiserName: 'Tech Store', categoryName: 'Video Game Consoles', productName: 'Handheld Konsole' }).slug).toBe('electronics');
     expect(classifyCategory({ advertiserName: 'Media Shop', categoryName: 'Movies', productName: 'Klassiker Edition Blu-ray' }).slug).toBe('electronics');
+    expect(
+      classifyCategory({
+        advertiserName: 'Aosom DE/AT',
+        categoryName: 'Furniture',
+        productName: 'HOMCOM Set mit 2 Säulenregalen CD-DVD Aufbewahrungsschrank 6 + 6 Fächer',
+      }).slug,
+    ).toBe('home-garden');
     expect(classifyCategory({ advertiserName: 'Kitchen DE', categoryName: 'Kitchen > Meat Thermometers', productName: 'Digitales Bratenthermometer' }).slug).toBe('home-garden');
     expect(classifyCategory({ advertiserName: 'Praxisbedarf', categoryName: 'Apparel', productName: 'Medizinische Handschuhe Nitril 100er' }).slug).toBe('health');
 
