@@ -157,11 +157,14 @@ async function markCircuitBreakerSuppressedBatch(productIds, { baseUrl = BASE, s
   let updated = 0;
   for (let i = 0; i < safeIds.length; i += 80) {
     const chunk = safeIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
-    const r = await fetchFn(`${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})`, {
-      method: 'PATCH',
-      headers: { ...supa, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-      body: JSON.stringify({ last_verify_outcome: 'fetch-error', last_verified: now }),
-    });
+    const r = await fetchFn(
+      `${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})&or=(last_verify_outcome.is.null,last_verify_outcome.not.in.(out-of-stock,gone))`,
+      {
+        method: 'PATCH',
+        headers: { ...supa, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+        body: JSON.stringify({ last_verify_outcome: 'fetch-error', last_verified: now }),
+      },
+    );
     if (!r.ok) throw new Error(`circuit-breaker outcome PATCH failed: HTTP ${r.status} ${await r.text()}`);
     updated += Math.min(80, safeIds.length - i);
   }

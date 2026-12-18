@@ -57,6 +57,9 @@ export async function POST(req: NextRequest) {
     if (msg === 'invalid_product') {
       return NextResponse.json({ error: 'invalid_product' }, { status: 400 });
     }
+    if (msg === 'currency_mismatch') {
+      return NextResponse.json({ error: 'currency_mismatch' }, { status: 400 });
+    }
     console.error('[api/alerts]', e);
     if (
       msg.includes('Limit of 50 active') ||

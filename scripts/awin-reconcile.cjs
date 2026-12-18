@@ -90,9 +90,10 @@ function normalizeAwinTransaction(tx) {
 
   const commCurrencies = [];
   if (hasTopComm) {
-    commCurrencies.push(
-      tx.commissionAmount?.currency ? String(tx.commissionAmount.currency).trim().toUpperCase() : 'UNKNOWN',
-    );
+    const topCommAmt = Number(tx.commissionAmount?.amount || 0);
+    const topCommCur = tx.commissionAmount?.currency ? String(tx.commissionAmount.currency).trim().toUpperCase() : '';
+    if (topCommCur) commCurrencies.push(topCommCur);
+    else if (topCommAmt !== 0) commCurrencies.push('UNKNOWN');
   }
   for (const p of parts) {
     const hasPartComm = p?.commissionAmount?.amount !== undefined && p?.commissionAmount?.amount !== null;
@@ -106,8 +107,9 @@ function normalizeAwinTransaction(tx) {
   const saleCurrencies = [];
   if (hasTopSale) {
     const topSaleAmt = Number(tx.saleAmount?.amount || 0);
-    if (tx.saleAmount?.currency) {
-      saleCurrencies.push(String(tx.saleAmount.currency).trim().toUpperCase());
+    const topSaleCur = tx.saleAmount?.currency ? String(tx.saleAmount.currency).trim().toUpperCase() : '';
+    if (topSaleCur) {
+      saleCurrencies.push(topSaleCur);
     } else if (topSaleAmt !== 0) {
       saleCurrencies.push('UNKNOWN');
     }
@@ -116,8 +118,9 @@ function normalizeAwinTransaction(tx) {
     const hasPartSale = p?.amount?.amount !== undefined && p?.amount?.amount !== null;
     if (!hasPartSale) continue;
     const partSaleAmt = Number(p.amount.amount || 0);
-    if (p?.amount?.currency) {
-      saleCurrencies.push(String(p.amount.currency).trim().toUpperCase());
+    const partSaleCur = p?.amount?.currency ? String(p.amount.currency).trim().toUpperCase() : '';
+    if (partSaleCur) {
+      saleCurrencies.push(partSaleCur);
     } else if (partSaleAmt !== 0) {
       saleCurrencies.push('UNKNOWN');
     }

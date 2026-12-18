@@ -64,12 +64,16 @@ function parseGermanAmount(raw) {
   return Number.isFinite(n) ? n : NaN;
 }
 
+const NEGATIVE_EXCLUSION_CLAUSE_RE =
+  /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcludes?\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*[^\n.;!]{2,260}/gi;
+
 function inferMinSpend(...parts) {
-  const s = parts.filter((p) => p !== null && p !== undefined).map(String).join(' ');
+  const raw = parts.filter((p) => p !== null && p !== undefined).map(String).join(' ');
+  const s = raw.replace(NEGATIVE_EXCLUSION_CLAUSE_RE, ' ');
   const patterns = [
-    new RegExp(`\\b(?:ab|bei)\\s+(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}\\s*${CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`, 'i'),
-    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${AMT_TOKEN}\\s*${CUR_TOKEN}?`, 'i'),
-    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${CUR_TOKEN}?\\s*${AMT_TOKEN}\\s*${CUR_TOKEN}?`, 'i'),
+    new RegExp(`\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}\\s*${CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`, 'i'),
+    new RegExp(`${SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${AMT_TOKEN}\\s*(?:${CUR_TOKEN}|GBP|CHF|USD|PLN|£|\\$)?`, 'i'),
+    new RegExp(`min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*(?:${CUR_TOKEN}|GBP|CHF|USD|PLN|£|\\$)?\\s*${AMT_TOKEN}\\s*(?:${CUR_TOKEN}|GBP|CHF|USD|PLN|£|\\$)?`, 'i'),
   ];
   for (const re of patterns) {
     const m = s.match(re);
@@ -107,7 +111,7 @@ function inferDiscount(...parts) {
     .replace(new RegExp(`\\b(?:statt|uvp|was)\\s*${AMT_TOKEN}\\s*${CUR_TOKEN}?`, 'gi'), ' ')
     .replace(
       new RegExp(
-        `\\b(?:ab|bei)\\s+(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}\\s*${CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`,
+        `\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}\\s*${CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`,
         'gi',
       ),
       ' ',
@@ -221,24 +225,23 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
 
   const explicitRawCur = raw.currency ?? raw.voucher?.currency ?? raw.amountCurrency ?? null;
   let currency = explicitRawCur ? String(explicitRawCur).trim().toUpperCase() : null;
+  const combinedCurrencyText = `${fullText} ${terms || ''}`;
+  let detectedForeignCur = null;
+  if (/(?:£|\bGBP\b)/i.test(combinedCurrencyText)) detectedForeignCur = 'GBP';
+  else if (/(?:\bCHF\b)/i.test(combinedCurrencyText)) detectedForeignCur = 'CHF';
+  else if (/(?:\$|\bUSD\b)/i.test(combinedCurrencyText)) detectedForeignCur = 'USD';
+  else if (/\bPLN\b/i.test(combinedCurrencyText)) detectedForeignCur = 'PLN';
+
   if (!currency) {
-    const hasEurMarker = /(?:€|\bEUR\b|\bEuro\b)/i.test(`${fullText} ${terms || ''}`);
-    if (!hasEurMarker) {
-      if (/(?:£|\bGBP\b)/i.test(fullText)) currency = 'GBP';
-      else if (/(?:\bCHF\b)/i.test(fullText)) currency = 'CHF';
-      else if (/(?:\$|\bUSD\b)/i.test(fullText)) currency = 'USD';
-      else if (/\bPLN\b/i.test(fullText)) currency = 'PLN';
-    }
+    currency = detectedForeignCur || 'EUR';
+  } else if (currency === 'EUR' && detectedForeignCur && !/(?:€|\bEUR\b|\bEuro\b)/i.test(combinedCurrencyText)) {
+    // Reject mislabelled EUR rows whose actual monetary text is exclusively in a foreign currency (e.g. "£20 off", "Minimum spend 200 GBP").
+    currency = detectedForeignCur;
   }
-  if (!currency) currency = 'EUR';
-  if (currency !== 'EUR') {
-    if (discountType === 'fixed') {
-      discountType = null;
-      discountValue = null;
-    }
-    if (raw.minSpend == null) {
-      minSpend = null;
-    }
+
+  if (currency !== 'EUR' && discountType === 'fixed') {
+    discountType = null;
+    discountValue = null;
   }
 
   return {
@@ -273,9 +276,12 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
       advNamesById.set(String(r.advertiser_id), String(r.advertiser_name));
     }
     if (r.status !== 'revoked') continue;
-    if (r.promotion_id) revokedIds.add(String(r.promotion_id));
+    // Coded revocations bind permanently to `(advertiser_id, UPPER(code))` rather than upstream `promotion_id`
+    // so if AWIN mutates promotion ID 1's code from `OLD` to `NEW`, `NEW` is not poisoned while `OLD` stays tombstoned.
     if (r.advertiser_id && r.code) {
-      revokedKeys.set(`${String(r.advertiser_id)}:${String(r.code).toUpperCase()}`, true);
+      revokedKeys.set(`${String(r.advertiser_id)}:${String(r.code).trim().toUpperCase()}`, true);
+    } else if (r.promotion_id) {
+      revokedIds.add(String(r.promotion_id));
     }
   }
   for (const p of incoming) {
@@ -332,16 +338,18 @@ function mergeWithRevocations(incoming, existingRevokedRows = [], explicitRevoca
     });
   }
 
-  // Emit explicit tombstone rows for revoked codes not present in the live feed.
+  // Always emit dedicated permanent `revoked:<adv>:<CODE>` tombstone rows for every revoked `(advertiser_id, code)`
+  // identity — even when an active/revoked upstream `promotion_id` currently carries that code — so upstream ID churn
+  // or code mutation on an older `promotion_id` can never erase a permanent voucher revocation.
   for (const key of revokedKeys.keys()) {
-    if (seenKeys.has(key)) continue;
-    const [adv, code] = key.split(':');
-    const existing = existingRevokedRows.find(
-      (r) => String(r.advertiser_id) === adv && String(r.code || '').toUpperCase() === code,
-    );
-    if (existing) continue;
+    const sep = key.indexOf(':');
+    if (sep <= 0) continue;
+    const adv = key.slice(0, sep);
+    const code = key.slice(sep + 1).trim().toUpperCase();
+    if (!adv || !code) continue;
+    const tombstoneId = `revoked:${adv}:${code}`;
     out.push({
-      promotion_id: `revoked:${adv}:${code}`,
+      promotion_id: tombstoneId,
       advertiser_id: adv,
       advertiser_name: advNamesById.get(String(adv)) || null,
       code,
@@ -470,7 +478,9 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
       }
     }
     const rawTotal = payload?.pagination?.total;
-    const hasExplicitTotal = rawTotal !== undefined && rawTotal !== null && String(rawTotal).trim() !== '';
+    const hasExplicitTotal =
+      (typeof rawTotal === 'number' && Number.isInteger(rawTotal) && rawTotal >= 0) ||
+      (typeof rawTotal === 'string' && /^\d+$/.test(rawTotal.trim()));
     const total = hasExplicitTotal ? Number(rawTotal) : NaN;
     if (Number.isFinite(total) && total >= 0) {
       observedTotals.add(total);
@@ -498,6 +508,41 @@ async function fetchAwinPromotions(publisherId, token, regionCodes = ['DE', 'AT'
   return all;
 }
 
+function selectPromotionsToRetire({ snapshotComplete, dachIds, raw, merged, existingActive }) {
+  if (!snapshotComplete) return { staleIds: [], skippedReason: 'incomplete_snapshot' };
+  if (!(dachIds instanceof Set) || dachIds.size === 0) return { staleIds: [], skippedReason: 'missing_programme_scope' };
+  const rawList = Array.isArray(raw) ? raw : [];
+  const mergedList = Array.isArray(merged) ? merged : [];
+  const activeList = Array.isArray(existingActive) ? existingActive : [];
+  if (mergedList.length === 0 || activeList.length === 0) return { staleIds: [], skippedReason: 'empty_set' };
+
+  // If upstream returned promotions for advertisers outside `dachIds`, verify whether `dachIds` omitted an advertiser
+  // that already has active promotions in DB — never retire any promotion outside `dachIds` or still present in `raw`.
+  const rawUpstreamIds = new Set(
+    rawList.map((r) => String(r?.promotionId ?? r?.id ?? '').trim()).filter(Boolean),
+  );
+  const seenPromoIds = new Set(mergedList.map((m) => String(m?.promotion_id ?? '').trim()).filter(Boolean));
+
+  const scopedExisting = [];
+  for (const row of activeList) {
+    const pid = String(row?.promotion_id || '').trim();
+    const aid = row?.advertiser_id != null ? String(row.advertiser_id).trim() : '';
+    if (!pid) continue;
+    if (!aid) return { staleIds: [], skippedReason: 'missing_existing_advertiser_id' };
+    if (!dachIds.has(aid)) continue;
+    scopedExisting.push(pid);
+  }
+  if (scopedExisting.length === 0) return { staleIds: [], skippedReason: 'no_scoped_existing' };
+
+  const staleIds = scopedExisting.filter(
+    (id) => !seenPromoIds.has(id) && !rawUpstreamIds.has(id) && /^[\w:.-]+$/.test(id),
+  );
+  // Guard ALL non-empty active sets (including singleton length === 1, where 1/1 = 100% >= 50%) against mass wipeout.
+  if (staleIds.length >= scopedExisting.length * 0.5) {
+    return { staleIds: [], skippedReason: 'mass_retirement_guard', candidateCount: staleIds.length, activeCount: scopedExisting.length };
+  }
+  return { staleIds, skippedReason: null };
+}
 function preparePromotionsSyncSnapshot(raw, dachIds = null, nowIso = new Date().toISOString()) {
   const list = Array.isArray(raw) ? raw : [];
   // Validate routing identifiers and uniqueness BEFORE regional filtering so missing or duplicate IDs
@@ -575,7 +620,7 @@ async function main() {
     existingActive = await fetchPagedRest(
       supaUrl,
       pgHeaders,
-      'merchant_promotions?status=eq.active&source=eq.awin_api&select=promotion_id&order=promotion_id.asc',
+      'merchant_promotions?status=eq.active&source=eq.awin_api&select=promotion_id,advertiser_id&order=promotion_id.asc',
     );
   }
 
@@ -595,29 +640,31 @@ async function main() {
   }
 
   // Retire previously active AWIN promotions absent from a complete, full-region, fully-validated sync snapshot.
-  if (snapshotComplete && normalized.length > 0 && existingActive.length > 0) {
-    const seenPromoIds = new Set(merged.map((m) => String(m.promotion_id)));
-    const staleIds = existingActive
-      .map((r) => String(r.promotion_id || ''))
-      .filter((id) => id && !seenPromoIds.has(id) && /^[\w:.-]+$/.test(id));
-    if (existingActive.length >= 2 && staleIds.length >= existingActive.length * 0.5) {
-      console.warn(
-        `[promotions] skipping mass retirement (${staleIds.length}/${existingActive.length} >= 50% drop) to guard against partial upstream response`,
-      );
-    } else {
-      for (let i = 0; i < staleIds.length; i += 80) {
-        const chunk = staleIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
-        const expRes = await fetch(`${supaUrl}/rest/v1/merchant_promotions?promotion_id=in.(${encodeURIComponent(chunk)})&status=eq.active`, {
-          method: 'PATCH',
-          headers: { ...pgHeaders, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-          body: JSON.stringify({ status: 'expired', updated_at: nowIso }),
-        });
-        if (!expRes.ok) {
-          throw new Error(`promotions retirement PATCH failed: HTTP ${expRes.status} ${await expRes.text()}`);
-        }
+  const retirement = selectPromotionsToRetire({
+    snapshotComplete,
+    dachIds,
+    raw,
+    merged,
+    existingActive,
+  });
+  if (retirement.skippedReason === 'mass_retirement_guard') {
+    console.warn(
+      `[promotions] skipping mass retirement (${retirement.candidateCount}/${retirement.activeCount} >= 50% drop) to guard against partial upstream response`,
+    );
+  } else if (retirement.staleIds.length > 0) {
+    const { staleIds } = retirement;
+    for (let i = 0; i < staleIds.length; i += 80) {
+      const chunk = staleIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
+      const expRes = await fetch(`${supaUrl}/rest/v1/merchant_promotions?promotion_id=in.(${encodeURIComponent(chunk)})&status=eq.active`, {
+        method: 'PATCH',
+        headers: { ...pgHeaders, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+        body: JSON.stringify({ status: 'expired', updated_at: nowIso }),
+      });
+      if (!expRes.ok) {
+        throw new Error(`promotions retirement PATCH failed: HTTP ${expRes.status} ${await expRes.text()}`);
       }
-      if (staleIds.length > 0) console.log(`[promotions] retired ${staleIds.length} withdrawn promotions absent from feed`);
     }
+    console.log(`[promotions] retired ${staleIds.length} withdrawn promotions absent from feed`);
   }
 
   const pm = await matchAndUnlockAllowlistDeals({
@@ -643,5 +690,7 @@ module.exports = {
   inferMinSpend,
   parseRevokeArgs,
   mergeWithRevocations,
+  fetchAwinPromotions,
   preparePromotionsSyncSnapshot,
+  selectPromotionsToRetire,
 };

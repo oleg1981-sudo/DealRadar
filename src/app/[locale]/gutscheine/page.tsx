@@ -1,7 +1,8 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
-import { getAllActiveAndRevokedPromotions, type MerchantPromotion } from '@/lib/db/promotions.repo';
+import { getAllActiveAndRevokedPromotionsResult, type MerchantPromotion } from '@/lib/db/promotions.repo';
+import { supabaseConfigured } from '@/lib/db/supabase';
 import { partitionMerchantVoucherPromotions } from '@/lib/offers/voucher-hub';
 import { slugify } from '@/lib/utils/slug';
 import { siteUrl } from '@/lib/utils/site-url';
@@ -24,23 +25,34 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 export default async function VouchersDirectoryPage({ params }: Props) {
   setRequestLocale(params.locale);
   const t = await getTranslations({ locale: params.locale, namespace: 'vouchersHub' });
-  const promos = await getAllActiveAndRevokedPromotions();
+  const promoRes = await getAllActiveAndRevokedPromotionsResult();
+  if (supabaseConfigured() && !promoRes.ok) {
+    throw new Error('[vouchers-hub] promotions query failed');
+  }
+  const promos = promoRes.promotions;
   const nowMs = Date.now();
 
-  const groupedPromos = new Map<string, { slug: string; name: string; rows: MerchantPromotion[] }>();
+  const groupedPromos = new Map<
+    string,
+    { slug: string; name: string; realName: string | null; rows: MerchantPromotion[] }
+  >();
   for (const p of promos) {
     const key = p.advertiserId || slugify(p.advertiserName || 'merchant');
     const existing = groupedPromos.get(key);
-    const name = p.advertiserName || existing?.name || t('merchantFallback', { id: p.advertiserId });
-    const slug = slugify(name);
+    const realName = p.advertiserName || existing?.realName || null;
+    const name = realName || t('merchantFallback', { id: p.advertiserId });
+    // Use the stable numeric `advertiserId` as the URL slug whenever `advertiserName` is missing
+    // so localized labels like "Händler 42" never generate dead `/gutscheine/handler-42` links.
+    const slug = realName ? slugify(realName) : slugify(p.advertiserId || 'merchant');
     if (existing) {
-      if (!existing.name && p.advertiserName) {
+      if (!existing.realName && p.advertiserName) {
+        existing.realName = p.advertiserName;
         existing.name = p.advertiserName;
         existing.slug = slugify(p.advertiserName);
       }
       existing.rows.push(p);
     } else {
-      groupedPromos.set(key, { slug, name, rows: [p] });
+      groupedPromos.set(key, { slug, name, realName, rows: [p] });
     }
   }
 

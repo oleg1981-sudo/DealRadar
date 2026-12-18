@@ -664,10 +664,16 @@ export async function getAllDealSlugsResult(): Promise<SitemapDealsResult> {
     }
     const rows = (data ?? []) as { slug: string; country: string; lastmod: string | null }[];
     for (const r of rows) {
-      if (r.slug && !seenSlugs.has(r.slug)) {
-        seenSlugs.add(r.slug);
-        out.push({ slug: r.slug, country: r.country, lastmod: r.lastmod ?? null });
+      if (!r.slug || seenSlugs.has(r.slug)) {
+        // An empty or duplicate slug across OFFSET pages indicates concurrent rank shift mid-export;
+        // fail closed so sitemaps never silently drop trailing chunks into false 404s.
+        console.error(
+          `[deals.repo] getAllDealSlugs detected ${!r.slug ? 'missing' : `duplicate (${r.slug})`} slug at offset=${offset}; marking incomplete`,
+        );
+        return { deals: out, complete: false };
       }
+      seenSlugs.add(r.slug);
+      out.push({ slug: r.slug, country: r.country, lastmod: r.lastmod ?? null });
     }
     if (rows.length < pageSize) break; // catalogue smaller than the cap
   }

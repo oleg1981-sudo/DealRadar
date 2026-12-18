@@ -29,6 +29,20 @@ jobs:
     if: github.repository_owner == 'oleg1981-sudo'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: dealradar_clean_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d dealradar_clean_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v5
 
@@ -58,6 +72,21 @@ jobs:
 
       - name: Ensure psql is available
         run: psql --version || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+
+      # Pre-flight gate: prove fresh install + idempotent second apply against a disposable
+      # PostgreSQL 16 instance BEFORE touching production SUPABASE_DB_URL.
+      - name: Verify clean Postgres schema install & idempotent re-apply before production apply
+        env:
+          PGPASSWORD: ci_test_password
+        run: |
+          psql -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS dealradar_clean_test;" \
+            -c "CREATE DATABASE dealradar_clean_test;" \
+            -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN; END IF; END \$\$;"
+          psql -h 127.0.0.1 -p 5432 -U postgres -d dealradar_clean_test -v ON_ERROR_STOP=1 -f supabase/schema.sql
+          psql -h 127.0.0.1 -p 5432 -U postgres -d dealradar_clean_test -v ON_ERROR_STOP=1 -f supabase/schema.sql
+          psql -h 127.0.0.1 -p 5432 -U postgres -d dealradar_clean_test -v ON_ERROR_STOP=1 \
+            -c "SELECT count(*) FROM public.sitemap_deals(10, ARRAY['DE'], 0);"
 
       - name: Apply schema
         env:

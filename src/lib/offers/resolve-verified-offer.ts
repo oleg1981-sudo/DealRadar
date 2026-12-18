@@ -41,12 +41,12 @@ export interface VerifiedOfferSummary {
 
 const LIVE_VERIFY_FRESH_MS = 7 * 24 * 3600 * 1000;
 
-const MULTI_BUY_BUNDLE_RE =
+export const MULTI_BUY_BUNDLE_RE =
   /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st(?:[üu]|ue)ck))\b/i;
 
 // Conditional new-customer / first-order / newsletter-signup codes cannot honestly reduce headline
 // effective prices for all visitors or unlock 0%-discount allowlist listings.
-const NEW_CUSTOMER_ONLY_RE =
+export const NEW_CUSTOMER_ONLY_RE =
   /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|first[-\s]+time\s+(?:buyers?|customers?|shoppers?)\b|welcome[-\s]+(?:order|offer|code|discount|voucher|gutschein\w*|rabatt\w*|bonus\w*)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|begr(?:[üu]|ue)(?:ß|ss)ungs[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*|newsletter[-\s]*(?:anmeldung|registrierung|abo\w*|gutschein\w*|rabatt\w*|bonus\w*|code\w*)|(?:bei\s+)?(?:anmeldung|registrierung|eintragung)\s+(?:zum|f[üu]r\s+den|beim)\s+newsletter\b|sign[-\s]*up\s+(?:for|to)\s+(?:our\s+|the\s+)?newsletter\b|newsletter\s+sign[-\s]*up\b)/i;
 
 const GENERIC_TARGET_RE =
@@ -202,7 +202,7 @@ function matchesTargetPhrase(
 ): boolean {
   const rawTarget = rawPhrase
     .replace(/\b(?:mit\s+(?:dem\s+)?(?:code|gutschein\w*)?|with\s+(?:the\s+)?code)\b.*$/i, '')
-    .replace(/\b(?:ab|bei)\s+(?:einem\s+)?\d.*$/i, '')
+    .replace(/\b(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?\d.*$/i, '')
     .replace(/[!.:;]+$/, '')
     .trim();
   if (!rawTarget || GENERIC_TARGET_RE.test(rawTarget)) return true;
@@ -253,7 +253,20 @@ export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: Merchan
 
   const promoCur = (promo.currency || 'EUR').trim().toUpperCase();
   const dealCur = (deal.currency || 'EUR').trim().toUpperCase();
-  if (promoCur !== dealCur && (promo.discountType === 'fixed' || promo.minSpend != null)) {
+  if (promoCur !== dealCur) {
+    return false;
+  }
+  const fullTextForCurrency = `${title} ${description} ${terms}`;
+  if (
+    dealCur === 'EUR' &&
+    /(?:£|\bGBP\b|\bCHF\b|\$|\bUSD\b|\bPLN\b)/i.test(fullTextForCurrency) &&
+    !/(?:€|\bEUR\b|\bEuro\b)/i.test(fullTextForCurrency)
+  ) {
+    return false;
+  }
+
+  const effectiveMinSpend = promo.minSpend ?? extractInlineMinSpend(promo);
+  if (effectiveMinSpend != null && deal.salePrice < effectiveMinSpend) {
     return false;
   }
 
@@ -353,12 +366,60 @@ export function extractMaxSavingsCapEur(
   return caps.length > 0 ? Math.min(...caps) : null;
 }
 
+const INLINE_SPEND_NOUN = '(?:mbw|mindestbestellwert|bestellwert|einkaufswert|warenwert|umsatz)';
+const INLINE_AMT_TOKEN = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,5}(?:[.,]\\d{1,2})?)(?:,-)?';
+const INLINE_CUR_TOKEN = '(?:€|EUR\\b|Euro\\b)';
+
+export function extractInlineMinSpend(
+  promo: Pick<MerchantPromotion, 'title' | 'description' | 'terms'>,
+): number | null {
+  const raw = `${promo.title || ''} ${promo.description || ''} ${promo.terms || ''}`;
+  if (!raw.trim()) return null;
+  const cleaned = prepareExclusionText(raw)
+    .replace(
+      /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcludes?\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*[^\n.;!]{2,260}/gi,
+      ' ',
+    )
+    .replace(
+      /(?:^|[\n.;!])\s*[^\n.;!:]{2,160}?\s+\b(?:sind|ist|werden|bleiben|are|is)\b[^\n.;!]{0,60}?\b(?:ausgeschlossen|ausgenommen|excluded)\b/gi,
+      ' ',
+    );
+  const patterns = [
+    new RegExp(
+      `\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${INLINE_SPEND_NOUN}(?:\\s+von)?\\s*)?${INLINE_AMT_TOKEN}\\s*${INLINE_CUR_TOKEN}(?:\\s*${INLINE_SPEND_NOUN})?`,
+      'i',
+    ),
+    new RegExp(`${INLINE_SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${INLINE_AMT_TOKEN}\\s*${INLINE_CUR_TOKEN}?`, 'i'),
+    new RegExp(
+      `min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${INLINE_CUR_TOKEN}?\\s*${INLINE_AMT_TOKEN}\\s*${INLINE_CUR_TOKEN}?`,
+      'i',
+    ),
+  ];
+  for (const re of patterns) {
+    const m = cleaned.match(re);
+    if (m) {
+      const val = parseCapAmountEur(m[1]);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  }
+  return null;
+}
+
 export function computeVoucherSavings(salePrice: number, promo: MerchantPromotion, dealCurrency = 'EUR'): number {
   if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
   const promoCur = (promo.currency || 'EUR').trim().toUpperCase();
   const targetCur = (dealCurrency || 'EUR').trim().toUpperCase();
-  if (promoCur !== targetCur && (promo.discountType === 'fixed' || promo.minSpend != null)) return 0;
-  if (promo.minSpend != null && salePrice < promo.minSpend) return 0;
+  if (promoCur !== targetCur) return 0;
+  const fullTextForCurrency = `${promo.title || ''} ${promo.description || ''} ${promo.terms || ''}`;
+  if (
+    targetCur === 'EUR' &&
+    /(?:£|\bGBP\b|\bCHF\b|\$|\bUSD\b|\bPLN\b)/i.test(fullTextForCurrency) &&
+    !/(?:€|\bEUR\b|\bEuro\b)/i.test(fullTextForCurrency)
+  ) {
+    return 0;
+  }
+  const effectiveMinSpend = promo.minSpend ?? extractInlineMinSpend(promo);
+  if (effectiveMinSpend != null && salePrice < effectiveMinSpend) return 0;
   if (promo.discountType === 'percentage') {
     if (promo.discountValue > 70) return 0;
     const rawSavings = salePrice * (promo.discountValue / 100);

@@ -4,7 +4,8 @@ import { CURATED_SETUPS, resolveSetupItems } from '@/lib/tools/setups';
 import { siteUrl } from '@/lib/utils/site-url';
 
 // Child sitemaps of the /sitemap.xml index: static.xml + deals-N.xml (1-based).
-export const revalidate = 3600;
+// Use force-dynamic so Next 14 RouteHandler ISR never caches a fail-closed 503 or degraded static.xml.
+export const dynamic = 'force-dynamic';
 
 export async function GET(_req: Request, { params }: { params: { file: string } }) {
   const { file } = params;

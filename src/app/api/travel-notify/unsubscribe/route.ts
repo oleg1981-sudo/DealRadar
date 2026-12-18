@@ -15,7 +15,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getTranslations } from 'next-intl/server';
 import { routing } from '@/i18n/routing';
 import { unsubscribePageHtml } from '@/lib/email/unsubscribe-page';
-import { unsubscribeTravelSignup, TRAVEL_LAUNCH_SCOPE } from '@/lib/db/travel-signups.repo';
+import {
+  unsubscribeTravelSignupWithOutcome,
+  TRAVEL_LAUNCH_SCOPE,
+} from '@/lib/db/travel-signups.repo';
 import { verifyUnsubscribeToken } from '@/lib/utils/crypto';
 
 export const runtime = 'nodejs';
@@ -91,17 +94,21 @@ export async function POST(req: NextRequest) {
     /* not a one-click body */
   }
 
-  const ok = await unsubscribeTravelSignup(email, token);
+  const outcome = await unsubscribeTravelSignupWithOutcome(email, token);
+  const status = outcome === 'ok' ? 200 : outcome === 'invalid_token' ? 400 : 500;
+  const cacheHeaders = outcome === 'db_error' ? { 'Cache-Control': 'private, no-store' } : undefined;
 
   if (isOneClick) {
-    return new NextResponse(ok ? 'unsubscribed' : 'invalid token', {
-      status: ok ? 200 : 400,
-      headers: { 'content-type': 'text/plain; charset=utf-8' },
+    const bodyText =
+      outcome === 'ok' ? 'unsubscribed' : outcome === 'invalid_token' ? 'invalid token' : 'temporary error';
+    return new NextResponse(bodyText, {
+      status,
+      headers: { 'content-type': 'text/plain; charset=utf-8', ...cacheHeaders },
     });
   }
 
-  return new NextResponse(await renderPage(locale, ok ? 'success' : 'error'), {
-    status: ok ? 200 : 400,
-    headers: { 'content-type': 'text/html; charset=utf-8' },
+  return new NextResponse(await renderPage(locale, outcome === 'ok' ? 'success' : 'error'), {
+    status,
+    headers: { 'content-type': 'text/html; charset=utf-8', ...cacheHeaders },
   });
 }

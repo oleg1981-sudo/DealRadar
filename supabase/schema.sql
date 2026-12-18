@@ -172,11 +172,13 @@ create table if not exists public.travel_signups (
   -- Mirrors price_alerts: without it "notified more than N days ago" is not
   -- expressible and a served row would sit until the full 365-day cap.
   notified_at timestamptz,
+  delivery_claimed_at timestamptz,
   created_at  timestamptz not null default now(),
   unique (email)
 );
 
 alter table public.travel_signups enable row level security;
+alter table public.travel_signups add column if not exists delivery_claimed_at timestamptz;
 
 -- Migration Additions: Product Metadata & History Extensions
 alter table public.deals

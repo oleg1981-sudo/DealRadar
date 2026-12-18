@@ -5,7 +5,8 @@ import Link from 'next/link';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
 import { getDealBySlug, getRelatedDealPool } from '@/lib/db/deals.repo';
 import { enrichDealCards } from '@/lib/db/deal-index.repo';
-import { getPromotionsForMerchant } from '@/lib/db/promotions.repo';
+import { getPromotionsForMerchantResult } from '@/lib/db/promotions.repo';
+import { supabaseConfigured } from '@/lib/db/supabase';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import type { CategorySlug, CountryCode, NormalizedDeal } from '@/lib/providers/types';
 import { formatPrice, formatDiscount } from '@/lib/utils/format';
@@ -77,10 +78,20 @@ const getRelatedPoolCached = unstable_cache(
   { revalidate: 900 },
 );
 const getMerchantPromotionsCached = unstable_cache(
-  (merchantId: string) => getPromotionsForMerchant(merchantId),
+  async (merchantId: string) => {
+    const res = await getPromotionsForMerchantResult(merchantId);
+    if (supabaseConfigured() && !res.ok) {
+      throw new Error(`[deal-pdp] promotions read failed for advertiser ${merchantId}`);
+    }
+    return res.promotions;
+  },
   ['merchant-promotions'],
   { revalidate: 900 },
 );
+
+// Must cover ISR revalidate (900s) + CDN stale-while-revalidate (60s in next.config.mjs)
+// so a cached static HTML response never outlives an embedded voucher's expiry timestamp.
+const HTML_VOUCHER_CACHE_HORIZON_MS = (revalidate + 60) * 1000;
 
 /** [FR-SEO-2] JSON-LD `availability` must derive from deal state, never a
  *  constant: hidden (gone/sold-out per the daily live-shop verifier) reports
@@ -153,11 +164,32 @@ export default async function DealDetailPage({ params }: Props) {
   const tCat = await getTranslations('categories');
 
   const advId = deal.merchantId || (deal.productId.match(/^awin:[A-Z]{2}:adv(\d+):/)?.[1] ?? null);
-  const [history, relatedPool, promotions] = await Promise.all([
-    getHistory(deal.productId, deal.currency).catch(() => []),
+  const [history, relatedPool, rawPromotions] = await Promise.all([
+    supabaseConfigured()
+      ? getHistory(deal.productId, deal.currency)
+      : getHistory(deal.productId, deal.currency).catch(() => []),
     getRelatedPoolCached(deal.country, deal.category, deal.brand ?? '').catch(() => []),
-    advId ? getMerchantPromotionsCached(advId).catch(() => []) : Promise.resolve([]),
+    advId
+      ? supabaseConfigured()
+        ? getMerchantPromotionsCached(advId)
+        : getMerchantPromotionsCached(advId).catch(() => [])
+      : Promise.resolve([]),
   ]);
+  const renderNowMs = Date.now();
+  const promotions = rawPromotions.filter((p) => {
+    if (p.status !== 'active') return true;
+    if (p.startsAt && Number.isFinite(Date.parse(p.startsAt)) && Date.parse(p.startsAt) > renderNowMs) {
+      return false;
+    }
+    if (
+      p.endsAt &&
+      Number.isFinite(Date.parse(p.endsAt)) &&
+      Date.parse(p.endsAt) - renderNowMs <= HTML_VOUCHER_CACHE_HORIZON_MS
+    ) {
+      return false;
+    }
+    return true;
+  });
   const offer = resolveVerifiedOffer({ deal, history, promotions, baseUrl: BASE_URL });
   const relatedDeals = relatedPool.filter((d) => d.productId !== deal.productId).slice(0, 8);
   const recorded = history.map((p) => p.salePrice);

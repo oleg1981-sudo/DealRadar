@@ -77,6 +77,10 @@ export const TRAVEL_LAUNCH_SCOPE = 'travel-launch';
 /** Cap on rows handled in a single dispatch, so one run cannot be unbounded. */
 const DEFAULT_LIMIT = 500;
 const REST_PAGE = 900;
+const DELIVERY_CLAIM_TTL_MS = 15 * 60_000;
+const FINALIZE_QUARANTINE_TTL_MS = 30 * 24 * 3600_000;
+
+export type TravelUnsubscribeOutcome = 'ok' | 'invalid_token' | 'db_error';
 
 export interface LaunchDispatch {
   dryRun: boolean;
@@ -163,10 +167,38 @@ export async function notifyTravelLaunch(
       continue;
     }
 
+    // Atomically claim the row before sending so concurrent dispatchers cannot double-send
+    // and rows unsubscribed (deleted) after pagination are never mailed.
+    const claimNow = new Date();
+    const claimIso = claimNow.toISOString();
+    const staleClaimIso = new Date(claimNow.getTime() - DELIVERY_CLAIM_TTL_MS).toISOString();
+    let claimQ = supabase()
+      .from(TABLE)
+      .update({ delivery_claimed_at: claimIso })
+      .eq('id', row.id)
+      .eq('notified', false);
+    if (typeof (claimQ as { or?: unknown }).or === 'function') {
+      claimQ = (claimQ as { or: (f: string) => typeof claimQ }).or(
+        `delivery_claimed_at.is.null,delivery_claimed_at.lt.${staleClaimIso}`,
+      );
+    }
+    const claimRes =
+      typeof (claimQ as { select?: unknown }).select === 'function' ? await claimQ.select('id') : await claimQ;
+    if (claimRes?.error) {
+      console.error(`[travel-signups.repo] failed to claim ${String(row.id)}:`, claimRes.error.message);
+      out.failed++;
+      continue;
+    }
+    const claimed = (claimRes as { data?: unknown[] }).data;
+    if (Array.isArray(claimed) && claimed.length === 0) {
+      continue;
+    }
+
     const ok = await sendEmail({
       to: email,
       subject,
       html,
+      idempotencyKey: `travel-launch:${String(row.id)}`,
       // RFC 8058 one-click. Not legally mandated on its own, but Gmail and
       // Yahoo require it of bulk senders, and ePrivacy Art. 13(2) requires the
       // opt-out this header exposes.
@@ -177,25 +209,56 @@ export async function notifyTravelLaunch(
     });
 
     if (ok) {
-      const updQ = supabase()
-        .from(TABLE)
-        .update({ notified: true, notified_at: new Date().toISOString() })
-        .eq('id', row.id)
-        .eq('notified', false);
-      const updRes =
-        typeof (updQ as { select?: unknown }).select === 'function' ? await updQ.select('id') : await updQ;
-      const affected = (updRes as { data?: unknown[] }).data;
-      if (updRes?.error || (Array.isArray(affected) && affected.length === 0)) {
-        console.error(
-          `[travel-signups.repo] sent email for ${String(row.id)} but failed to mark notified=true:`,
-          updRes?.error?.message ?? '0 rows updated',
-        );
-        out.failed++;
-      } else {
+      let finalized = false;
+      let lastErr = 'unknown error';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const updQ = supabase()
+          .from(TABLE)
+          .update({ notified: true, notified_at: new Date().toISOString(), delivery_claimed_at: null })
+          .eq('id', row.id)
+          .eq('notified', false)
+          .eq('delivery_claimed_at', claimIso);
+        const updRes =
+          typeof (updQ as { select?: unknown }).select === 'function' ? await updQ.select('id') : await updQ;
+        const affected = (updRes as { data?: unknown[] }).data;
+        if (!updRes?.error && (!Array.isArray(affected) || affected.length > 0)) {
+          finalized = true;
+          break;
+        }
+        lastErr = updRes?.error?.message ?? '0 rows updated';
+        if (!updRes?.error) break;
+      }
+      if (finalized) {
         out.sent++;
+      } else {
+        console.error(
+          `[travel-signups.repo] sent email for ${String(row.id)} but failed to mark notified=true: ${lastErr}`,
+        );
+        try {
+          const quarantineIso = new Date(Date.now() + FINALIZE_QUARANTINE_TTL_MS).toISOString();
+          await supabase()
+            .from(TABLE)
+            .update({ delivery_claimed_at: quarantineIso })
+            .eq('id', row.id)
+            .eq('notified', false)
+            .eq('delivery_claimed_at', claimIso);
+        } catch {
+          // Best-effort quarantine extension.
+        }
+        out.failed++;
       }
     } else {
       out.failed++;
+      try {
+        await supabase()
+          .from(TABLE)
+          .update({ delivery_claimed_at: null })
+          .eq('id', row.id)
+          .eq('notified', false)
+          .eq('delivery_claimed_at', claimIso);
+      } catch {
+        // Best-effort lease release.
+      }
     }
   }
 
@@ -208,14 +271,34 @@ export async function notifyTravelLaunch(
  * nothing worth keeping once they have — which also serves GDPR Art. 17.
  * Idempotent: a valid token succeeds even if the row is already gone.
  */
-export async function unsubscribeTravelSignup(email: string, token: string): Promise<boolean> {
-  if (!verifyUnsubscribeToken(email, TRAVEL_LAUNCH_SCOPE, token)) return false;
-  if (supabaseConfigured()) {
+export async function unsubscribeTravelSignupWithOutcome(
+  email: string,
+  token: string,
+): Promise<TravelUnsubscribeOutcome> {
+  if (!verifyUnsubscribeToken(email, TRAVEL_LAUNCH_SCOPE, token)) return 'invalid_token';
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      console.error('[travel-signups] unsubscribe failed: Supabase is not configured in production');
+      return 'db_error';
+    }
+    return 'ok';
+  }
+  try {
     const { error } = await supabase()
       .from(TABLE)
       .delete()
       .eq('email', email.toLowerCase().trim());
-    if (error) console.error('[travel-signups] unsubscribe delete failed:', error.message);
+    if (error) {
+      console.error('[travel-signups] unsubscribe delete failed:', error.message);
+      return 'db_error';
+    }
+    return 'ok';
+  } catch (err) {
+    console.error('[travel-signups] unsubscribe delete threw:', err instanceof Error ? err.message : String(err));
+    return 'db_error';
   }
-  return true;
+}
+
+export async function unsubscribeTravelSignup(email: string, token: string): Promise<boolean> {
+  return (await unsubscribeTravelSignupWithOutcome(email, token)) === 'ok';
 }

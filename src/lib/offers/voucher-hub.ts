@@ -1,10 +1,8 @@
 import type { MerchantPromotion } from '@/lib/db/promotions.repo';
+import { MULTI_BUY_BUNDLE_RE, NEW_CUSTOMER_ONLY_RE } from '@/lib/offers/resolve-verified-offer';
 
 const PUBLISHER_NOTICE_RE =
   /(?:\bnew\s+tracking\s+links?\b|\btracking[-\s]*links?\b.*\buse\s+this\b|\buse\s+this\s+tracking\b|\bupdate\s+your\s+(?:tracking\s+)?links?\b|\baffiliate[-\s]*partner\s+update\b|\bnew\s+banners?\s+(?:available|uploaded|online)\b|\bneue\s+werbemittel\b|\bbanner[-\s]*update\b|\bcommission\s+(?:increase|update)\b|\bprovisions[-\s]*erh(?:[öo]|oe)hung\b|\bdeeplink[-\s]*generator\b)/i;
-
-const CODELESS_SIGNUP_GATE_RE =
-  /\b(?:newsletter[-\s]*(?:anmeldung|registrierung|abo\w*)|bei\s+anmeldung\s+zum\s+newsletter|sign\s*up\s+for\s+(?:our\s+)?newsletter|neukund\w*|first[-\s]+order)\b/i;
 
 export function isPublisherInternalNotice(p: Pick<MerchantPromotion, 'title' | 'description' | 'terms'>): boolean {
   const hay = `${p.title || ''} ${p.description || ''} ${p.terms || ''}`;
@@ -20,11 +18,18 @@ export function isShopperOfferPromotion(p: MerchantPromotion): boolean {
   if (!p.title || !p.title.trim()) return false;
   if (isPublisherInternalNotice(p)) return false;
 
+  const fullText = `${p.title} ${p.description || ''} ${p.terms || ''}`;
+  if (
+    /(?:£|\bGBP\b|\bCHF\b|\$|\bUSD\b|\bPLN\b)/i.test(fullText) &&
+    !/(?:€|\bEUR\b|\bEuro\b)/i.test(fullText)
+  ) {
+    return false;
+  }
+
   const hasCode = Boolean(p.code && p.code.trim());
   if (hasCode) return true;
 
-  const fullText = `${p.title} ${p.description || ''} ${p.terms || ''}`;
-  if (CODELESS_SIGNUP_GATE_RE.test(fullText)) return false;
+  if (NEW_CUSTOMER_ONLY_RE.test(fullText) || MULTI_BUY_BUNDLE_RE.test(fullText)) return false;
 
   const hasQuantifiedDiscount =
     (p.discountType === 'percentage' && p.discountValue != null && p.discountValue > 0 && p.discountValue <= 70) ||

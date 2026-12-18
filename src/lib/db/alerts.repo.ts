@@ -133,7 +133,11 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
 
   const nowIso = new Date().toISOString();
   const resolvedProductName = canonicalDeal.productName.slice(0, 300);
-  const resolvedCurrency = canonicalDeal.currency || 'EUR';
+  const resolvedCurrency = (canonicalDeal.currency || 'EUR').trim().toUpperCase();
+  const submittedCurrency = typeof a.currency === 'string' ? a.currency.trim().toUpperCase() : '';
+  if (submittedCurrency && submittedCurrency !== resolvedCurrency) {
+    throw new Error('currency_mismatch');
+  }
   const requestedTargetPrice =
     Number.isFinite(a.targetPrice) && a.targetPrice > 0
       ? Math.min(a.targetPrice, canonicalDeal.salePrice)
@@ -310,14 +314,26 @@ async function finalizeDeliveredAlert(alertId: unknown, claimIso: string): Promi
   // Quarantine the lease far into the future so an unfinalized delivered email cannot re-send 15 minutes later.
   try {
     const quarantineIso = new Date(Date.now() + FINALIZE_QUARANTINE_TTL_MS).toISOString();
-    await supabase()
+    const quarQ = supabase()
       .from(TABLE)
       .update({ delivery_claimed_at: quarantineIso })
       .eq('id', alertId)
       .eq('notified', false)
       .eq('delivery_claimed_at', claimIso);
-  } catch {
-    // Best-effort quarantine extension.
+    const quarRes =
+      typeof (quarQ as { select?: unknown }).select === 'function' ? await quarQ.select('id') : await quarQ;
+    const quarAffected = (quarRes as { data?: unknown[] }).data;
+    if (quarRes?.error || (Array.isArray(quarAffected) && quarAffected.length === 0)) {
+      console.error(
+        `[alerts.repo] failed to quarantine unfinalized alert ${String(alertId)}:`,
+        quarRes?.error?.message ?? '0 rows updated',
+      );
+    }
+  } catch (err) {
+    console.error(
+      `[alerts.repo] exception quarantining unfinalized alert ${String(alertId)}:`,
+      err instanceof Error ? err.message : String(err),
+    );
   }
   return false;
 }
@@ -384,6 +400,8 @@ export async function notifyPriceDropsWithStats(deals: NormalizedDeal[]): Promis
 
     // Acquire an expiring delivery lease BEFORE sending while keeping `notified = false`
     // so the row stays counted against the 50-active-alert cap until delivery succeeds.
+    // Bind `target_price` and subscription generation (`created_at` / `currency`) into the atomic claim
+    // so an in-flight worker can never consume a subscription rearmed at a different threshold.
     const claimNow = new Date();
     const claimIso = claimNow.toISOString();
     const staleClaimIso = new Date(claimNow.getTime() - DELIVERY_CLAIM_TTL_MS).toISOString();
@@ -392,21 +410,49 @@ export async function notifyPriceDropsWithStats(deals: NormalizedDeal[]): Promis
       .update({ delivery_claimed_at: claimIso })
       .eq('id', row.id)
       .eq('confirmed', true)
-      .eq('notified', false);
+      .eq('notified', false)
+      .eq('target_price', row.target_price);
+    if (row.created_at !== undefined && row.created_at !== null) {
+      claimQ = claimQ.eq('created_at', row.created_at);
+    }
+    if (row.currency !== undefined && row.currency !== null) {
+      claimQ = claimQ.eq('currency', row.currency);
+    }
     if (typeof (claimQ as { or?: unknown }).or === 'function') {
       claimQ = (claimQ as { or: (f: string) => typeof claimQ }).or(
         `delivery_claimed_at.is.null,delivery_claimed_at.lt.${staleClaimIso}`,
       );
     }
     const claimRes =
-      typeof (claimQ as { select?: unknown }).select === 'function' ? await claimQ.select('id') : await claimQ;
+      typeof (claimQ as { select?: unknown }).select === 'function'
+        ? await claimQ.select('id, target_price, currency, created_at')
+        : await claimQ;
     if (claimRes.error) {
       console.error(`[alerts.repo] failed to claim alert ${String(row.id)}: ${claimRes.error.message}`);
       failed++;
       continue;
     }
-    if (Array.isArray((claimRes as { data?: unknown[] }).data) && (claimRes as { data: unknown[] }).data.length === 0) {
-      continue;
+    const claimedRows = (claimRes as { data?: Record<string, unknown>[] }).data;
+    if (Array.isArray(claimedRows)) {
+      if (claimedRows.length === 0) {
+        continue;
+      }
+      const claimed = claimedRows[0];
+      const claimedTarget = claimed?.target_price !== undefined ? Number(claimed.target_price) : targetPrice;
+      const claimedCurrency =
+        claimed?.currency !== undefined && claimed?.currency !== null
+          ? String(claimed.currency).trim().toUpperCase()
+          : row.currency
+            ? String(row.currency).trim().toUpperCase()
+            : '';
+      if (
+        !Number.isFinite(claimedTarget) ||
+        deal.salePrice >= claimedTarget ||
+        (claimedCurrency && claimedCurrency !== String(deal.currency || 'EUR').trim().toUpperCase())
+      ) {
+        await releaseDeliveryClaim(row.id, claimIso);
+        continue;
+      }
     }
 
     let ok = false;

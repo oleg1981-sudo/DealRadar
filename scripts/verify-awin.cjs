@@ -181,12 +181,9 @@ function toState(obj, v, hasStock, inCents = true) {
   if (price == null || !Number.isFinite(price) || price <= 0) {
     return { error: 'no-price' };
   }
-  const explicitAvail =
-    typeof v?.available === 'boolean'
-      ? v.available
-      : typeof obj?.available === 'boolean'
-        ? obj.available
-        : null;
+  // Never inherit product-level `obj.available`: on multi-variant Shopify payloads, `obj.available === true`
+  // only means *some* sibling variant is in stock, not the selected variant `v`.
+  const explicitAvail = typeof v?.available === 'boolean' ? v.available : null;
   return {
     ok: true,
     available: hasStock ? explicitAvail : null,
@@ -716,17 +713,25 @@ function decideVerifyAction(deal, want, contentFields = {}) {
   }
 
   const isCategoryDefaulted = Boolean(deal?.feed_attrs && deal.feed_attrs._category_defaulted === 'true');
-  const unknownStockAfterOos =
-    isHidden && deal?.last_verify_outcome === 'out-of-stock' && want.available === null;
+  const prevOutcome = deal?.last_verify_outcome || null;
+  const requiresPositiveStockProof =
+    isHidden &&
+    want.available !== true &&
+    (prevOutcome === 'out-of-stock' ||
+      prevOutcome === 'gone' ||
+      prevOutcome === 'fetch-error' ||
+      prevOutcome === 'no-price');
 
   if (
     (want.outcome === 'no-discount' && isHidden && (!deal.first_published_at || isZeroDiscountAllowlistRow(deal))) ||
     (isHidden && isCategoryDefaulted) ||
-    unknownStockAfterOos
+    requiresPositiveStockProof
   ) {
     // Never resurrect never-published rows, defaulted-category rows, expired/revoked-voucher 0% allowlist
-    // rows, or previously out-of-stock rows whose live stock is unknown (`available: null`); track price/content only.
-    const nextOutcome = unknownStockAfterOos ? 'out-of-stock' : (want.outcome || 'ok-live');
+    // rows, or hidden unavailable/error rows without explicit variant-level `available === true`; track price/content only.
+    const nextOutcome = requiresPositiveStockProof
+      ? (prevOutcome || 'out-of-stock')
+      : (want.outcome || 'ok-live');
     const track = { ...contentFields };
     if (want.sale > 0) {
       if (want.sale !== Number(deal.sale_price)) track.sale_price = want.sale;
@@ -1064,9 +1069,12 @@ if (IS_MAIN) (async () => {
         errKinds[live.error] = (errKinds[live.error] || 0) + 1;
         consec = live.blocked ? consec + 1 : 0;
         // Record the failed outcome alongside the rotation watermark so failed sweeps
-        // never renew the 72h ingest price freeze or display a fresh verification badge.
+        // never renew the 72h ingest price freeze or display a fresh verification badge,
+        // while preserving authoritative unavailable outcomes (`out-of-stock` / `gone`) on hidden rows.
         const failedOutcome = live.error === 'no-price' ? 'no-price' : 'fetch-error';
-        if (contentCols && deal.last_verify_outcome !== failedOutcome) {
+        const preserveUnavailable =
+          isHidden && (deal.last_verify_outcome === 'out-of-stock' || deal.last_verify_outcome === 'gone');
+        if (contentCols && !preserveUnavailable && deal.last_verify_outcome !== failedOutcome) {
           queuePatch(deal.product_id, {}, 'content', false, failedOutcome);
         } else {
           queueVerifiedOnly(deal.product_id);

@@ -1,8 +1,8 @@
 import { sitemapIndexWithStatus, XML_HEADERS } from '@/lib/seo/sitemaps';
 
-// Deals ingest hourly out-of-band; regenerate so new chunks appear without a
-// deploy. The index is tiny (one <sitemap> entry per 500 deals).
-export const revalidate = 3600;
+// Dynamic route handler (never Next.js RouteHandler ISR `revalidate = 3600`, which caches
+// returned 503 responses in Next 14). Healthy snapshots are cached in-memory and via CDN s-maxage.
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
   const { xml, complete } = await sitemapIndexWithStatus();

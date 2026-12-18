@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDealByProductId, getDealBySlug, queryDeals } from '@/lib/db/deals.repo';
 import { lookupDealsByGtin } from '@/lib/db/gtin';
 import { queryPriceHistory } from '@/lib/db/price-history.repo';
-import { getAllActiveAndRevokedPromotions, getPromotionsForMerchant } from '@/lib/db/promotions.repo';
+import * as promotionsRepo from '@/lib/db/promotions.repo';
 import { rateLimitPublicApi } from '@/lib/cache/redis';
 import { isActiveCountry } from '@/lib/geo/countries';
 import {
@@ -21,6 +21,37 @@ export const runtime = 'nodejs';
 const PROTOCOL_VERSION = '2025-03-26';
 const DISCLOSURE =
   'DealRadar may earn a commission when users buy via /go/<slug> links, at no extra cost to the buyer.';
+
+async function loadMerchantPromotionsStrict(advertiserId: string | null | undefined) {
+  if (!advertiserId) return [];
+  let hasResultFn = false;
+  try {
+    hasResultFn = typeof promotionsRepo.getPromotionsForMerchantResult === 'function';
+  } catch {
+    hasResultFn = false;
+  }
+  if (hasResultFn) {
+    const res = await promotionsRepo.getPromotionsForMerchantResult(advertiserId);
+    if (!res.ok) throw new Error('promotions_read_failed');
+    return res.promotions;
+  }
+  return promotionsRepo.getPromotionsForMerchant(advertiserId);
+}
+
+async function loadAllPromotionsStrict() {
+  let hasResultFn = false;
+  try {
+    hasResultFn = typeof promotionsRepo.getAllActiveAndRevokedPromotionsResult === 'function';
+  } catch {
+    hasResultFn = false;
+  }
+  if (hasResultFn) {
+    const res = await promotionsRepo.getAllActiveAndRevokedPromotionsResult();
+    if (!res.ok) throw new Error('promotions_read_failed');
+    return res.promotions;
+  }
+  return promotionsRepo.getAllActiveAndRevokedPromotions();
+}
 
 const TOOLS = [
   {
@@ -205,9 +236,9 @@ async function runTool(name: string, args: Record<string, unknown>) {
     }
     if (!deal) return { found: false, offers: [] };
     const [history, promos] = await Promise.all([
-      queryPriceHistory(deal.productId, 90, deal.currency).catch(() => []),
+      queryPriceHistory(deal.productId, 90, deal.currency),
       (deal.merchantId || extractAdvertiserId(deal))
-        ? getPromotionsForMerchant(deal.merchantId || extractAdvertiserId(deal)).catch(() => [])
+        ? loadMerchantPromotionsStrict(deal.merchantId || extractAdvertiserId(deal))
         : Promise.resolve([]),
     ]);
     const offer = resolveVerifiedOffer({ deal, history, promotions: promos, baseUrl: base });
@@ -247,7 +278,7 @@ async function runTool(name: string, args: Record<string, unknown>) {
     // Require a resolved deal so history is strictly scoped to its canonical currency.
     if (!deal) return { found: false, points: [] };
     const pid = deal.productId;
-    const history = await queryPriceHistory(pid, 90, deal.currency).catch(() => []);
+    const history = await queryPriceHistory(pid, 90, deal.currency);
     const offer = resolveVerifiedOffer({ deal, history, promotions: [], baseUrl: base });
     const prices = history.map((h) => h.salePrice);
     return {
@@ -303,8 +334,8 @@ async function runTool(name: string, args: Record<string, unknown>) {
     }
 
     let promos = advertiserId
-      ? await getPromotionsForMerchant(advertiserId).catch(() => [])
-      : await getAllActiveAndRevokedPromotions().catch(() => []);
+      ? await loadMerchantPromotionsStrict(advertiserId)
+      : await loadAllPromotionsStrict();
     if (!advertiserId && merchantArg) {
       const needleLower = merchantArg.toLowerCase();
       const exactAdvIds = new Set(
@@ -360,10 +391,9 @@ async function runTool(name: string, args: Record<string, unknown>) {
             !revokedKeys.has(`${p.advertiserId || ''}:${p.code!.trim().toUpperCase()}`) &&
             (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
             (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs) &&
-            (!deal ||
-              ((p.minSpend == null || deal.salePrice >= p.minSpend) &&
-                computeVoucherSavings(deal.salePrice, p) > 0 &&
-                isPromotionApplicableToDeal(deal, p))),
+            (deal
+              ? computeVoucherSavings(deal.salePrice, p, deal.currency) > 0 && isPromotionApplicableToDeal(deal, p)
+              : (p.currency || 'EUR').trim().toUpperCase() === 'EUR'),
         );
     const resolvedMerchantLabel =
       deal?.shopName ||

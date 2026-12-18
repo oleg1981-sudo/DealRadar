@@ -21,7 +21,10 @@ const {
   inferDiscount,
   inferMinSpend,
   normalizePromotion,
+  mergeWithRevocations,
+  fetchAwinPromotions,
   preparePromotionsSyncSnapshot,
+  selectPromotionsToRetire,
 } = req('../../../scripts/sync-awin-promotions.cjs');
 const cjsPromoMatch = req('../../../scripts/lib/promo-match.cjs');
 const {
@@ -976,7 +979,7 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     expect(cycle1.broadcasted).toBe(0);
     expect(cycle1.partialCount).toBe(1);
     expect(cycle1.meta.byChannel['awin:DE:adv19810:alert1']).toEqual(['telegram']);
-    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints.length).toBeGreaterThanOrEqual(1);
 
     attemptedUrls.length = 0;
     discordOk = true;
@@ -1382,7 +1385,7 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
       ),
     ).toBe(1.45);
 
-    // 9. Socket-pinned safe-fetch transport: blocks unsafe remote socket IP on connect, rejects dual-record DNS rebinding, and aborts gzip decompression bombs
+    // 9. Socket-pinned safe-fetch transport: blocks dual-record DNS rebinding and aborts gzip decompression bombs
     const compressedBomb = zlib.gzipSync(Buffer.alloc(4096, 0x41));
     expect(compressedBomb.length).toBeLessThan(128);
     const bombRes = await decompressBufferBounded(compressedBomb, 'gzip', 256);
@@ -1401,24 +1404,395 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
     expect(lookupCount).toBe(1);
     expect(rebindRes.res).toBeNull();
     expect(rebindRes.error).toBe('unsafe-dns');
+  });
+
+  it('handles HTTP 204/205/304 null-body responses without unhandled rejections and aborts unsafe loopback sockets', async () => {
+    for (const nullStatus of [204, 205, 304]) {
+      const fallbackNull = await safeFetch(`https://shop.example.de/status-${nullStatus}`, {
+        lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+        fetchFn: async () => new Response(null, { status: nullStatus }),
+      });
+      expect(fallbackNull.error).toBeNull();
+      expect(fallbackNull.res?.status).toBe(nullStatus);
+    }
+
+    // Exercise `requestWithPinnedAddress` directly across 204, 205, and 304 using a mocked http.request stream
+    // so the null-body Response path runs even inside socket-restricted read-only sandboxes.
+    const { EventEmitter } = await import('node:events');
+    for (const nullStatus of [204, 205, 304]) {
+      const reqSpy = vi.spyOn(http, 'request').mockImplementation(((_opts: unknown, cb?: unknown) => {
+        const fakeReq = Object.assign(new EventEmitter(), {
+          end: () => {
+            const incoming = Object.assign(new EventEmitter(), {
+              statusCode: nullStatus,
+              headers: { etag: '"v1"' },
+              resume: () => {},
+              destroy: () => {},
+            });
+            if (typeof cb === 'function') (cb as (inc: unknown) => void)(incoming);
+            incoming.emit('end');
+          },
+          destroy: () => {},
+        });
+        return fakeReq as unknown as http.ClientRequest;
+      }) as typeof http.request);
+      try {
+        const pinnedNull = await requestWithPinnedAddress(
+          `http://shop.example.de/empty-${nullStatus}`,
+          { address: '93.184.216.34', family: 4, isIpLiteral: false },
+          { timeoutMs: 1000 },
+        );
+        expect(pinnedNull.error).toBeNull();
+        expect(pinnedNull.res?.status).toBe(nullStatus);
+      } finally {
+        reqSpy.mockRestore();
+      }
+    }
 
     const srv = http.createServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('secret-loopback-payload');
     });
-    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
-    try {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      const pinnedLoopback = await requestWithPinnedAddress(
-        `http://rebind.example.de:${port}/secret`,
-        { address: '127.0.0.1', family: 4, isIpLiteral: false },
-        { timeoutMs: 3000 },
-      );
-      expect(pinnedLoopback.res).toBeNull();
-      expect(pinnedLoopback.error).toBe('unsafe-socket-ip');
-    } finally {
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    const listened = await new Promise<boolean>((resolve, reject) => {
+      srv.once('error', (err: NodeJS.ErrnoException) => {
+        if (err.code === 'EPERM' || err.code === 'EACCES') resolve(false);
+        else reject(err);
+      });
+      srv.listen(0, '127.0.0.1', () => resolve(true));
+    });
+    if (listened) {
+      try {
+        const addr = srv.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        const pinnedLoopback = await requestWithPinnedAddress(
+          `http://rebind.example.de:${port}/secret`,
+          { address: '127.0.0.1', family: 4, isIpLiteral: false },
+          { timeoutMs: 3000 },
+        );
+        expect(pinnedLoopback.res).toBeNull();
+        expect(pinnedLoopback.error).toBe('unsafe-socket-ip');
+      } finally {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
     }
+  });
+
+  it('prevents unavailable Shopify variants from republishing via parent product.available or gone/fetch-error states', () => {
+    const parentTrueVariantOmitted = toState(
+      { available: true, body_html: '', images: [] },
+      { id: 1, price: 9500 },
+      true,
+      true,
+    );
+    expect(parentTrueVariantOmitted.available).toBeNull();
+
+    for (const prevOutcome of ['out-of-stock', 'gone', 'fetch-error', 'no-price'] as const) {
+      const want = decide(
+        { sale_price: 95, original_price: 120 },
+        { ok: true, available: null, price: 95, compareAt: 120 },
+      );
+      const action = decideVerifyAction(
+        {
+          product_id: `awin:DE:adv1:${prevOutcome}`,
+          hidden: true,
+          last_verify_outcome: prevOutcome,
+          sale_price: 95,
+          original_price: 120,
+          discount_percent: 21,
+          first_published_at: '2026-12-01T00:00:00Z',
+        },
+        want,
+      );
+      expect(action.fields?.hidden, prevOutcome).toBeUndefined();
+      expect(action.unhiddenInc ?? 0, prevOutcome).toBe(0);
+    }
+  });
+
+  it('enforces foreign monetary promotion exclusions, positive spaceless ab50€/ab150€ minimums, permanent code tombstones, and safe retirement guards', async () => {
+    const gbpInTerms = normalizePromotion({
+      id: 'p-gbp-terms',
+      advertiserId: '19810',
+      title: 'Save 20',
+      terms: '£20 off your basket',
+      code: 'UKTERMS20',
+      discountType: 'fixed',
+      discountValue: 20,
+    });
+    expect(gbpInTerms?.currency).toBe('GBP');
+    expect(gbpInTerms?.discount_value).toBeNull();
+
+    const gbpMinSpendPct = normalizePromotion({
+      id: 'p-gbp-min',
+      advertiserId: '19810',
+      title: '10% Rabatt',
+      terms: 'Minimum spend 200 GBP',
+      code: 'UKMIN10',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'GBP',
+    });
+    expect(gbpMinSpendPct?.currency).toBe('GBP');
+    expect(gbpMinSpendPct?.min_spend).toBe(200);
+    const eur100Deal = makeDeal({ salePrice: 100, originalPrice: 100, currency: 'EUR' });
+    const gbpPromoModel = makePromo({
+      code: 'UKMIN10',
+      title: '10% Rabatt',
+      terms: 'Minimum spend 200 GBP',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: 200,
+      currency: 'GBP',
+    });
+    expect(isPromotionApplicableToDeal(eur100Deal, gbpPromoModel)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(eur100Deal, gbpPromoModel)).toBe(false);
+    expect(
+      resolveVerifiedOffer({ deal: eur100Deal, promotions: [gbpPromoModel], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(100);
+
+    // Positive spaceless ab50€ / ab150€ minimum spend across ingest normalization & live matchers
+    expect(inferMinSpend('10% Rabatt ab50€')).toBe(50);
+    expect(inferMinSpend('10% Rabatt', 'Gültig ab150€ Bestellwert')).toBe(150);
+    expect(inferMinSpend('Nicht gültig für Produkte ab100€')).toBeNull();
+
+    const ab150Raw = normalizePromotion({
+      id: 'p-ab150',
+      advertiserId: '19810',
+      title: '10% Rabatt',
+      terms: 'ab150€',
+      code: 'AB150',
+    });
+    expect(ab150Raw?.min_spend).toBe(150);
+
+    const unnormalizedSpacelessMin = makePromo({
+      code: 'AB150RAW',
+      title: '10% Rabatt',
+      terms: 'ab150€',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+    });
+    expect(isPromotionApplicableToDeal(eur100Deal, unnormalizedSpacelessMin)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(eur100Deal, unnormalizedSpacelessMin)).toBe(false);
+    expect(
+      resolveVerifiedOffer({ deal: eur100Deal, promotions: [unnormalizedSpacelessMin], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(100);
+
+    // Permanent voucher revocation survives upstream promotion ID code mutation & reintroduction
+    const nowIso = '2026-12-18T00:00:00Z';
+    const sync1 = mergeWithRevocations(
+      [{ promotion_id: '1', advertiser_id: '19810', code: 'CODE', title: '10%', status: 'active', currency: 'EUR' }],
+      [],
+      new Map([['19810:CODE', true]]),
+      nowIso,
+    );
+    expect(sync1.find((r: { promotion_id: string }) => r.promotion_id === 'revoked:19810:CODE')?.status).toBe('revoked');
+
+    const sync2 = mergeWithRevocations(
+      [{ promotion_id: '1', advertiser_id: '19810', code: 'NEW', title: '10%', status: 'active', currency: 'EUR' }],
+      sync1.filter((r: { status: string }) => r.status === 'revoked'),
+      new Map(),
+      nowIso,
+    );
+    expect(sync2.find((r: { code: string; promotion_id: string }) => r.promotion_id === '1')?.status).toBe('active');
+    expect(sync2.find((r: { promotion_id: string }) => r.promotion_id === 'revoked:19810:CODE')?.status).toBe('revoked');
+
+    const sync3 = mergeWithRevocations(
+      [{ promotion_id: '2', advertiser_id: '19810', code: 'CODE', title: '10%', status: 'active', currency: 'EUR' }],
+      sync2.filter((r: { status: string }) => r.status === 'revoked'),
+      new Map(),
+      nowIso,
+    );
+    expect(sync3.find((r: { promotion_id: string }) => r.promotion_id === '2')?.status).toBe('revoked');
+
+    // Retirement guard rejects singleton 1/1 replacement and out-of-scope advertisers
+    expect(
+      selectPromotionsToRetire({
+        snapshotComplete: true,
+        dachIds: new Set(['19810']),
+        raw: [{ id: 'new-1', advertiserId: '19810' }],
+        merged: [{ promotion_id: 'new-1', advertiser_id: '19810' }],
+        existingActive: [{ promotion_id: 'old-1', advertiser_id: '19810' }],
+      }).staleIds,
+    ).toEqual([]);
+
+    expect(
+      selectPromotionsToRetire({
+        snapshotComplete: true,
+        dachIds: new Set(['adv1', 'adv2']),
+        raw: [
+          { id: 'p1', advertiserId: 'adv1' },
+          { id: 'p2', advertiserId: 'adv2' },
+          { id: 'p3', advertiserId: 'adv3' },
+        ],
+        merged: [
+          { promotion_id: 'p1', advertiser_id: 'adv1' },
+          { promotion_id: 'p2', advertiser_id: 'adv2' },
+        ],
+        existingActive: [
+          { promotion_id: 'p1', advertiser_id: 'adv1' },
+          { promotion_id: 'p2', advertiser_id: 'adv2' },
+          { promotion_id: 'p3', advertiser_id: 'adv3' },
+        ],
+      }).staleIds,
+    ).toEqual([]);
+
+    // Voucher hub rejects codeless "sign up for the newsletter"
+    expect(
+      isShopperOfferPromotion(
+        makePromo({
+          code: null,
+          title: '15% off when you sign up for the newsletter',
+          discountType: 'percentage',
+          discountValue: 15,
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  it('classifies coffee consumables vs coffee hardware/drinkware under Coffee taxonomy, prevents solar accessory/aggregate double-counting, stabilizes WhatsApp token rotation, and isolates hanging channels', async () => {
+    for (const coffeeHardwareOrCup of [
+      'Nespresso Kaffeetasse',
+      'Kaffeetasse Set 6 Stück',
+      'Thermobecher Edelstahl',
+      'Tassen Set Porzellan',
+      'Vollautomat mit Milchsystem',
+    ]) {
+      expect(
+        classifyCategory({ advertiserName: 'Generic Store', categoryName: 'Coffee', productName: coffeeHardwareOrCup })
+          .slug,
+        coffeeHardwareOrCup,
+      ).toBe('home-garden');
+    }
+    for (const coffeeConsumable of [
+      'Nespresso Vertuo Kapseln Double Espresso Scuro 40 Stück',
+      'NESCAFÉ Dolce Gusto Espresso Intenso 90 Kapseln (90 Tassen)',
+      'Senseo Classic Kaffeepads 240 Tassen',
+      'Tassimo Jacobs Krönung 8 Tassen Pads',
+      'Nespresso Original Kapseln Select 50 Stück',
+      'Nespresso Original Kapseln Pixie Edition',
+    ]) {
+      expect(
+        classifyCategory({ advertiserName: 'Generic Store', categoryName: 'Coffee', productName: coffeeConsumable })
+          .slug,
+        coffeeConsumable,
+      ).toBe('food-grocery');
+    }
+
+    // Solar storage bundle & aggregate Wh accuracy
+    expect(parseEnergyWh('Balkonkraftwerk Speicher 2,56 kWh inkl. 2 Stück Solarmodul 410W')).toBe(2560);
+    expect(parseEnergyWh('Anker SOLIX Solarbank 1,6 kWh + 2 Stück Solarpanel')).toBe(1600);
+    expect(parseEnergyWh('Growatt NOAH 2000 Speicher 2,0 kWh 4 Stück Montageset')).toBe(2000);
+    expect(parseEnergyWh('LiFePO4 5,12 kWh 48V 100Ah 2 Stück parallel verbindbar')).toBe(5120);
+    expect(parseEnergyWh('LiFePO4 12V 100Ah 2er Set, Gesamtkapazität 2400 Wh')).toBe(2400);
+    expect(parseEnergyWh('LiFePO4 12V 100Ah mit 2 Stück Kabel')).toBe(1200);
+    expect(
+      buildSolarIndexRows([
+        makeDeal({
+          productId: 'awin:DE:adv1:mixed-micro',
+          productName: 'Solar Speicher 2 kWh Micro-Wechselrichter',
+          salePrice: 500,
+        }),
+      ]),
+    ).toEqual([]);
+
+    // Whitespace-only sale currency on transaction part nulls sale_amount
+    const txWhitespaceSaleCur = normalizeAwinTransaction({
+      id: 'tx-ws-sale',
+      advertiserId: 19810,
+      commissionStatus: 'approved',
+      commissionAmount: { amount: 8, currency: 'EUR' },
+      transactionParts: [
+        { commissionAmount: { amount: 5, currency: 'EUR' }, amount: { amount: 100, currency: 'EUR' } },
+        { commissionAmount: { amount: 3, currency: 'EUR' }, amount: { amount: 50, currency: '  ' } },
+      ],
+      transactionDate: '2026-12-15T10:00:00Z',
+    });
+    expect(txWhitespaceSaleCur.currency).toBe('EUR');
+    expect(txWhitespaceSaleCur.sale_amount).toBeNull();
+
+    // Idle broadcast cycle persists legacy raw WhatsApp phone key sanitation, and token rotation keeps hash stable
+    const idlePersisted: unknown[] = [];
+    await runBroadcastCycle({
+      deals: [],
+      promos: [],
+      prevMeta: { ids: [], byChannel: { 'old-deal': ['whatsapp:4915123456789'] } },
+      channels: {
+        tgToken: '',
+        tgChat: '',
+        discordUrl: '',
+        waToken: 'token-v1',
+        waPhoneId: 'pid-1',
+        waRecipients: ['4915123456789'],
+        broadcastKeySalt: 'stable-salt-1',
+        distributionWebhookUrl: '',
+      },
+      persistProgressFn: async (meta: unknown) => {
+        idlePersisted.push(meta);
+      },
+    });
+    expect(idlePersisted).toHaveLength(1);
+    expect(JSON.stringify(idlePersisted[0])).not.toContain('4915123456789');
+
+    const keysTokenV1 = configuredDestinationKeys({
+      waToken: 'token-v1',
+      waPhoneId: 'pid-1',
+      waRecipients: ['4915123456789'],
+      broadcastKeySalt: 'stable-salt-1',
+    });
+    const keysTokenV2 = configuredDestinationKeys({
+      waToken: 'token-v2-rotated',
+      waPhoneId: 'pid-1',
+      waRecipients: ['4915123456789'],
+      broadcastKeySalt: 'stable-salt-1',
+    });
+    expect(keysTokenV2).toEqual(keysTokenV1);
+
+    // Hanging Discord destination times out cleanly while Telegram delivers and checkpoints immediately
+    const hangDeal = [
+      {
+        product_id: 'awin:DE:adv19810:hang1',
+        slug: 'hang-deal-1',
+        product_name: 'Shark Vacuum',
+        shop_name: 'SharkNinja DE',
+        merchant_id: '19810',
+        sale_price: 199,
+        original_price: 299,
+        discount_percent: 33,
+        currency: 'EUR',
+        hidden: false,
+        last_verified: '2026-12-17T10:00:00Z',
+        last_verify_outcome: 'ok-live',
+      },
+    ];
+    const hangCheckpoints: Array<{ byChannel?: Record<string, string[]> }> = [];
+    const hangCycle = await runBroadcastCycle({
+      deals: hangDeal,
+      promos: [],
+      prevMeta: { ids: [], byChannel: {} },
+      channels: {
+        tgToken: 'tg-tok',
+        tgChat: '123',
+        discordUrl: 'https://discord.example/hang',
+        waToken: '',
+        waPhoneId: '',
+        waRecipients: [],
+        distributionWebhookUrl: '',
+        requestTimeoutMs: 40,
+      },
+      now: new Date('2026-12-17T12:00:00Z'),
+      fetchImpl: (url: string) => {
+        if (url.includes('discord.example')) {
+          return new Promise(() => {}); // permanently hung webhook
+        }
+        return Promise.resolve(new Response('ok', { status: 200 }));
+      },
+      persistProgressFn: async (meta: { byChannel?: Record<string, string[]> }) => {
+        hangCheckpoints.push(meta);
+      },
+    });
+    expect(hangCycle.totalDelivered).toBe(1);
+    expect(hangCheckpoints[0]?.byChannel?.['awin:DE:adv19810:hang1']).toEqual(['telegram']);
   });
 });

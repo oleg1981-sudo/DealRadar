@@ -10,6 +10,8 @@ const h = vi.hoisted(() => ({
   sendOk: true,
   updateError: null as { message: string } | null,
   updateEmpty: false,
+  deleteError: null as { message: string } | null,
+  claimedIds: new Set<string>(),
 }));
 
 vi.mock('server-only', () => ({}));
@@ -41,6 +43,7 @@ vi.mock('./supabase', () => ({
       delete() { b._op = 'delete'; return b; },
       insert() { b._op = 'insert'; return b; },
       in() { return b; },
+      or() { return b; },
       order() { return b; },
       limit() { return b; },
       range(from: number, to: number) { b._range = [from, to]; h.ranges.push([from, to]); return b; },
@@ -59,11 +62,30 @@ vi.mock('./supabase', () => ({
           return;
         }
         if (b._op === 'update') {
+          const isClaim =
+            b._vals &&
+            Object.prototype.hasOwnProperty.call(b._vals, 'delivery_claimed_at') &&
+            b._vals.delivery_claimed_at !== null &&
+            !b._vals.notified;
+          if (isClaim) {
+            const idStr = String(b._updatedId);
+            if (h.claimedIds.has(idStr)) {
+              resolve({ data: [], error: null });
+              return;
+            }
+            h.claimedIds.add(idStr);
+            resolve({ data: [{ id: b._updatedId }], error: null });
+            return;
+          }
           if (h.updateError) {
             resolve({ data: null, error: h.updateError });
             return;
           }
           resolve({ data: h.updateEmpty ? [] : [{ id: b._updatedId }], error: null });
+          return;
+        }
+        if (b._op === 'delete' && h.deleteError) {
+          resolve({ error: h.deleteError });
           return;
         }
         resolve({ error: null });
@@ -76,9 +98,12 @@ vi.mock('./supabase', () => ({
 import {
   notifyTravelLaunch,
   unsubscribeTravelSignup,
+  unsubscribeTravelSignupWithOutcome,
   travelUnsubscribeUrl,
   TRAVEL_LAUNCH_SCOPE,
 } from './travel-signups.repo';
+import { POST as postTravelUnsubscribe } from '@/app/api/travel-notify/unsubscribe/route';
+import { NextRequest } from 'next/server';
 import { generateUnsubscribeToken } from '../utils/crypto';
 
 function row(id: string, email: string, locale: string, sourceSlug: string | null = 'cruises') {
@@ -94,6 +119,8 @@ beforeEach(() => {
   h.sendOk = true;
   h.updateError = null;
   h.updateEmpty = false;
+  h.deleteError = null;
+  h.claimedIds.clear();
 });
 
 describe('notifyTravelLaunch — dry run', () => {
@@ -137,10 +164,13 @@ describe('notifyTravelLaunch — real send', () => {
     expect(res.failed).toBe(0);
     expect(h.emails).toHaveLength(1);
     expect(h.emails[0].to).toBe('a@example.com');
-    expect(h.updates).toHaveLength(1);
-    expect(h.updates[0].id).toBe('1');
-    expect(h.updates[0].vals.notified).toBe(true);
-    expect(typeof h.updates[0].vals.notified_at).toBe('string');
+    expect(h.emails[0].idempotencyKey).toBe('travel-launch:1');
+    expect(h.updates).toHaveLength(2);
+    expect(typeof h.updates[0].vals.delivery_claimed_at).toBe('string');
+    expect(h.updates[1].id).toBe('1');
+    expect(h.updates[1].vals.notified).toBe(true);
+    expect(h.updates[1].vals.delivery_claimed_at).toBeNull();
+    expect(typeof h.updates[1].vals.notified_at).toBe('string');
   });
 
   it('carries the RFC 8058 one-click unsubscribe headers', async () => {
@@ -161,7 +191,8 @@ describe('notifyTravelLaunch — real send', () => {
 
     expect(res.sent).toBe(0);
     expect(res.failed).toBe(1);
-    expect(h.updates).toHaveLength(0);
+    expect(h.updates.some((u) => u.vals.notified === true)).toBe(false);
+    expect(h.updates[h.updates.length - 1].vals.delivery_claimed_at).toBeNull();
   });
 
   it('falls back to a valid slug when the stored source_slug is not a real one', async () => {
@@ -192,6 +223,19 @@ describe('notifyTravelLaunch — real send', () => {
     } finally {
       errSpy.mockRestore();
     }
+
+    // Two concurrent dispatchers against one pending recipient: atomic lease prevents double-send
+    h.updateEmpty = false;
+    h.claimedIds.clear();
+    h.emails = [];
+    h.rows = [row('99', 'once@example.com', 'de')];
+    const [firstBatch, secondBatch] = await Promise.all([
+      notifyTravelLaunch({ dryRun: false }),
+      notifyTravelLaunch({ dryRun: false }),
+    ]);
+    expect(firstBatch.sent + secondBatch.sent).toBe(1);
+    expect(firstBatch.failed + secondBatch.failed).toBe(0);
+    expect(h.emails).toHaveLength(1);
   });
 });
 
@@ -215,6 +259,27 @@ describe('unsubscribeTravelSignup', () => {
 
     expect(await unsubscribeTravelSignup('a@example.com', alertToken)).toBe(false);
     expect(h.deletes).toHaveLength(0);
+  });
+
+  it('fails closed with db_error and HTTP 500 when Supabase deletion fails instead of falsely confirming removal', async () => {
+    const token = generateUnsubscribeToken('a@example.com', TRAVEL_LAUNCH_SCOPE);
+    h.deleteError = { message: 'connection refused' };
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await unsubscribeTravelSignupWithOutcome('a@example.com', token)).toBe('db_error');
+      expect(await unsubscribeTravelSignup('a@example.com', token)).toBe(false);
+
+      const req = new NextRequest(
+        `https://dealradar.me/api/travel-notify/unsubscribe?email=a%40example.com&token=${encodeURIComponent(token)}`,
+        { method: 'POST', body: 'List-Unsubscribe=One-Click' },
+      );
+      const res = await postTravelUnsubscribe(req);
+      expect(res.status).toBe(500);
+      expect(res.headers.get('cache-control')).toBe('private, no-store');
+      expect(await res.text()).toBe('temporary error');
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 

@@ -2,8 +2,9 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
-import { getAllActiveAndRevokedPromotions, type MerchantPromotion } from '@/lib/db/promotions.repo';
+import { getAllActiveAndRevokedPromotionsResult, type MerchantPromotion } from '@/lib/db/promotions.repo';
 import { distinctShops, queryDeals } from '@/lib/db/deals.repo';
+import { supabaseConfigured } from '@/lib/db/supabase';
 import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { partitionMerchantVoucherPromotions } from '@/lib/offers/voucher-hub';
 import { VoucherBox } from '@/components/deals/VoucherBox';
@@ -35,19 +36,23 @@ function splitMerchantPromos(matched: MerchantPromotion[], nowMs: number) {
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  const [t, allPromos, shops] = await Promise.all([
+  const [t, promoRes, shops] = await Promise.all([
     getTranslations({ locale: params.locale, namespace: 'vouchersHub' }),
-    getAllActiveAndRevokedPromotions(),
-    distinctShops('DE').catch(() => [] as string[]),
+    getAllActiveAndRevokedPromotionsResult(),
+    supabaseConfigured() ? distinctShops('DE') : distinctShops('DE').catch(() => [] as string[]),
   ]);
+  if (supabaseConfigured() && !promoRes.ok) {
+    throw new Error('[merchant-voucher-hub] promotions query failed in generateMetadata');
+  }
+  const allPromos = promoRes.promotions;
   const matched = matchMerchantPromos(allPromos, params.merchant);
   const matchedShopName = shops.find((s) => slugify(s) === params.merchant) ?? null;
   const advertiserId = matched[0]?.advertiserId || (/^\d+$/.test(params.merchant) ? params.merchant : undefined);
   let fallbackShopName: string | null = null;
   if (matched.length === 0 && !matchedShopName && advertiserId) {
-    const probeDeals = await queryDeals({ country: 'DE', merchantId: advertiserId, limit: 1, sort: 'discount' }).catch(
-      () => [],
-    );
+    const probeDeals = supabaseConfigured()
+      ? await queryDeals({ country: 'DE', merchantId: advertiserId, limit: 1, sort: 'discount' })
+      : await queryDeals({ country: 'DE', merchantId: advertiserId, limit: 1, sort: 'discount' }).catch(() => []);
     const hit = probeDeals.find((d) => !d.merchantId || d.merchantId === advertiserId);
     fallbackShopName = hit?.shopName ?? null;
   }
@@ -68,11 +73,15 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function MerchantVoucherHubPage({ params }: Props) {
   setRequestLocale(params.locale);
-  const [t, allPromos, shops] = await Promise.all([
+  const [t, promoRes, shops] = await Promise.all([
     getTranslations({ locale: params.locale, namespace: 'vouchersHub' }),
-    getAllActiveAndRevokedPromotions(),
-    distinctShops('DE').catch(() => [] as string[]),
+    getAllActiveAndRevokedPromotionsResult(),
+    supabaseConfigured() ? distinctShops('DE') : distinctShops('DE').catch(() => [] as string[]),
   ]);
+  if (supabaseConfigured() && !promoRes.ok) {
+    throw new Error('[merchant-voucher-hub] promotions query failed');
+  }
+  const allPromos = promoRes.promotions;
   const base = siteUrl();
   const matched = matchMerchantPromos(allPromos, params.merchant);
   const matchedShopName = shops.find((s) => slugify(s) === params.merchant) ?? null;
@@ -89,36 +98,45 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
     notFound();
   }
 
+  const dealsByAdvertiser = new Map<string, Awaited<ReturnType<typeof queryDeals>>>();
   let scopedDeals = [] as Awaited<ReturnType<typeof queryDeals>>;
   if (advertiserIds.length > 0) {
-    const dealLists = await Promise.all(
-      advertiserIds.slice(0, 4).map(async (aid) => {
-        const list = await queryDeals({
-          country: 'DE',
-          merchantId: aid,
-          limit: 24,
-          sort: 'discount',
-        }).catch(() => []);
-        return list.filter((d) => d.merchantId === aid);
+    const dealEntries = await Promise.all(
+      advertiserIds.slice(0, 12).map(async (aid) => {
+        const list = supabaseConfigured()
+          ? await queryDeals({ country: 'DE', merchantId: aid, limit: 24, sort: 'discount' })
+          : await queryDeals({ country: 'DE', merchantId: aid, limit: 24, sort: 'discount' }).catch(() => []);
+        return [aid, list.filter((d) => d.merchantId === aid)] as const;
       }),
     );
+    for (const [aid, list] of dealEntries) {
+      dealsByAdvertiser.set(aid, list);
+    }
+    // Round-robin across advertisers for the 24-card display grid while keeping each advertiser's
+    // full 24-deal pool intact in `dealsByAdvertiser` for per-promotion matching below.
     const seenDealIds = new Set<string>();
-    for (const list of dealLists) {
-      for (const d of list) {
+    const maxLen = Math.max(0, ...dealEntries.map(([, l]) => l.length));
+    for (let idx = 0; idx < maxLen && scopedDeals.length < 24; idx++) {
+      for (const [, list] of dealEntries) {
+        if (idx >= list.length) continue;
+        const d = list[idx];
         if (!seenDealIds.has(d.productId)) {
           seenDealIds.add(d.productId);
           scopedDeals.push(d);
+          if (scopedDeals.length >= 24) break;
         }
       }
     }
-    scopedDeals = scopedDeals.slice(0, 24);
   } else {
-    scopedDeals = await queryDeals({
-      country: 'DE',
+    const queryOpts = {
+      country: 'DE' as const,
       shop: namedPromo?.advertiserName || matchedShopName || undefined,
       limit: 24,
-      sort: 'discount',
-    }).catch(() => []);
+      sort: 'discount' as const,
+    };
+    scopedDeals = supabaseConfigured()
+      ? await queryDeals(queryOpts)
+      : await queryDeals(queryOpts).catch(() => []);
   }
 
   if (matched.length === 0 && scopedDeals.length === 0) {
@@ -155,9 +173,13 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
           </div>
         ) : (
           activePromos.map((promo) => {
+            const candidatePool =
+              promo.advertiserId && dealsByAdvertiser.has(promo.advertiserId)
+                ? dealsByAdvertiser.get(promo.advertiserId)!
+                : scopedDeals;
             let matchedDeal = null;
             let matchedOffer = null;
-            for (const d of scopedDeals) {
+            for (const d of candidatePool) {
               if (promo.advertiserId && d.merchantId && promo.advertiserId !== d.merchantId) continue;
               const candidateOffer = resolveVerifiedOffer({ deal: d, promotions: [promo], baseUrl: base });
               if (candidateOffer.bestVoucher) {
@@ -193,7 +215,7 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
               );
             }
             const fallbackDeal = !promo.code
-              ? (scopedDeals.find(
+              ? (candidatePool.find(
                   (d) =>
                     !d.hidden &&
                     (!promo.advertiserId || !d.merchantId || promo.advertiserId === d.merchantId) &&

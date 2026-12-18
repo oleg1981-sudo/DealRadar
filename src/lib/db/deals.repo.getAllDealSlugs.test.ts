@@ -182,4 +182,22 @@ describe('getAllDealSlugs', () => {
       spy.mockRestore();
     }
   });
+
+  it('fails closed as incomplete when concurrent rank shifts produce an overlapping duplicate slug across OFFSET pages', async () => {
+    h.configured = true;
+    const overlapping = rows(1501);
+    overlapping[900] = { ...overlapping[899] }; // duplicate slug across page 1 -> page 2 boundary
+    h.rpcRows = overlapping;
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const status = await getAllDealSlugsResult();
+      expect(status.complete).toBe(false);
+
+      const indexRes = await getSitemapIndex();
+      expect(indexRes.status).toBe(503);
+      expect(indexRes.headers.get('cache-control')).toBe('private, no-store');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

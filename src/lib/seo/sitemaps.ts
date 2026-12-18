@@ -85,8 +85,20 @@ export interface DealChunksResult {
   complete: boolean;
 }
 
+const SITEMAP_MEMORY_TTL_MS = 5 * 60 * 1000;
+let cachedCompleteChunks: { chunks: SitemapDeal[][]; expiresAt: number } | null = null;
+
+export function resetSitemapChunksCache(): void {
+  cachedCompleteChunks = null;
+}
+
 /** Deal slugs in stable (slug-ordered) chunks along with database completeness status. */
 export async function dealChunksWithStatus(): Promise<DealChunksResult> {
+  const useMemoryCache = process.env.NODE_ENV !== 'test';
+  const now = Date.now();
+  if (useMemoryCache && cachedCompleteChunks && cachedCompleteChunks.expiresAt > now) {
+    return { chunks: cachedCompleteChunks.chunks, complete: true };
+  }
   // The repo picks WHICH deals qualify (quality-ranked, round-robined across
   // merchants); it does not return them slug-ordered any more. Sort here so
   // chunk membership stays stable between runs — otherwise a score change
@@ -112,6 +124,9 @@ export async function dealChunksWithStatus(): Promise<DealChunksResult> {
   const chunks: SitemapDeal[][] = [];
   for (let i = 0; i < deals.length; i += DEALS_PER_SITEMAP) {
     chunks.push(deals.slice(i, i + DEALS_PER_SITEMAP));
+  }
+  if (useMemoryCache && complete) {
+    cachedCompleteChunks = { chunks, expiresAt: now + SITEMAP_MEMORY_TTL_MS };
   }
   return { chunks, complete };
 }
@@ -177,5 +192,5 @@ export async function sitemapIndex(): Promise<string> {
 
 export const XML_HEADERS = {
   'Content-Type': 'application/xml; charset=utf-8',
-  'Cache-Control': 'public, max-age=0, must-revalidate',
+  'Cache-Control': 'public, max-age=0, s-maxage=3600, stale-while-revalidate=600, must-revalidate',
 };

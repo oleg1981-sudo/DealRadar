@@ -45,9 +45,13 @@ export async function POST(req: NextRequest) {
 
   try {
     const result = await notifyTravelLaunch({ dryRun, limit });
-    return NextResponse.json({ ok: true, ...result, at: new Date().toISOString() });
+    const partialFailure = !dryRun && result.failed > 0;
+    return NextResponse.json(
+      { ok: !partialFailure, ...result, at: new Date().toISOString() },
+      { status: partialFailure ? 502 : 200, headers: { 'Cache-Control': 'private, no-store' } },
+    );
   } catch (e) {
     console.error('[api/travel-launch]', e);
-    return NextResponse.json({ error: 'internal' }, { status: 500 });
+    return NextResponse.json({ error: 'internal' }, { status: 500, headers: { 'Cache-Control': 'private, no-store' } });
   }
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, Ticket } from 'lucide-react';
 import { formatPrice } from '@/lib/utils/format';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
@@ -42,6 +42,32 @@ export function VoucherBox({
   labels,
 }: VoucherBoxProps) {
   const [copied, setCopied] = useState(false);
+  const [expired, setExpired] = useState(false);
+
+  useEffect(() => {
+    if (!endsAt) {
+      setExpired(false);
+      return;
+    }
+    const endMs = Date.parse(endsAt);
+    if (!Number.isFinite(endMs)) {
+      setExpired(false);
+      return;
+    }
+    const remainingMs = endMs - Date.now();
+    if (remainingMs <= 0) {
+      setExpired(true);
+      return;
+    }
+    setExpired(false);
+    const delay = Math.min(remainingMs, 2_147_483_647);
+    const timer = setTimeout(() => setExpired(true), delay);
+    return () => clearTimeout(timer);
+  }, [endsAt]);
+
+  if (expired) {
+    return null;
+  }
 
   const handleCopyAndGo = async () => {
     try {

@@ -14,6 +14,8 @@ const h = vi.hoisted(() => ({
   canonicalDealsOverride: null as NormalizedDeal[] | null,
   emailOk: true,
   failFinalize: false,
+  strictRowEqMatch: false,
+  onBeforeUpdate: null as (() => void) | null,
   mutationAffectedRows: [{ id: 'ok' }] as any[],
 }));
 
@@ -100,6 +102,17 @@ vi.mock('./supabase', () => ({
           resolve({ data: slice, error: null });
         } else if (b._op === 'update' && h.failFinalize && b._vals?.notified === true) {
           resolve({ data: null, error: { message: 'db connection reset during finalize' } });
+        } else if (b._op === 'update' && h.strictRowEqMatch) {
+          if (h.onBeforeUpdate) {
+            const fn = h.onBeforeUpdate;
+            h.onBeforeUpdate = null;
+            fn();
+          }
+          const matched = h.rows.filter((r) =>
+            (b._eqs || []).every(([col, val]: [string, unknown]) => r[col] === val),
+          );
+          for (const r of matched) Object.assign(r, b._vals);
+          resolve({ data: matched, error: null });
         } else {
           resolve({ data: h.mutationAffectedRows, error: null });
         }
@@ -387,5 +400,47 @@ describe('notifyPendingAlerts', () => {
     });
     expect(h.emails).toHaveLength(1);
     expect(h.emails[0].html).toContain('250');
+
+    // Reject stale submitted foreign currency (e.g. CHF 80 submitted against an EUR deal)
+    await expect(
+      createPriceAlert({
+        email: 'pending@example.de',
+        productId: 'awin:DE:adv127459:1',
+        productName: 'Renogy',
+        targetPrice: 80,
+        currency: 'CHF',
+        locale: 'de',
+      }),
+    ).rejects.toThrow('currency_mismatch');
+
+    // Prevent stale worker from consuming a subscription rearmed at a lower target_price between select and claim
+    h.strictRowEqMatch = true;
+    h.emails.length = 0;
+    h.rows.length = 0;
+    const liveRow: Record<string, unknown> = {
+      id: 'rearmed-1',
+      email: 'rearm@example.de',
+      confirmed: true,
+      notified: false,
+      target_price: 150,
+      currency: 'EUR',
+      product_id: 'p-rearm',
+      locale: 'de',
+      created_at: '2026-12-01T00:00:00Z',
+    };
+    h.rows.push(liveRow);
+    h.onBeforeUpdate = () => {
+      liveRow.target_price = 40;
+      liveRow.created_at = '2026-12-18T00:00:00Z';
+    };
+    try {
+      const rearmStats = await notifyPriceDropsWithStats([deal('p-rearm', 120)]);
+      expect(rearmStats).toEqual({ sent: 0, failed: 0 });
+      expect(h.emails).toHaveLength(0);
+      expect(liveRow.notified).toBe(false);
+    } finally {
+      h.strictRowEqMatch = false;
+      h.onBeforeUpdate = null;
+    }
   });
 });

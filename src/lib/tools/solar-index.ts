@@ -16,7 +16,7 @@ const STORAGE_KEYWORD_RE =
   /(?:\b(?:lifepo4|lfp|speicher|batterie\w*|akku\w*|powerstation\w*|battery|batteries)\b|balkonspeicher|solarspeicher|stromspeicher|heimspeicher|batteriespeicher|energiespeicher|zusatzakku|erweiterungsakku|solarbank)/i;
 
 const NON_STORAGE_ACCESSORY_TITLE_RE =
-  /\b(?:mikro[-\s]*wechselrichter|micro[-\s]*inverter|solarkabel|anschlusskabel|verl[äa]ngerungskabel|halterung\w*|montageset\w*|solarhalterung\w*|laderegler|mppt[-\s]*laderegler)\b/i;
+  /\b(?:(?:mikro|micro)[-\s]*(?:wechselrichter\w*|inverter\w*)|solarkabel|anschlusskabel|verl[äa]ngerungskabel|halterung\w*|montageset\w*|solarhalterung\w*|laderegler|mppt[-\s]*laderegler)\b/i;
 
 const EXPLICIT_STORAGE_BUNDLE_TITLE_RE =
   /(?:\b(?:mit|inkl(?:usive|\.)?|including)\s+[^/,\n]{0,40}\b(?:speicher\w*|batterie\w*|akku\w*|solarbank\w*)\b|\+\s*[^/,\n]{0,30}\b(?:speicher\w*|batterie\w*|akku\w*|solarbank\w*)\b)/i;
@@ -48,18 +48,59 @@ function extractNominalVoltage(text: string): number | null {
   return Number.isFinite(v) && v >= 6 && v <= 96 ? v : null;
 }
 
+const ACCESSORY_PACK_TAIL_CLAUSE_RE =
+  /(?:\b(?:inkl(?:usive|\.)?|mit|including|plus)\b|\+)\s*[^/;\n]*$/i;
+
+const NON_BATTERY_COUNT_FOLLOW_RE =
+  /^\s*(?:[-\s,/]*)(?:solarmodul\w*|solarpanel\w*|pv[-\s]*modul\w*|modul\w*|panel\w*|solarkabel\w*|anschlusskabel\w*|verl[äa]ngerungskabel\w*|kabel\w*|montageset\w*|montage\w*|halterung\w*|wandhalterung\w*|stecker\w*|mc4\b|schraub\w*|parallel\b|verbindbar\b|in\s+reihe\b|mppt\b|laderegler\w*|(?:mikro|micro)[-\s]*(?:wechselrichter|inverter)\w*)/i;
+
 function extractPackCountMultiplier(text: string): number | null {
-  const m =
-    text.match(/(?<![\d.,])([2-9]|1[0-6])\s*er[-\s]*(?:set|pack|paket|bundle|packung)\b/i) ??
-    text.match(/(?<![\d.,])([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk\.?|pcs)\b/i) ??
-    text.match(/\(\s*([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk\.?|pcs)\s*\)/i);
-  if (!m) return null;
-  const n = Number(m[1]);
-  return Number.isInteger(n) && n >= 2 && n <= 16 ? n : null;
+  // Strip trailing "+ 2 Stück Solarpanel" / "inkl. 2 Stück Solarmodul" / "mit 2 Stück Kabel" clauses
+  // so bundled panel/cable/mount counts never multiply the storage unit's Wh capacity.
+  const primaryClause = text.replace(ACCESSORY_PACK_TAIL_CLAUSE_RE, ' ');
+  const patterns = [
+    /(?<![\d.,])([2-9]|1[0-6])\s*er[-\s]*(?:set|pack|paket|bundle|packung)\b/gi,
+    /\(\s*([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk\.?|pcs)\s*\)/gi,
+    /(?<![\d.,])([2-9]|1[0-6])\s*(?:st(?:[üu]|ue)ck|stk\.?|pcs)\b/gi,
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(primaryClause)) !== null) {
+      const after = primaryClause.slice(m.index + m[0].length, m.index + m[0].length + 40);
+      if (NON_BATTERY_COUNT_FOLLOW_RE.test(after)) continue;
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n >= 2 && n <= 16) return n;
+    }
+  }
+  return null;
 }
 
 function parseSingleSegmentWh(segment: string, fallbackVoltage: number | null = null): number | null {
   const packMult = extractPackCountMultiplier(segment) ?? 1;
+
+  // 0. Explicit aggregate/total capacity ("Gesamtkapazität 2400 Wh", "2,4 kWh Gesamtkapazität", "Total capacity 5120Wh")
+  // already states the combined multipack total and must NEVER be multiplied again by `packMult`.
+  const explicitTotalMatch =
+    segment.match(
+      /\b(?:gesamtkapazit[äa]t|gesamtenergie|systemkapazit[äa]t|total\s+(?:energy|capacity))\s*:?\s*(?:ca\.?\s*)?(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\b/i,
+    ) ??
+    segment.match(
+      /(?<![\d.,])(\d{1,5}(?:[.,]\d{1,3})?)\s*(kwh|wh)\s*(?:gesamtkapazit[äa]t|gesamtenergie|systemkapazit[äa]t|total\s+(?:energy|capacity))\b/i,
+    );
+  if (explicitTotalMatch) {
+    const mult = explicitTotalMatch[2].toLowerCase() === 'kwh' ? 1000 : 1;
+    const wh = Math.round(Number(explicitTotalMatch[1].replace(',', '.')) * mult);
+    if (Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
+  }
+
+  // Helper: single-unit V * Ah baseline when present in the same segment, used to detect when an explicit
+  // Wh/kWh number already reflects the multipack total (e.g. "12V 100Ah 2er Set, 2400 Wh").
+  const vaProbe =
+    segment.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d)?)\s*v\s*[-/×x*]?\s*(\d{2,4}(?:[.,]\d)?)\s*ah\b/i) ??
+    segment.match(/(?<![\d.,])(\d{2,4}(?:[.,]\d)?)\s*ah\s*[-/×x*]?\s*(\d{1,2}(?:[.,]\d)?)\s*v\b/i);
+  const singleVaWh = vaProbe
+    ? Number(vaProbe[1].replace(',', '.')) * Number(vaProbe[2].replace(',', '.'))
+    : null;
 
   // 1. Explicit nominal rating ("9.6 kWh Nennwert", "9,6 kWh Nennkapazität")
   const nominalMatch = segment.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d{1,3})?)\s*kwh\s*(?:nennwert|nennkapazit[äa]t)\b/i);
@@ -98,17 +139,21 @@ function parseSingleSegmentWh(segment: string, fallbackVoltage: number | null = 
     if (v >= 6 && v <= 96 && Number.isFinite(wh) && wh >= MIN_CAPACITY_WH && wh <= MAX_CAPACITY_WH) return wh;
   }
 
-  // 4. Explicit Wh (e.g., "1280 Wh", "2048Wh"), scaled by explicit pack multiplier ("2er Set", "4 Stück") when present
+  // 4. Explicit Wh (e.g., "1280 Wh", "2048Wh"), scaled by explicit pack multiplier only when Wh is per-unit
   const whMatch = segment.match(/(?<![\d.,])(\d{3,5}(?:[.,]\d+)?)\s*wh\b/i);
   if (whMatch) {
-    const val = Number(whMatch[1].replace(',', '.')) * packMult;
+    const rawWh = Number(whMatch[1].replace(',', '.'));
+    const alreadyTotal = singleVaWh != null && singleVaWh > 0 && rawWh >= singleVaWh * 1.7;
+    const val = alreadyTotal ? rawWh : rawWh * packMult;
     if (Number.isFinite(val) && val >= MIN_CAPACITY_WH && val <= MAX_CAPACITY_WH) return Math.round(val);
   }
 
-  // 5. Explicit kWh (e.g., "2.56 kWh", "7.2 kWh", "28.8 kWh"), scaled by explicit pack multiplier when present
+  // 5. Explicit kWh (e.g., "2.56 kWh", "7.2 kWh", "28.8 kWh"), scaled by explicit pack multiplier only when kWh is per-unit
   const kwhMatch = segment.match(/(?<![\d.,])(\d{1,2}(?:[.,]\d{1,3})?)\s*kwh\b/i);
   if (kwhMatch) {
-    const val = Number(kwhMatch[1].replace(',', '.')) * 1000 * packMult;
+    const rawWh = Number(kwhMatch[1].replace(',', '.')) * 1000;
+    const alreadyTotal = singleVaWh != null && singleVaWh > 0 && rawWh >= singleVaWh * 1.7;
+    const val = alreadyTotal ? rawWh : rawWh * packMult;
     if (Number.isFinite(val) && val >= MIN_CAPACITY_WH && val <= MAX_CAPACITY_WH) return Math.round(val);
   }
 

@@ -200,5 +200,18 @@ describe('GET /api/v1/offers', () => {
     const cc = res.headers.get('cache-control') ?? '';
     expect(cc).toContain('stale-while-revalidate=0');
     expect(cc).toMatch(/s-maxage=(?:9|10)\b/);
+
+    const gtinMod = await import('@/lib/db/gtin');
+    vi.mocked(gtinMod.lookupDealsByGtin).mockRejectedValueOnce(new Error('gtin hydration timeout'));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const gtinErrRes = await GET(
+        new NextRequest('https://dealradar.me/api/v1/offers?market=DE&gtin=4006381333931'),
+      );
+      expect(gtinErrRes.status).toBe(500);
+      expect(gtinErrRes.headers.get('cache-control')).toBe('private, no-store');
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });

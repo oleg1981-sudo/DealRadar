@@ -270,7 +270,22 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   if (MULTI_BUY_BUNDLE_RE.test(fullPromoText)) return false;
   if (NEW_CUSTOMER_ONLY_RE.test(fullPromoText)) return false;
 
-  if (promo.currency !== deal.currency && (promo.discountType === 'fixed' || promo.minSpend != null)) {
+  const promoCur = String(promo.currency || 'EUR').trim().toUpperCase();
+  const dealCur = String(deal.currency || 'EUR').trim().toUpperCase();
+  if (promoCur !== dealCur) {
+    return false;
+  }
+  const fullTextForCurrency = `${title} ${description} ${terms}`;
+  if (
+    dealCur === 'EUR' &&
+    /(?:£|\bGBP\b|\bCHF\b|\$|\bUSD\b|\bPLN\b)/i.test(fullTextForCurrency) &&
+    !/(?:€|\bEUR\b|\bEuro\b)/i.test(fullTextForCurrency)
+  ) {
+    return false;
+  }
+
+  const effectiveMinSpend = promo.minSpend != null ? promo.minSpend : extractInlineMinSpend(promo);
+  if (effectiveMinSpend != null && deal.salePrice < effectiveMinSpend) {
     return false;
   }
 
@@ -366,13 +381,60 @@ function extractMaxSavingsCapEur(rawPromo) {
   return caps.length > 0 ? Math.min(...caps) : null;
 }
 
+const INLINE_SPEND_NOUN = '(?:mbw|mindestbestellwert|bestellwert|einkaufswert|warenwert|umsatz)';
+const INLINE_AMT_TOKEN = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,5}(?:[.,]\\d{1,2})?)(?:,-)?';
+const INLINE_CUR_TOKEN = '(?:€|EUR\\b|Euro\\b)';
+
+function extractInlineMinSpend(rawPromo) {
+  const promo = rawPromo && rawPromo.title !== undefined ? rawPromo : normalizePromo(rawPromo);
+  const raw = `${promo.title || ''} ${promo.description || ''} ${promo.terms || ''}`;
+  if (!raw.trim()) return null;
+  const cleaned = prepareExclusionText(raw)
+    .replace(
+      /(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)|ausgenommen|ausgeschlossen|\bau[ßs]er\b|\bexcludes?\b|\bexcept(?:\s+for)?\b|\bexcluding\b|\bnot\s+valid\s+(?:on|for)\b)\s*:?\s*[^\n.;!]{2,260}/gi,
+      ' ',
+    )
+    .replace(
+      /(?:^|[\n.;!])\s*[^\n.;!:]{2,160}?\s+\b(?:sind|ist|werden|bleiben|are|is)\b[^\n.;!]{0,60}?\b(?:ausgeschlossen|ausgenommen|excluded)\b/gi,
+      ' ',
+    );
+  const patterns = [
+    new RegExp(
+      `\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${INLINE_SPEND_NOUN}(?:\\s+von)?\\s*)?${INLINE_AMT_TOKEN}\\s*${INLINE_CUR_TOKEN}(?:\\s*${INLINE_SPEND_NOUN})?`,
+      'i',
+    ),
+    new RegExp(`${INLINE_SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${INLINE_AMT_TOKEN}\\s*${INLINE_CUR_TOKEN}?`, 'i'),
+    new RegExp(
+      `min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${INLINE_CUR_TOKEN}?\\s*${INLINE_AMT_TOKEN}\\s*${INLINE_CUR_TOKEN}?`,
+      'i',
+    ),
+  ];
+  for (const re of patterns) {
+    const m = cleaned.match(re);
+    if (m) {
+      const val = parseCapAmountEur(m[1]);
+      if (Number.isFinite(val) && val > 0) return val;
+    }
+  }
+  return null;
+}
+
 function computeVoucherSavings(salePrice, rawPromo, dealCurrency = 'EUR') {
   const promo = rawPromo && rawPromo.discountType !== undefined ? rawPromo : normalizePromo(rawPromo);
   if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
   const promoCur = String(promo.currency || 'EUR').trim().toUpperCase();
   const targetCur = String(dealCurrency || 'EUR').trim().toUpperCase();
-  if (promoCur !== targetCur && (promo.discountType === 'fixed' || promo.minSpend != null)) return 0;
-  if (promo.minSpend != null && salePrice < promo.minSpend) return 0;
+  if (promoCur !== targetCur) return 0;
+  const fullTextForCurrency = `${promo.title || ''} ${promo.description || ''} ${promo.terms || ''}`;
+  if (
+    targetCur === 'EUR' &&
+    /(?:£|\bGBP\b|\bCHF\b|\$|\bUSD\b|\bPLN\b)/i.test(fullTextForCurrency) &&
+    !/(?:€|\bEUR\b|\bEuro\b)/i.test(fullTextForCurrency)
+  ) {
+    return 0;
+  }
+  const effectiveMinSpend = promo.minSpend != null ? promo.minSpend : extractInlineMinSpend(promo);
+  if (effectiveMinSpend != null && salePrice < effectiveMinSpend) return 0;
   if (promo.discountType === 'percentage') {
     if (promo.discountValue > 70) return 0;
     const rawSavings = salePrice * (promo.discountValue / 100);
@@ -578,7 +640,7 @@ async function matchAndUnlockAllowlistDeals({
   const deals = await fetchPaged(
     baseUrl,
     headers,
-    `deals?source=eq.awin&merchant_id=in.(${advList})&discount_percent=eq.0&sale_price=gte.80&select=product_id,product_name,shop_name,brand,slug,mpn,model_number,merchant_id,sale_price,original_price,discount_percent,hidden,description,description_html,last_updated,last_verified,last_verify_outcome,feed_attrs&order=product_id.asc`,
+    `deals?source=eq.awin&merchant_id=in.(${advList})&discount_percent=eq.0&sale_price=gte.80&select=product_id,product_name,shop_name,brand,slug,mpn,model_number,merchant_id,currency,sale_price,original_price,discount_percent,hidden,description,description_html,last_updated,last_verified,last_verify_outcome,feed_attrs&order=product_id.asc`,
     fetchFn,
   );
   const result = evaluateAllowlistLifecycle(deals, promotions, {

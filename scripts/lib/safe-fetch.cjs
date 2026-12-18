@@ -209,18 +209,19 @@ async function isResolvedHostSafe(rawUrl, lookupFn = dns.promises.lookup, opts =
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 function decompressBufferBounded(rawBuf, encoding, maxBytes) {
   const enc = String(encoding || '').trim().toLowerCase();
-  if (!enc || enc === 'identity') return { ok: true, buffer: rawBuf };
+  if (!enc || enc === 'identity' || !rawBuf || rawBuf.length === 0) return { ok: true, buffer: rawBuf };
   return new Promise((resolve) => {
     let stream;
     if (enc === 'gzip' || enc === 'x-gzip') stream = zlib.createGunzip();
     else if (enc === 'deflate') stream = zlib.createInflate();
     else if (enc === 'br') stream = zlib.createBrotliDecompress();
     else {
-      resolve({ ok: true, buffer: rawBuf });
+      resolve({ ok: false, error: `decompress:unsupported-encoding:${enc}` });
       return;
     }
     const out = [];
@@ -301,7 +302,7 @@ function requestWithPinnedAddress(targetUrl, pinned, { headers = {}, timeoutMs =
           }
         }
 
-        if (REDIRECT_STATUSES.has(status) || discardBody) {
+        if (REDIRECT_STATUSES.has(status) || NULL_BODY_STATUSES.has(status) || discardBody) {
           incoming.resume();
           incoming.destroy();
           const emptyRes = new Response(null, { status, headers: resHeaders });
@@ -330,20 +331,25 @@ function requestWithPinnedAddress(targetUrl, pinned, { headers = {}, timeoutMs =
           chunks.push(chunk);
         });
         incoming.on('end', async () => {
-          const wireBuf = Buffer.concat(chunks);
-          const contentEncoding = resHeaders.get('content-encoding') || '';
-          const decomp = await decompressBufferBounded(wireBuf, contentEncoding, maxBytes);
-          if (!decomp.ok) {
-            finish({ res: null, error: decomp.error });
-            return;
+          try {
+            const wireBuf = Buffer.concat(chunks);
+            const contentEncoding = resHeaders.get('content-encoding') || '';
+            const decomp = await decompressBufferBounded(wireBuf, contentEncoding, maxBytes);
+            if (!decomp.ok) {
+              finish({ res: null, error: decomp.error });
+              return;
+            }
+            if (contentEncoding) {
+              resHeaders.delete('content-encoding');
+              resHeaders.delete('content-length');
+            }
+            const bodyArg = NULL_BODY_STATUSES.has(status) ? null : decomp.buffer;
+            const finalRes = new Response(bodyArg, { status, headers: resHeaders });
+            Object.defineProperty(finalRes, 'url', { value: targetUrl, configurable: true });
+            finish({ res: finalRes, error: null });
+          } catch (err) {
+            finish({ res: null, error: `fetch:${err?.message || err}` });
           }
-          if (contentEncoding) {
-            resHeaders.delete('content-encoding');
-            resHeaders.delete('content-length');
-          }
-          const finalRes = new Response(decomp.buffer, { status, headers: resHeaders });
-          Object.defineProperty(finalRes, 'url', { value: targetUrl, configurable: true });
-          finish({ res: finalRes, error: null });
         });
         incoming.on('error', (err) => finish({ res: null, error: `fetch:${err.message}` }));
       },
@@ -451,7 +457,7 @@ async function safeFetch(rawUrl, {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
       return { res: null, url: finalUrl, error: 'response-too-large' };
     }
-    if (discardBody) {
+    if (discardBody || NULL_BODY_STATUSES.has(res.status)) {
       try { await res.body?.cancel?.(); } catch { /* ignore */ }
       const emptyRes = new Response(null, {
         status: res.status,
