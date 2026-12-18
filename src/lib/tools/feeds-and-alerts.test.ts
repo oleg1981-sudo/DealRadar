@@ -35,8 +35,12 @@ vi.mock('@/lib/db/deals.repo', () => ({
   ]),
 }));
 
+const h = vi.hoisted(() => ({
+  promos: [] as Record<string, unknown>[],
+}));
+
 vi.mock('@/lib/db/promotions.repo', () => ({
-  getPromotionsForMerchant: vi.fn(async () => []),
+  getPromotionsForMerchant: vi.fn(async () => h.promos),
 }));
 
 vi.mock('@/lib/utils/site-url', () => ({ siteUrl: () => 'https://dealradar.me' }));
@@ -75,11 +79,13 @@ describe('RSS feeds, setup widgets, and alert broadcaster', () => {
   });
 
   it('selects and formats high-EV alerts with deduplication and affiliate disclosure', () => {
+    const freshVerified = new Date().toISOString();
     const chosen = selectPublishableDeals(
       [
-        { product_id: 'cheap', sale_price: 9, discount_percent: 60, hidden: false },
-        { product_id: 'already', sale_price: 399, discount_percent: 30, hidden: false },
-        { product_id: 'hero', slug: 'hero-1', product_name: 'UGREEN NASync', shop_name: 'UGREEN', sale_price: 349, discount_percent: 22, currency: 'EUR', hidden: false },
+        { product_id: 'cheap', sale_price: 9, discount_percent: 60, hidden: false, last_verify_outcome: 'ok-live', last_verified: freshVerified },
+        { product_id: 'already', sale_price: 399, discount_percent: 30, hidden: false, last_verify_outcome: 'ok-live', last_verified: freshVerified },
+        { product_id: 'unverified', sale_price: 499, discount_percent: 45, hidden: false },
+        { product_id: 'hero', slug: 'hero-1', product_name: 'UGREEN NASync', shop_name: 'UGREEN', sale_price: 349, discount_percent: 22, currency: 'EUR', hidden: false, last_verify_outcome: 'ok-live', last_verified: freshVerified },
       ],
       new Set(['already']),
     );
@@ -87,5 +93,58 @@ describe('RSS feeds, setup widgets, and alert broadcaster', () => {
     const msg = formatAlertMessage(chosen[0]);
     expect(msg).toContain('[Anzeige] UGREEN NASync');
     expect(msg).toContain('https://dealradar.me/go/hero-1?c=alert');
+  });
+
+  it('bounds /feeds/de/vouchers.xml Cache-Control to upcoming voucher start (<= 20s) and emits no-store on subsecond transitions', async () => {
+    h.promos = [
+      {
+        promotionId: 'upcoming-1',
+        advertiserId: '127459',
+        advertiserName: 'Renogy DE',
+        code: 'SOON10',
+        title: '10% auf alles',
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        currency: 'EUR',
+        attributable: true,
+        startsAt: new Date(Date.now() + 20_500).toISOString(),
+        endsAt: new Date(Date.now() + 3600_000).toISOString(),
+        status: 'active',
+        source: 'awin_api',
+      },
+    ];
+    const upcomingRes = await getFeed(new Request('https://dealradar.me/feeds/de/vouchers.xml'), {
+      params: { country: 'de', feed: 'vouchers.xml' },
+    });
+    const cc = upcomingRes.headers.get('cache-control') ?? '';
+    const maxAgeMatch = /max-age=(\d+)/.exec(cc);
+    expect(maxAgeMatch).not.toBeNull();
+    expect(Number(maxAgeMatch![1])).toBeLessThanOrEqual(21);
+    expect(cc).toContain('stale-while-revalidate=0');
+
+    h.promos = [
+      {
+        promotionId: 'subsec-1',
+        advertiserId: '127459',
+        advertiserName: 'Renogy DE',
+        code: 'SUBSEC10',
+        title: '10% auf alles',
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        currency: 'EUR',
+        attributable: true,
+        startsAt: new Date(Date.now() - 60_000).toISOString(),
+        endsAt: new Date(Date.now() + 400).toISOString(),
+        status: 'active',
+        source: 'awin_api',
+      },
+    ];
+    const subsecRes = await getFeed(new Request('https://dealradar.me/feeds/de/vouchers.xml'), {
+      params: { country: 'de', feed: 'vouchers.xml' },
+    });
+    expect(subsecRes.headers.get('cache-control')).toBe('private, no-store');
+    h.promos = [];
   });
 });

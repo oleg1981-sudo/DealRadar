@@ -92,9 +92,10 @@ function selectPublishableDeals(deals, alreadySentSet = new Set(), promoByMercha
   for (const d of deals) {
     if (!d || d.hidden || alreadySentSet.has(d.product_id)) continue;
     const outcome = d.last_verify_outcome ?? d.lastVerifyOutcome ?? null;
-    if (outcome && outcome !== 'ok-live' && outcome !== 'no-discount') continue;
+    if (outcome !== 'ok-live' && outcome !== 'no-discount') continue;
     const verifiedAt = d.last_verified ?? d.lastVerified ?? null;
-    if (verifiedAt && Number.isFinite(Date.parse(verifiedAt)) && Date.parse(verifiedAt) < nowMs - 7 * 24 * 3600 * 1000) {
+    const verifiedMs = verifiedAt ? Date.parse(verifiedAt) : NaN;
+    if (!Number.isFinite(verifiedMs) || verifiedMs < nowMs - 7 * 24 * 3600 * 1000 || verifiedMs > nowMs + 300_000) {
       continue;
     }
     const price = Number(d.sale_price);
@@ -236,20 +237,37 @@ async function main() {
     return;
   }
   if (!supaUrl || !srk) {
-    console.warn('[publish-alerts] SUPABASE_URL/KEY not set — skipping.');
-    return;
+    throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required when broadcast channels are configured.');
   }
 
   const headers = { apikey: srk, Authorization: `Bearer ${srk}` };
-  const [dealsRes, promosRes, sentRes] = await Promise.all([
+  const [dealsRes, sentRes] = await Promise.all([
     fetch(`${supaUrl}/rest/v1/deals?country=eq.DE&hidden=eq.false&sale_price=gte.80&order=last_updated.desc&limit=100`, { headers }),
-    fetch(`${supaUrl}/rest/v1/merchant_promotions?status=in.(active,revoked)&select=promotion_id,advertiser_id,code,title,description,terms,discount_type,discount_value,min_spend,starts_at,ends_at,status`, { headers }),
     fetch(`${supaUrl}/rest/v1/ops_metrics?key=eq.published_alert_ids&select=meta`, { headers }),
   ]);
+  if (!dealsRes.ok) {
+    throw new Error(`Failed to read candidate deals: HTTP ${dealsRes.status} ${await dealsRes.text()}`);
+  }
+  if (!sentRes.ok) {
+    throw new Error(`Failed to read published_alert_ids history: HTTP ${sentRes.status} ${await sentRes.text()}`);
+  }
 
-  const deals = dealsRes.ok ? await dealsRes.json() : [];
-  const promos = promosRes.ok ? await promosRes.json() : [];
-  const sentJson = sentRes.ok ? await sentRes.json() : [];
+  const promos = [];
+  for (let from = 0; ; from += 900) {
+    const promosRes = await fetch(
+      `${supaUrl}/rest/v1/merchant_promotions?status=in.(active,revoked)&select=promotion_id,advertiser_id,code,title,description,terms,discount_type,discount_value,min_spend,starts_at,ends_at,status&order=promotion_id.asc`,
+      { headers: { ...headers, Range: `${from}-${from + 899}` } },
+    );
+    if (!promosRes.ok) {
+      throw new Error(`Failed to read merchant_promotions: HTTP ${promosRes.status} ${await promosRes.text()}`);
+    }
+    const page = await promosRes.json();
+    promos.push(...page);
+    if (page.length < 900) break;
+  }
+
+  const deals = await dealsRes.json();
+  const sentJson = await sentRes.json();
   const prevIds = Array.isArray(sentJson?.[0]?.meta?.ids) ? sentJson[0].meta.ids : [];
   const sentSet = new Set(prevIds);
 

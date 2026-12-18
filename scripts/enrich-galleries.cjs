@@ -74,7 +74,8 @@ function unproxy(u) {
   } catch { return u; }
 }
 
-const { shopifyMarketCandidates, isSafePublicUrl } = require('./verify-awin.cjs');
+const { shopifyMarketCandidates } = require('./verify-awin.cjs');
+const { safeFetch } = require('./lib/safe-fetch.cjs');
 const FETCH_TIMEOUT_MS = 15000;
 const RECENT_VERIFY_SKIP_MS = 7 * 24 * 3600 * 1000;
 
@@ -94,11 +95,8 @@ async function fetchShopImages(deal) {
   const candidates = [...new Set(candidateUrls)];
   let lastError = 'unreachable';
   for (const url of candidates) {
-    if (!isSafePublicUrl(url)) { lastError = 'unsafe-url'; continue; }
-    let res;
-    try { res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }); }
-    catch (e) { lastError = `fetch:${e.message}`; continue; }
-    if (res.url && !isSafePublicUrl(res.url)) { lastError = 'unsafe-redirect'; continue; }
+    const { res, error } = await safeFetch(url, { headers: HEADERS, timeoutMs: FETCH_TIMEOUT_MS });
+    if (!res) { lastError = error || 'unreachable'; continue; }
     if (res.status === 429 || res.status === 403) return { error: `blocked-${res.status}`, blocked: true };
     if (!res.ok) { lastError = `http-${res.status}`; continue; }
     let json;
@@ -116,18 +114,19 @@ async function fetchShopImages(deal) {
   const t0 = Date.now();
   // All visible deals with a live product URL; filter to sparse galleries here.
   const rows = [];
-  const cols = 'product_id,shop_name,country,gallery,image_url,merchant_url,last_verified';
-  let orderClause = '&order=last_verified.asc.nullsfirst,product_id.asc';
+  const baseCols = 'product_id,shop_name,country,gallery,image_url,merchant_url,last_verified,last_verify_outcome';
+  let hasGalleryClock = true;
+  let cols = `${baseCols},gallery_checked_at`;
+  let orderClause = '&order=gallery_checked_at.asc.nullsfirst,product_id.asc';
   for (let from = 0; ; from += 1000) {
-    // Stalest-first: budget-truncated runs rotate coverage instead of
-    // re-trying the same head-of-list rows every day (interim until the
-    // verifier owns gallery capture in Stage 2). Falls back to unordered
-    // (sticky for the whole read) when last_verified isn't migrated yet.
+    // Rotate exclusively on gallery_checked_at (never stamp last_verified without verifying a live price!).
     let r = await fetch(`${BASE}/rest/v1/deals?hidden=eq.false&merchant_url=like.*%2Fproducts%2F*&select=${cols}${orderClause}`,
       { headers: { ...SUPA, Range: `${from}-${from + 999}` } });
-    if (!r.ok && from === 0 && orderClause) {
-      orderClause = '';
-      r = await fetch(`${BASE}/rest/v1/deals?hidden=eq.false&merchant_url=like.*%2Fproducts%2F*&select=${cols}`,
+    if (!r.ok && r.status === 400 && from === 0 && hasGalleryClock) {
+      hasGalleryClock = false;
+      cols = baseCols;
+      orderClause = '&order=product_id.asc';
+      r = await fetch(`${BASE}/rest/v1/deals?hidden=eq.false&merchant_url=like.*%2Fproducts%2F*&select=${cols}${orderClause}`,
         { headers: { ...SUPA, Range: `${from}-${from + 999}` } });
     }
     if (!r.ok) throw new Error(`read deals failed: HTTP ${r.status} ${await r.text()}`);
@@ -137,9 +136,12 @@ async function fetchShopImages(deal) {
   }
   const nowMs = Date.now();
   let sparse = rows.filter((d) => {
-    // verify-awin.cjs already captures Shopify .js images on every sweep; skip 1-image products verified within 7d.
+    const galleryCheckedMs = d.gallery_checked_at ? Date.parse(d.gallery_checked_at) : NaN;
+    if (Number.isFinite(galleryCheckedMs) && galleryCheckedMs >= nowMs - RECENT_VERIFY_SKIP_MS) return false;
+    // verify-awin.cjs already captures Shopify .js images on successful price sweeps; skip 1-image products price-verified within 7d.
     const verifiedMs = d.last_verified ? Date.parse(d.last_verified) : NaN;
-    if (Number.isFinite(verifiedMs) && verifiedMs >= nowMs - RECENT_VERIFY_SKIP_MS) return false;
+    const priceVerifiedOk = d.last_verify_outcome === 'ok-live' || d.last_verify_outcome === 'no-discount';
+    if (priceVerifiedOk && Number.isFinite(verifiedMs) && verifiedMs >= nowMs - RECENT_VERIFY_SKIP_MS) return false;
     const raw = d.gallery && d.gallery.length ? d.gallery : [d.image_url].filter(Boolean);
     return new Set(raw.map(unproxy)).size < MIN_IMAGES;
   });
@@ -178,12 +180,14 @@ async function fetchShopImages(deal) {
       consec = 0;
       const current = (deal.gallery && deal.gallery.length ? deal.gallery : [deal.image_url].filter(Boolean)).map(unproxy);
       const merged = [...new Set([...current, ...live.images])].slice(0, MAX_IMAGES);
+      const nowIso = new Date().toISOString();
       if (merged.length > new Set(current).size) {
         if (APPLY) {
+          const patchPayload = hasGalleryClock ? { gallery: merged, gallery_checked_at: nowIso } : { gallery: merged };
           const r = await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodeURIComponent(deal.product_id)}`, {
             method: 'PATCH',
             headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-            body: JSON.stringify({ gallery: merged }),
+            body: JSON.stringify(patchPayload),
           });
           if (!r.ok) throw new Error(`patch ${deal.product_id}: HTTP ${r.status} ${await r.text()}`);
         }
@@ -191,14 +195,19 @@ async function fetchShopImages(deal) {
         if (samples.length < 5) samples.push(`${deal.product_id}: ${new Set(current).size} → ${merged.length} images`);
       } else {
         unchanged++;
-        if (APPLY && orderClause) {
+        if (APPLY && hasGalleryClock) {
           try {
-            await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodeURIComponent(deal.product_id)}`, {
+            const r = await fetch(`${BASE}/rest/v1/deals?product_id=eq.${encodeURIComponent(deal.product_id)}`, {
               method: 'PATCH',
               headers: { ...SUPA, 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-              body: JSON.stringify({ last_verified: new Date().toISOString() }),
+              body: JSON.stringify({ gallery_checked_at: nowIso }),
             });
-          } catch { /* best-effort rotation watermark */ }
+            if (!r.ok) {
+              console.warn(`[gallery] watermark PATCH failed for ${deal.product_id}: HTTP ${r.status}`);
+            }
+          } catch (err) {
+            console.warn(`[gallery] watermark PATCH threw for ${deal.product_id}: ${err?.message || err}`);
+          }
         }
       }
       await sleep(DELAY_MS);

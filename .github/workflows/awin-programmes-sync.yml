@@ -3,8 +3,9 @@
 # Daily: mirrors every AWIN programme relationship into affiliate_programmes,
 # detects transitions (invitation appeared, application approved/rejected),
 # scores not-joined programmes against the deterministic join policy, and
-# opens a GitHub issue digest when anything is actionable. The JOIN click
-# itself stays human — AWIN's Publisher API is read-only for relationships.
+# opens a GitHub issue digest when anything is actionable. Unsolicited outbound
+# applications remain human; pending advertiser invitations may be accepted via
+# explicit operator-supplied accept_approved_ids dispatch input.
 #
 # Required repository secrets:
 #   AWIN_API_TOKEN             Publisher API token (ui.awin.com → API Credentials)

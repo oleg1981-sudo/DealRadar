@@ -51,12 +51,22 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
   ]);
   const matched = matchMerchantPromos(allPromos, params.merchant);
   const matchedShopName = shops.find((s) => slugify(s) === params.merchant) ?? null;
-  if (matched.length === 0 && !matchedShopName) return {};
+  const advertiserId = matched[0]?.advertiserId || (/^\d+$/.test(params.merchant) ? params.merchant : undefined);
+  let fallbackShopName: string | null = null;
+  if (matched.length === 0 && !matchedShopName && advertiserId) {
+    const probeDeals = await queryDeals({ country: 'DE', merchantId: advertiserId, limit: 1, sort: 'discount' }).catch(
+      () => [],
+    );
+    const hit = probeDeals.find((d) => !d.merchantId || d.merchantId === advertiserId);
+    fallbackShopName = hit?.shopName ?? null;
+  }
+  if (matched.length === 0 && !matchedShopName && !fallbackShopName) return {};
   const { active, revoked } = splitMerchantPromos(matched, Date.now());
   const shouldIndex = active.length > 0 || revoked.length > 0;
 
   const namedPromo = matched.find((p) => p.advertiserName);
-  const merchantLabel = namedPromo?.advertiserName || matchedShopName || params.merchant.replace(/-/g, ' ');
+  const merchantLabel =
+    namedPromo?.advertiserName || matchedShopName || fallbackShopName || params.merchant.replace(/-/g, ' ');
   return {
     title: t('merchantMetaTitle', { merchant: merchantLabel }),
     description: t('merchantMetaDescription', { merchant: merchantLabel }),

@@ -6,7 +6,8 @@ export const runtime = 'nodejs';
 export async function GET(req: NextRequest) {
   const base = siteUrl();
   const rawPath = req.headers.get('x-dr-original-path') || req.nextUrl.searchParams.get('path') || '/';
-  const requested = rawPath.replace(/[\r\n`]/g, '').slice(0, 200) || '/';
+  const cleanedPath = rawPath.split(/[?#]/)[0].replace(/[^a-zA-Z0-9/_.:~%-]/g, '').slice(0, 180);
+  const requested = cleanedPath.startsWith('/') ? cleanedPath : '/';
   const md = [
     '# 404 Not Found',
     '',

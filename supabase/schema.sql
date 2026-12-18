@@ -282,7 +282,7 @@ as $$
   with lows as (
     select product_id, currency, min(sale_price) as min_price
     from public.price_history
-    where day >= (current_date - interval '90 days')::date
+    where day >= (current_date - interval '89 days')::date
     group by product_id, currency
   )
   update public.deals d
@@ -478,31 +478,36 @@ declare
   confirmed_count int;
   pending_count int;
 begin
-  -- If this is an update or the user is just re-subscribing/updating their existing
-  -- alert for this product, let it pass (upsert logic).
-  if exists (
-    select 1 from public.price_alerts
-    where email = NEW.email and product_id = NEW.product_id
-  ) then
+  perform pg_advisory_xact_lock(hashtext(lower(trim(coalesce(NEW.email, '')))));
+
+  -- On UPDATE that neither activates nor leaves an unnotified row (e.g. marking notified = true), allow unconditionally.
+  if NEW.notified = true then
     return NEW;
   end if;
 
   select count(*) filter (where confirmed = true),
-         count(*) filter (where confirmed = false and created_at >= now() - interval '7 days')
+         count(*) filter (where confirmed = false and created_at >= now() - interval '14 days')
     into confirmed_count, pending_count
   from public.price_alerts
-  where email = NEW.email and notified = false;
+  where email = NEW.email
+    and notified = false
+    and (TG_OP = 'INSERT' or id is distinct from NEW.id);
 
-  if confirmed_count >= 50 or pending_count >= 10 then
+  if NEW.confirmed = true and confirmed_count >= 50 then
     raise exception 'Limit of 50 active alerts exceeded' using errcode = 'P0001';
   end if;
+
+  if NEW.confirmed = false and (confirmed_count >= 50 or pending_count >= 10) then
+    raise exception 'Limit of 50 active alerts exceeded' using errcode = 'P0001';
+  end if;
+
   return NEW;
 end;
 $$;
 
 drop trigger if exists trigger_check_active_alerts_limit on public.price_alerts;
 create trigger trigger_check_active_alerts_limit
-  before insert on public.price_alerts
+  before insert or update of confirmed, notified on public.price_alerts
   for each row execute function public.check_active_alerts_limit();
 
 select 1;
@@ -595,7 +600,8 @@ create policy fetch_outcomes_public_read on public.fetch_outcomes for select to 
 -- Declared BEFORE triggers and RPCs (sitemap_deals) so clean installs succeed
 -- in one pass under psql ON_ERROR_STOP=1.
 alter table public.deals
-  add column if not exists reference_price_basis text;
+  add column if not exists reference_price_basis text,
+  add column if not exists gallery_checked_at timestamptz;
 
 alter table public.affiliate_programmes
   add column if not exists commission_min_pct numeric(6,2),
@@ -621,12 +627,6 @@ alter table public.price_alerts
 
 create index if not exists price_alerts_confirmed_pending_idx
   on public.price_alerts (product_id) where notified = false and confirmed = true;
-
--- Reset any historical alert rows that were marked confirmed without a recorded DOI timestamp.
-update public.price_alerts
-   set confirmed = false
- where confirmed = true
-   and confirmed_at is null;
 
 -- Operational anonymous click ledger (zero PII, IPs, or cookies).
 create table if not exists public.outbound_clicks (

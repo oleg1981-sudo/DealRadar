@@ -138,6 +138,18 @@ function rpcErr(
   );
 }
 
+const MAX_MCP_BODY_BYTES = 32_768;
+const MAX_ARG_LEN = 200;
+
+function matchesMerchantNameWord(candidate: string | null | undefined, needleRaw: string): boolean {
+  const hay = (candidate || '').trim().toLowerCase();
+  const needle = needleRaw.trim().toLowerCase();
+  if (!hay || !needle) return false;
+  if (hay === needle) return true;
+  const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9äöüß])${esc}(?:$|[^a-z0-9äöüß])`, 'i').test(hay);
+}
+
 async function runTool(name: string, args: Record<string, unknown>) {
   const base = siteUrl();
   if (name === 'find_exact_offer') {
@@ -148,6 +160,9 @@ async function runTool(name: string, args: Record<string, unknown>) {
     const slug = typeof args.slug === 'string' ? args.slug.trim() : '';
     const gtin = typeof args.gtin === 'string' ? args.gtin.replace(/[^\d]/g, '') : '';
     const query = typeof args.query === 'string' ? args.query.trim() : '';
+    if (slug.length > MAX_ARG_LEN || gtin.length > 32 || query.length > MAX_ARG_LEN) {
+      return { error: 'argument_too_long', max_length: MAX_ARG_LEN, isToolError: true };
+    }
     let deal = slug ? await getDealBySlug(slug, market as CountryCode) : null;
     if (!deal && gtin) {
       const gtinMatches = await lookupDealsByGtin(gtin, market as CountryCode);
@@ -191,6 +206,9 @@ async function runTool(name: string, args: Record<string, unknown>) {
   if (name === 'compare_observed_prices') {
     const slug = typeof args.slug === 'string' ? args.slug.trim() : '';
     const rawPid = typeof args.product_id === 'string' ? args.product_id.trim() : '';
+    if (slug.length > MAX_ARG_LEN || rawPid.length > MAX_ARG_LEN) {
+      return { error: 'argument_too_long', max_length: MAX_ARG_LEN, isToolError: true };
+    }
     let deal = slug ? await getDealBySlug(slug) : null;
     if (!deal && rawPid && typeof getDealByProductId === 'function') {
       deal = await getDealByProductId(rawPid).catch(() => null);
@@ -218,6 +236,9 @@ async function runTool(name: string, args: Record<string, unknown>) {
   if (name === 'check_voucher') {
     const slug = typeof args.slug === 'string' ? args.slug.trim() : '';
     const merchantArg = typeof args.merchant === 'string' ? args.merchant.trim() : '';
+    if (slug.length > MAX_ARG_LEN || merchantArg.length > MAX_ARG_LEN) {
+      return { error: 'argument_too_long', max_length: MAX_ARG_LEN, isToolError: true };
+    }
     if (!slug && !merchantArg) {
       return { error: 'missing_target', detail: 'Pass either slug or merchant.', isToolError: true };
     }
@@ -253,17 +274,25 @@ async function runTool(name: string, args: Record<string, unknown>) {
       ? await getPromotionsForMerchant(advertiserId).catch(() => [])
       : await getAllActiveAndRevokedPromotions().catch(() => []);
     if (!advertiserId && merchantArg) {
-      const needle = merchantArg.toLowerCase();
-      const matchedAdvIds = new Set(
+      const exactAdvIds = new Set(
         promos
-          .filter((p) => (p.advertiserName || '').toLowerCase().includes(needle))
+          .filter((p) => (p.advertiserName || '').trim().toLowerCase() === merchantArg.toLowerCase())
           .map((p) => p.advertiserId)
           .filter(Boolean),
       );
+      const matchedAdvIds =
+        exactAdvIds.size > 0
+          ? exactAdvIds
+          : new Set(
+              promos
+                .filter((p) => matchesMerchantNameWord(p.advertiserName, merchantArg))
+                .map((p) => p.advertiserId)
+                .filter(Boolean),
+            );
       if (matchedAdvIds.size === 0) {
         const shopDeals = await queryDeals({ country: 'DE', q: merchantArg, limit: 10 }).catch(() => []);
         for (const d of shopDeals) {
-          if ((d.shopName || '').toLowerCase().includes(needle)) {
+          if (matchesMerchantNameWord(d.shopName, merchantArg)) {
             const aid = d.merchantId || extractAdvertiserId(d);
             if (aid) matchedAdvIds.add(aid);
           }
@@ -272,25 +301,29 @@ async function runTool(name: string, args: Record<string, unknown>) {
       promos = promos.filter(
         (p) =>
           (p.advertiserId && matchedAdvIds.has(p.advertiserId)) ||
-          (p.advertiserName || '').toLowerCase().includes(needle),
+          matchesMerchantNameWord(p.advertiserName, merchantArg),
       );
     }
     const nowMs = Date.now();
     const revoked = promos.filter((p) => p.status === 'revoked');
-    const revokedCodes = new Set(
-      revoked.map((p) => p.code?.trim().toUpperCase()).filter((c): c is string => Boolean(c)),
+    // Scope revocations by advertiserId:CODE so one merchant's revoked code never suppresses another merchant's active code.
+    const revokedKeys = new Set(
+      revoked
+        .filter((p) => Boolean(p.code && p.code.trim()))
+        .map((p) => `${p.advertiserId || ''}:${p.code!.trim().toUpperCase()}`),
     );
     const active = deal?.hidden
       ? []
       : promos.filter(
           (p) =>
             p.status === 'active' &&
-            (!p.code || !revokedCodes.has(p.code.trim().toUpperCase())) &&
+            Boolean(p.code && p.code.trim()) &&
+            !revokedKeys.has(`${p.advertiserId || ''}:${p.code!.trim().toUpperCase()}`) &&
             (!p.startsAt || !Number.isFinite(Date.parse(p.startsAt)) || Date.parse(p.startsAt) <= nowMs) &&
             (!p.endsAt || !Number.isFinite(Date.parse(p.endsAt)) || Date.parse(p.endsAt) > nowMs) &&
             (!deal ||
               ((p.minSpend == null || deal.salePrice >= p.minSpend) &&
-                (!p.code || computeVoucherSavings(deal.salePrice, p) > 0) &&
+                computeVoucherSavings(deal.salePrice, p) > 0 &&
                 isPromotionApplicableToDeal(deal, p))),
         );
     return {
@@ -306,6 +339,9 @@ async function runTool(name: string, args: Record<string, unknown>) {
 
   if (name === 'compare_variants') {
     const query = typeof args.query === 'string' ? args.query.trim() : '';
+    if (query.length > MAX_ARG_LEN) {
+      return { error: 'argument_too_long', max_length: MAX_ARG_LEN, isToolError: true };
+    }
     const category =
       typeof args.category === 'string' && CATEGORY_SLUGS.includes(args.category as CategorySlug)
         ? (args.category as CategorySlug)
@@ -393,9 +429,18 @@ export async function POST(req: NextRequest) {
     return rpcErr(null, -32029, 'Rate limit exceeded', 429, { 'Retry-After': '60' }, origin);
   }
 
+  const contentLen = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
+  if (Number.isFinite(contentLen) && contentLen > MAX_MCP_BODY_BYTES) {
+    return rpcErr(null, -32600, 'Payload too large', 413, undefined, origin);
+  }
+
   let parsedBody: unknown;
   try {
-    parsedBody = await req.json();
+    const rawBody = await req.text();
+    if (Buffer.byteLength(rawBody, 'utf8') > MAX_MCP_BODY_BYTES) {
+      return rpcErr(null, -32600, 'Payload too large', 413, undefined, origin);
+    }
+    parsedBody = JSON.parse(rawBody);
   } catch {
     return rpcErr(null, -32700, 'Parse error', 400, undefined, origin);
   }

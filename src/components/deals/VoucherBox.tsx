@@ -54,7 +54,12 @@ export function VoucherBox({
   };
 
   const formattedExpiry = endsAt
-    ? new Date(endsAt).toLocaleDateString(locale, { day: '2-digit', month: '2-digit', year: 'numeric' })
+    ? new Date(endsAt).toLocaleDateString(locale, {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        timeZone: 'Europe/Berlin',
+      })
     : null;
 
   return (

@@ -54,10 +54,14 @@ if (!psqlBin) {
 }
 
 console.log(`[db:migrate] applying ${path.relative(root, schemaPath)} via ${psqlBin} …`);
-const res = spawnSync(psqlBin, [url, '-v', 'ON_ERROR_STOP=1', '-f', schemaPath], {
-  stdio: 'inherit',
-  shell: false,
-});
+const res = spawnSync(
+  psqlBin,
+  [url, '-v', 'ON_ERROR_STOP=1', '-c', "SET lock_timeout = '15s';", '-f', schemaPath],
+  {
+    stdio: 'inherit',
+    shell: false,
+  },
+);
 
 if (res.error) {
   console.error('[db:migrate] failed to launch psql:', res.error.message);

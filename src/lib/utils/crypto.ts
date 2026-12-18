@@ -22,6 +22,12 @@ function alertSigningSecret(): string {
   return signingSecret();
 }
 
+function alertVerifySecrets(): string[] {
+  const primary = alertSigningSecret();
+  const prev = process.env.ALERT_TOKEN_SECRET_PREVIOUS?.trim();
+  return prev && prev !== primary ? [primary, prev] : [primary];
+}
+
 const CONFIRM_TOKEN_TTL_SECONDS = 7 * 86_400;
 
 /**
@@ -38,18 +44,25 @@ export function generateUnsubscribeToken(email: string, productId: string): stri
  */
 export function verifyUnsubscribeToken(email: string, productId: string, token: string): boolean {
   if (!token || typeof token !== 'string') return false;
-  let expected: string;
+  let secrets: string[];
   try {
-    expected = generateUnsubscribeToken(email, productId);
+    secrets = alertVerifySecrets();
   } catch {
     return false;
   }
-  if (expected.length !== token.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(token, 'hex'));
-  } catch {
-    return false;
+  const data = `${email.toLowerCase().trim()}:${productId}`;
+  for (const secret of secrets) {
+    const expected = crypto.createHmac('sha256', secret).update(data).digest('hex');
+    if (expected.length !== token.length) continue;
+    try {
+      if (crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(token, 'hex'))) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
   }
+  return false;
 }
 
 /**
@@ -85,19 +98,25 @@ export function verifyConfirmToken(
   if (issuedAt > nowSeconds + 300 || nowSeconds - issuedAt > CONFIRM_TOKEN_TTL_SECONDS) {
     return false;
   }
-  let expectedSig: string;
+  let secrets: string[];
   try {
-    const data = `confirm:${tsHex.toLowerCase()}:${normalizedEmail}:${productId}`;
-    expectedSig = crypto.createHmac('sha256', alertSigningSecret()).update(data).digest('hex');
+    secrets = alertVerifySecrets();
   } catch {
     return false;
   }
-  if (expectedSig.length !== sigHex.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(expectedSig, 'hex'), Buffer.from(sigHex, 'hex'));
-  } catch {
-    return false;
+  const data = `confirm:${tsHex.toLowerCase()}:${normalizedEmail}:${productId}`;
+  for (const secret of secrets) {
+    const expectedSig = crypto.createHmac('sha256', secret).update(data).digest('hex');
+    if (expectedSig.length !== sigHex.length) continue;
+    try {
+      if (crypto.timingSafeEqual(Buffer.from(expectedSig, 'hex'), Buffer.from(sigHex, 'hex'))) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
   }
+  return false;
 }
 
 /**

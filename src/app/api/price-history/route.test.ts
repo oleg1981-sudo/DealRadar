@@ -4,18 +4,27 @@ import { NextRequest } from 'next/server';
 const h = vi.hoisted(() => ({
   points: [{ day: '2026-12-01', salePrice: 499.99, currency: 'EUR' }],
   queriedId: null as string | null,
+  queriedCurrency: undefined as string | undefined,
+  resolvedCurrency: 'EUR' as string | undefined,
+  lastCacheKey: null as string | null,
   rateOk: true,
 }));
 
 vi.mock('@/lib/db/price-history.repo', () => ({
-  queryPriceHistory: vi.fn(async (productId: string) => {
+  queryPriceHistory: vi.fn(async (productId: string, _days?: number, currency?: string) => {
     h.queriedId = productId;
+    h.queriedCurrency = currency;
     return h.points;
   }),
+  resolveProductCurrency: vi.fn(async () => h.resolvedCurrency),
 }));
 
 vi.mock('@/lib/cache/redis', () => ({
-  cacheKey: (prefix: string, params: Record<string, string>) => `${prefix}:${params.productId}`,
+  cacheKey: (prefix: string, params: Record<string, string | undefined>) => {
+    const k = `${prefix}:${params.productId}:${params.currency ?? ''}`;
+    h.lastCacheKey = k;
+    return k;
+  },
   cacheGet: vi.fn(async () => null),
   cacheSet: vi.fn(async () => undefined),
   rateLimitPublicApi: vi.fn(async () => ({ success: h.rateOk })),
@@ -25,6 +34,9 @@ import { GET } from './route';
 
 beforeEach(() => {
   h.queriedId = null;
+  h.queriedCurrency = undefined;
+  h.resolvedCurrency = 'EUR';
+  h.lastCacheKey = null;
   h.rateOk = true;
 });
 
@@ -68,5 +80,20 @@ describe('GET /api/price-history', () => {
     const res = await GET(req);
     expect(res.status).toBe(429);
     expect(res.headers.get('retry-after')).toBe('60');
+  });
+
+  it('isolates price history and Redis cache key by canonical deal currency and rejects invalid ?currency=', async () => {
+    h.resolvedCurrency = 'EUR';
+    const req = new NextRequest('https://dealradar.me/api/price-history?productId=awin:12345');
+    const res = await GET(req);
+    expect(res.status).toBe(200);
+    expect(h.queriedCurrency).toBe('EUR');
+    expect(h.lastCacheKey).toBe('price-history:awin:12345:EUR');
+
+    const badCur = await GET(
+      new NextRequest('https://dealradar.me/api/price-history?productId=awin:12345&currency=EURO'),
+    );
+    expect(badCur.status).toBe(400);
+    expect((await badCur.json()).error).toBe('bad_currency');
   });
 });

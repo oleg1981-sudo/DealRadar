@@ -15,11 +15,25 @@ export interface PricePoint {
   day: string;
   salePrice: number;
   originalPrice: number;
+  currency?: string;
 }
 
 function cutoffDayIso(days: number): string {
   const safeDays = Math.max(1, Math.floor(days));
-  return new Date(Date.now() - safeDays * 86_400_000).toISOString().slice(0, 10);
+  // Inclusive `day >= cutoff` over `safeDays` calendar days (today + safeDays - 1 prior days = at most safeDays days).
+  return new Date(Date.now() - (safeDays - 1) * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Resolve the canonical currency of a deal by product_id (undefined when unconfigured or absent). */
+export async function resolveProductCurrency(productId: string): Promise<string | undefined> {
+  if (!supabaseConfigured() || !productId) return undefined;
+  const { data, error } = await supabase()
+    .from('deals')
+    .select('currency')
+    .eq('product_id', productId)
+    .maybeSingle();
+  if (error || !data?.currency) return undefined;
+  return String(data.currency).trim().toUpperCase() || undefined;
 }
 
 /** Recorded daily prices for one product, oldest → newest, within the last `days` calendar days. */
@@ -47,10 +61,11 @@ export async function queryPriceHistory(
       day: r.day as string,
       salePrice: Number(r.sale_price),
       originalPrice: Number(r.original_price),
+      ...(r.currency ? { currency: String(r.currency) } : {}),
     }));
 }
 
-/** Batch-load recorded daily prices for multiple products with PostgREST pagination and per-product 90-day caps. */
+/** Batch-load recorded daily prices for multiple products with PostgREST pagination (<1,000 rows/page) and per-product 90-day caps. */
 export async function queryPriceHistoryBatch(
   productIds: string[],
   days = 90,
@@ -62,7 +77,7 @@ export async function queryPriceHistoryBatch(
 
   const safeDays = Math.max(1, Math.floor(days));
   const cutoff = cutoffDayIso(safeDays);
-  const PAGE = 1000;
+  const PAGE = 900;
   const ID_CHUNK = 80;
   const descByProduct = new Map<string, PricePoint[]>();
 

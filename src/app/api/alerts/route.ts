@@ -13,6 +13,7 @@ import { LOCALES, type Locale } from '@/i18n/routing';
 export const runtime = 'nodejs';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PRODUCT_ID_RE = /^[a-z0-9]+:[a-z0-9:._-]{1,120}$/i;
 
 export async function POST(req: NextRequest) {
   const { success } = await rateLimitAlerts(clientIp(req));
@@ -28,7 +29,7 @@ export async function POST(req: NextRequest) {
   }
 
   const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-  const productId = typeof body.productId === 'string' ? body.productId : '';
+  const productId = typeof body.productId === 'string' ? body.productId.trim() : '';
   const productName = typeof body.productName === 'string' ? body.productName.slice(0, 300) : '';
   const currency = typeof body.currency === 'string' ? body.currency : '';
   const price = Number(body.price);
@@ -39,7 +40,7 @@ export async function POST(req: NextRequest) {
   if (!EMAIL_RE.test(email) || email.length > 254) {
     return NextResponse.json({ error: 'invalid_email' }, { status: 400 });
   }
-  if (!productId || !Number.isFinite(price) || price <= 0) {
+  if (!PRODUCT_ID_RE.test(productId) || !Number.isFinite(price) || price <= 0) {
     return NextResponse.json({ error: 'invalid_product' }, { status: 400 });
   }
 

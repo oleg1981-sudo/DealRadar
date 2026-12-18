@@ -10,6 +10,7 @@ const h = vi.hoisted(() => ({
   emails: [] as any[],
   dealsByIdsCalls: [] as string[][],
   pendingRanges: [] as [number, number][],
+  subscriberRanges: [] as [number, number][],
   canonicalDealsOverride: null as NormalizedDeal[] | null,
 }));
 
@@ -56,14 +57,27 @@ vi.mock('./supabase', () => ({
     // update-chain ending in .eq('id', …) records the notified flip.
     const b: any = {
       _op: 'select',
+      _cols: '',
       _vals: undefined,
       _range: null as [number, number] | null,
-      select() { b._op = 'select'; b._eqs = []; return b; },
+      select(cols?: string) {
+        if (b._op !== 'update') {
+          b._op = 'select';
+          b._cols = cols || '';
+          b._eqs = [];
+        }
+        return b;
+      },
       upsert(vals: any) { h.upserts.push(vals); return Promise.resolve({ error: null }); },
       update(vals: any) { b._op = 'update'; b._vals = vals; b._eqs = []; return b; },
       in() { return b; },
       order() { return b; },
-      range(from: number, to: number) { b._range = [from, to]; h.pendingRanges.push([from, to]); return b; },
+      range(from: number, to: number) {
+        b._range = [from, to];
+        if (b._cols === 'product_id') h.pendingRanges.push([from, to]);
+        else h.subscriberRanges.push([from, to]);
+        return b;
+      },
       eq(col: string, val: unknown) {
         h.eqCalls.push([col, val]);
         b._eqs = b._eqs || [];
@@ -76,7 +90,7 @@ vi.mock('./supabase', () => ({
           const slice = b._range ? h.rows.slice(b._range[0], b._range[1] + 1) : h.rows;
           resolve({ data: slice, error: null });
         } else {
-          resolve({ error: null });
+          resolve({ data: [{ id: 'ok' }], error: null });
         }
       },
     };
@@ -127,6 +141,7 @@ beforeEach(() => {
   h.emails.length = 0;
   h.dealsByIdsCalls.length = 0;
   h.pendingRanges.length = 0;
+  h.subscriberRanges.length = 0;
   h.canonicalDealsOverride = null;
 });
 
@@ -276,6 +291,33 @@ describe('notifyPendingAlerts', () => {
       currency: 'USD',
     });
     expect(h.upserts).toHaveLength(0);
+    expect(h.emails).toHaveLength(0);
+
+    // Previously-notified confirmed subscriber CAN re-arm via fresh Double-Opt-In
+    h.rows.length = 0;
+    h.rows.push({ id: 'fired-1', confirmed: true, confirmed_at: '2026-12-01T00:00:00Z', notified: true });
+    await createPriceAlert({
+      email: 'confirmed@example.de',
+      productId: 'awin:DE:adv127459:1',
+      productName: 'Renogy',
+      targetPrice: 420,
+      currency: 'EUR',
+    });
+    expect(h.emails).toHaveLength(1);
+
+    // Currency mismatch (EUR subscription vs USD deal) must NOT fire a false price-drop email
+    h.emails.length = 0;
+    h.rows.length = 0;
+    h.rows.push({
+      id: 'cur-1',
+      email: 'confirmed@example.de',
+      target_price: 100,
+      currency: 'EUR',
+      product_id: 'p-usd',
+      locale: 'de',
+    });
+    const usdDeal = { ...deal('p-usd', 90), currency: 'USD' };
+    expect(await notifyPriceDrops([usdDeal])).toBe(0);
     expect(h.emails).toHaveLength(0);
   });
 });

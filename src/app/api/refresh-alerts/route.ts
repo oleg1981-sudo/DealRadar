@@ -25,7 +25,9 @@ export async function POST(req: NextRequest) {
   let sinceMinutes = 1440;
   try {
     const body = await req.json();
-    if (typeof body?.sinceMinutes === 'number' && body.sinceMinutes > 0) sinceMinutes = body.sinceMinutes;
+    if (typeof body?.sinceMinutes === 'number' && Number.isFinite(body.sinceMinutes) && body.sinceMinutes > 0) {
+      sinceMinutes = Math.min(43_200, Math.max(1, Math.floor(body.sinceMinutes)));
+    }
   } catch {
     /* empty body = default window */
   }

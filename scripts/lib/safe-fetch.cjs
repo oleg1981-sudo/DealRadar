@@ -1,0 +1,230 @@
+// Shared SSRF-safe URL validator and manual-redirect HTTP fetcher for CLI verifiers.
+// Dependency-free (Node built-ins only).
+'use strict';
+
+const net = require('node:net');
+const dns = require('node:dns');
+
+const BLOCKED_HOST_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.internal',
+  '.nip.io',
+  '.sslip.io',
+  '.xip.io',
+  '.localtest.me',
+  '.lvh.me',
+];
+
+function isSafePublicIpv4(ip) {
+  const parts = String(ip).split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false; // 100.64.0.0/10 CGNAT
+  if (a === 169 && b === 254) return false; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return false; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false; // 192.0.0.0/24 & 192.0.2.0/24
+  if (a === 192 && b === 168) return false; // 192.168.0.0/16 RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return false; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && c === 100) return false; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return false; // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return false; // multicast & reserved
+  return true;
+}
+
+function expandIpv6(ip) {
+  let addr = String(ip).toLowerCase();
+  const zoneIdx = addr.indexOf('%');
+  if (zoneIdx >= 0) addr = addr.slice(0, zoneIdx);
+
+  // Convert trailing dotted-quad (e.g. ::ffff:127.0.0.1) to two 16-bit hex groups.
+  const v4Tail = /^(.*:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(addr);
+  if (v4Tail) {
+    const octets = v4Tail[2].split('.').map(Number);
+    if (octets.some((n) => n < 0 || n > 255)) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${v4Tail[1]}${hi}:${lo}`;
+  }
+
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const groups = [...left, ...Array(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const nums = groups.map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? Number.parseInt(g, 16) : NaN));
+  return nums.some((n) => !Number.isFinite(n)) ? null : nums;
+}
+
+function isSafePublicIpv6(ip) {
+  const groups = expandIpv6(ip);
+  if (!groups) return false;
+  const allZero = groups.every((g) => g === 0);
+  if (allZero) return false; // :: unspecified
+  const isLoopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
+  if (isLoopback) return false; // ::1
+
+  // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
+  const firstFiveZero = groups.slice(0, 5).every((g) => g === 0);
+  if (firstFiveZero && (groups[5] === 0xffff || groups[5] === 0)) {
+    const a = (groups[6] >> 8) & 0xff;
+    const b = groups[6] & 0xff;
+    const c = (groups[7] >> 8) & 0xff;
+    const d = groups[7] & 0xff;
+    return isSafePublicIpv4(`${a}.${b}.${c}.${d}`);
+  }
+
+  const first = groups[0];
+  if ((first & 0xfe00) === 0xfc00) return false; // fc00::/7 unique-local
+  if ((first & 0xffc0) === 0xfe80) return false; // fe80::/10 link-local
+  if ((first & 0xff00) === 0xff00) return false; // ff00::/8 multicast
+  if (first === 0x2001 && groups[1] === 0x0db8) return false; // 2001:db8::/32 documentation
+  if (first === 0x0064 && groups[1] === 0xff9b) {
+    // 64:ff9b::/96 NAT64 well-known prefix
+    const a = (groups[6] >> 8) & 0xff;
+    const b = groups[6] & 0xff;
+    const c = (groups[7] >> 8) & 0xff;
+    const d = groups[7] & 0xff;
+    return isSafePublicIpv4(`${a}.${b}.${c}.${d}`);
+  }
+  return true;
+}
+
+function isSafePublicIp(ip) {
+  const clean = String(ip || '').trim().replace(/^\[|\]$/g, '');
+  const version = net.isIP(clean);
+  if (version === 4) return isSafePublicIpv4(clean);
+  if (version === 6) return isSafePublicIpv6(clean);
+  return false;
+}
+
+function normalizeHostname(rawHost) {
+  return String(rawHost || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+}
+
+function isSafePublicUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  if (u.username || u.password) return false;
+
+  const host = normalizeHostname(u.hostname);
+  if (!host || host === 'localhost') return false;
+  if (BLOCKED_HOST_SUFFIXES.some((s) => host.endsWith(s))) return false;
+
+  // Reject integer/octal/hex IPv4 encodings (e.g. 2130706433, 0x7f000001, 0177.0.0.1).
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return false;
+  if (/^[0-9.]+$/.test(host) && net.isIP(host) !== 4) return false;
+
+  const ipVer = net.isIP(host);
+  if (ipVer === 4) return isSafePublicIpv4(host);
+  if (ipVer === 6 || host.includes(':')) return isSafePublicIpv6(host);
+
+  return true;
+}
+
+const DNS_CACHE_TTL_MS = 5 * 60 * 1000;
+const dnsSafetyCache = new Map(); // host -> { safe: boolean, expiresAt: number }
+
+async function isResolvedHostSafe(rawUrl, lookupFn = dns.promises.lookup) {
+  if (!isSafePublicUrl(rawUrl)) return false;
+  const host = normalizeHostname(new URL(rawUrl).hostname);
+  if (net.isIP(host)) return isSafePublicIp(host);
+
+  const now = Date.now();
+  const useCache = lookupFn === dns.promises.lookup;
+  if (useCache) {
+    const hit = dnsSafetyCache.get(host);
+    if (hit && hit.expiresAt > now) return hit.safe;
+  }
+
+  let records;
+  try {
+    records = await lookupFn(host, { all: true });
+  } catch {
+    return false;
+  }
+  const list = Array.isArray(records) ? records : records ? [records] : [];
+  const safe = list.length > 0 && list.every((r) => isSafePublicIp(typeof r === 'string' ? r : r?.address));
+  if (useCache) {
+    dnsSafetyCache.set(host, { safe, expiresAt: now + DNS_CACHE_TTL_MS });
+  }
+  return safe;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Fetch a URL with per-hop URL + DNS SSRF validation and bounded manual redirects.
+ * Returns `{ res, url }` on completion or `{ res: null, url, error }` when blocked/failed.
+ */
+async function safeFetch(rawUrl, {
+  headers = {},
+  timeoutMs = 15000,
+  maxRedirects = 5,
+  fetchFn = fetch,
+  lookupFn = dns.promises.lookup,
+} = {}) {
+  let currentUrl = String(rawUrl || '');
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!isSafePublicUrl(currentUrl)) {
+      return { res: null, url: currentUrl, error: hop === 0 ? 'unsafe-url' : 'unsafe-redirect' };
+    }
+    const dnsOk = await isResolvedHostSafe(currentUrl, lookupFn);
+    if (!dnsOk) {
+      return { res: null, url: currentUrl, error: hop === 0 ? 'unsafe-dns' : 'unsafe-redirect-dns' };
+    }
+
+    let res;
+    try {
+      res = await fetchFn(currentUrl, {
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (e) {
+      return { res: null, url: currentUrl, error: `fetch:${e.message}` };
+    }
+
+    if (REDIRECT_STATUSES.has(res.status)) {
+      const loc = res.headers?.get ? res.headers.get('location') : null;
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      if (!loc) return { res: null, url: currentUrl, error: 'empty-redirect' };
+      try {
+        currentUrl = new URL(loc, currentUrl).toString();
+      } catch {
+        return { res: null, url: currentUrl, error: 'bad-redirect-url' };
+      }
+      continue;
+    }
+
+    const finalUrl = res.url || currentUrl;
+    if (!isSafePublicUrl(finalUrl)) {
+      try { await res.body?.cancel?.(); } catch { /* ignore */ }
+      return { res: null, url: finalUrl, error: 'unsafe-redirect' };
+    }
+    return { res, url: finalUrl, error: null };
+  }
+  return { res: null, url: currentUrl, error: 'too-many-redirects' };
+}
+
+module.exports = {
+  isSafePublicIp,
+  isSafePublicUrl,
+  isResolvedHostSafe,
+  safeFetch,
+};

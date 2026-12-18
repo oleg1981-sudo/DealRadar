@@ -24,7 +24,7 @@ const MULTI_BUY_BUNDLE_RE =
   /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st(?:[üu]|ue)ck))\b/i;
 
 const NEW_CUSTOMER_ONLY_RE =
-  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|welcome\s+(?:order|offer|code|discount|voucher)\b|willkommens(?:rabatt|gutschein|bonus|code|aktion)\w*)/i;
+  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|welcome\s+(?:order|offer|code|discount|voucher)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*)/i;
 
 const GENERIC_TARGET_RE =
   /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|ihre\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
@@ -36,6 +36,7 @@ const EXCLUSION_FILLER_WORDS = new Set([
   'produkt', 'produkte', 'produkten', 'artikel', 'artikeln', 'ware', 'waren',
   'modell', 'modelle', 'modellen', 'items', 'item', 'products', 'product',
   'aktion', 'rabatt', 'gutschein', 'ausgeschlossen', 'ausgenommen',
+  'zb', 'ua', 'dh', 'ca', 'bzw', 'nr', 'inkl', 'exkl', 'sowie',
 ]);
 
 const UNIT_OR_GENERIC_TOKEN_RE = /^(?:\d+(?:hz|ah|kwh|wh|mah|gb|tb|mb|mm|cm|kg|w|v)|lifepo4|3-in-1|2-in-1|202\d)$/i;
@@ -45,6 +46,7 @@ const MODEL_QUALIFIER_RE = /^(?:pro|ultra|max|plus|mini|lite|air|se|compact|spee
 function canonicalizeModelText(text) {
   return String(text || '')
     .toLowerCase()
+    .replace(/\b(\d{1,2})\.(\d{3})(?=\s*(?:wh|mah|ah)\b)/gi, '$1$2')
     .replace(/\bgen(?:eration)?[\s.-]*(\d+)\b/g, ' gen$1 ')
     .replace(/\b(\d+)(?:\.|st|nd|rd|th)\s*gen(?:eration)?\b/g, ' gen$1 ')
     .replace(/-/g, ' ');
@@ -53,6 +55,14 @@ function canonicalizeModelText(text) {
 function hasWholeToken(haystack, tok) {
   const esc = String(tok).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?:^|[^a-z0-9äöüß])${esc}(?:$|[^a-z0-9äöüß])`, 'i').test(haystack);
+}
+
+function hasWholeSpecToken(canonHaystack, spec) {
+  const m = /^(\d+)(ah|kwh|wh|gb|tb|hz)$/i.exec(String(spec));
+  if (!m) return false;
+  return new RegExp(`(?:^|[^a-z0-9äöüß])(?<!\\d[.,])${m[1]}\\s*${m[2]}(?:$|[^a-z0-9äöüß])`, 'i').test(
+    canonHaystack,
+  );
 }
 
 const TARGET_STOP_WORDS = new Set([
@@ -148,10 +158,14 @@ function evaluateExclusionClause(deal, canonDealHaystack, rawClause) {
 
   if (/^-\s+\S/.test(clause)) return true;
 
-  const capMatch = clause.match(/(?:[üu]ber|ab|over|above)\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i);
+  const capMatch = clause.match(/\b([üu]ber|ab|over|above|from)\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i);
   if (capMatch) {
-    const cap = Number(capMatch[1].replace(/,-$/, '').replace(',', '.'));
-    if (Number.isFinite(cap) && cap > 0 && deal.salePrice > cap) return true;
+    const op = capMatch[1].toLowerCase();
+    const cap = Number(capMatch[2].replace(/,-$/, '').replace(',', '.'));
+    const isInclusive = op === 'ab' || op === 'from';
+    if (Number.isFinite(cap) && cap > 0 && (isInclusive ? deal.salePrice >= cap : deal.salePrice > cap)) {
+      return true;
+    }
   }
 
   const subClauses = clause.split(/\s+(?:und|oder|sowie|and|or)\s+|[,/]/i);
@@ -168,7 +182,7 @@ function evaluateExclusionClause(deal, canonDealHaystack, rawClause) {
 
     const subTokens = canonicalizeModelText(sub)
       .split(/[^a-z0-9äöüß]+/)
-      .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t) && !EXCLUSION_FILLER_WORDS.has(t));
+      .filter((t) => (t.length >= 2 || /^\d+$/.test(t)) && !TARGET_STOP_WORDS.has(t) && !EXCLUSION_FILLER_WORDS.has(t));
     if (subTokens.length > 0 && subTokens.every((t) => hasWholeToken(canonDealHaystack, t))) {
       return true;
     }
@@ -191,6 +205,12 @@ function hasExclusionConflict(deal, canonDealHaystack, fullPromoText) {
     if (evaluateExclusionClause(deal, canonDealHaystack, m[1])) return true;
   }
 
+  const noDiscountOnRe =
+    /(?:^|[\n.;!])\s*(?:auf|f[üu]r)\s+([^\n.;!:]{2,160}?)\s+(?:gibt\s+es\s+keine[nr]?|kein(?:e[nr]?)?)\s+(?:rabatt\w*|nachlass|gutschein\w*|abzug|preisvorteil)/gi;
+  while ((m = noDiscountOnRe.exec(prepared)) !== null) {
+    if (evaluateExclusionClause(deal, canonDealHaystack, m[1])) return true;
+  }
+
   return false;
 }
 
@@ -210,14 +230,14 @@ function matchesTargetPhrase(rawPhrase, deal, canonDealHaystack, dealCompact) {
   );
   const preBrandTokens = canonicalizeModelText(rawTarget)
     .split(/[^a-z0-9äöüß]+/)
-    .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t));
+    .filter((t) => (t.length >= 2 || /^\d+$/.test(t)) && !TARGET_STOP_WORDS.has(t));
   if (preBrandTokens.length === 0) return false;
 
   const tokens = preBrandTokens.filter((t) => !brandWords.has(t));
   if (tokens.length === 0) return true;
 
   const specTokens = tokens.filter((t) => /^\d+(?:ah|kwh|wh|gb|tb|hz)$/i.test(t));
-  if (specTokens.length > 0 && !specTokens.some((s) => dealCompact.includes(s))) {
+  if (specTokens.length > 0 && !specTokens.some((s) => hasWholeSpecToken(canonDealHaystack, s))) {
     return false;
   }
   const specSet = new Set(specTokens);
@@ -227,7 +247,9 @@ function matchesTargetPhrase(rawPhrase, deal, canonDealHaystack, dealCompact) {
     return false;
   }
 
-  const matched = tokens.filter((t) => specSet.has(t) ? dealCompact.includes(t) : hasWholeToken(canonDealHaystack, t));
+  const matched = tokens.filter((t) =>
+    specSet.has(t) ? hasWholeSpecToken(canonDealHaystack, t) : hasWholeToken(canonDealHaystack, t),
+  );
   const needed = Math.max(1, Math.ceil(tokens.length * 0.6));
   return matched.length >= needed;
 }
@@ -426,7 +448,7 @@ async function patchVisibilityBatch(baseUrl, headers, ids, hidden, nowIso, fetch
   for (let i = 0; i < safeIds.length; i += 80) {
     const chunk = safeIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
     const outcomeGuard = hidden
-      ? ''
+      ? '&discount_percent=eq.0'
       : '&or=(last_verify_outcome.is.null,last_verify_outcome.in.(ok-live,no-discount))';
     const res = await fetchFn(`${baseUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(chunk)})${outcomeGuard}`, {
       method: 'PATCH',
@@ -445,6 +467,7 @@ async function fetchStaleFeedAdvertiserIds(baseUrl, headers, fetchFn = fetch, no
     const row = rows?.[0];
     const meta = row?.meta;
     if (!meta || typeof meta !== 'object') return null;
+    if (!Array.isArray(meta.advertiserIds) && !Array.isArray(meta.feeds)) return null;
     const recMs = row.recorded_at ? Date.parse(row.recorded_at) : (meta.ranAt ? Date.parse(meta.ranAt) : NaN);
     if (!Number.isFinite(recMs) || recMs < nowMs - STALE_METRICS_MAX_AGE_MS) return null;
     const ids = new Set();

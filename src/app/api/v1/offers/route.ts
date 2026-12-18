@@ -85,6 +85,15 @@ export async function GET(req: NextRequest) {
   const q = sp.get('q')?.trim() || '';
   const merchant = sp.get('merchant')?.trim() || '';
   const category = sp.get('category')?.trim() || '';
+  if (slug.length > 200 || gtin.length > 32 || q.length > 200 || merchant.length > 200) {
+    return problemJson(
+      400,
+      'invalid_parameter',
+      'Parameter Too Long',
+      'One or more query parameters exceed the 200-character limit.',
+      'Shorten slug, gtin, q, or merchant to at most 200 characters.',
+    );
+  }
   if (category && !CATEGORY_SLUGS.includes(category as CategorySlug)) {
     return problemJson(
       400,
@@ -241,14 +250,20 @@ export async function GET(req: NextRequest) {
   const bodyStr = JSON.stringify(payload);
   const etag = `W/"${crypto.createHash('sha256').update(bodyStr).digest('hex').slice(0, 16)}"`;
   const ifNoneMatch = req.headers.get('if-none-match');
-  const maxAge = Math.max(1, Math.min(300, minTransition ?? minTtl));
-  const swr = minTransition !== null ? Math.max(0, Math.min(300, minTransition - maxAge)) : Math.min(maxAge, 300);
-  const headers = {
+  const effectiveTtl = minTransition !== null ? Math.min(minTtl, minTransition) : minTtl;
+  const headers: Record<string, string> = {
     ...STANDARD_API_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     ETag: etag,
-    'Cache-Control': `public, max-age=${maxAge}, s-maxage=${maxAge}, stale-while-revalidate=${swr}`,
   };
+  if (effectiveTtl <= 0) {
+    headers['Cache-Control'] = 'private, no-store';
+    headers['CDN-Cache-Control'] = 'no-store';
+  } else {
+    const maxAge = Math.min(300, effectiveTtl);
+    const swr = minTransition !== null ? Math.max(0, Math.min(300, minTransition - maxAge)) : Math.min(maxAge, 300);
+    headers['Cache-Control'] = `public, max-age=${maxAge}, s-maxage=${maxAge}, stale-while-revalidate=${swr}`;
+  }
 
   if (ifNoneMatch === etag) {
     return new NextResponse(null, { status: 304, headers });

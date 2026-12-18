@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: db-migrate
+  group: awin-data-plane
   cancel-in-progress: false
 
 permissions:

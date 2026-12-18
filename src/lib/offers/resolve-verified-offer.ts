@@ -47,7 +47,7 @@ const MULTI_BUY_BUNDLE_RE =
 // Conditional new-customer / first-order codes cannot honestly reduce headline
 // effective prices for all visitors or unlock 0%-discount allowlist listings.
 const NEW_CUSTOMER_ONLY_RE =
-  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|welcome\s+(?:order|offer|code|discount|voucher)\b|willkommens(?:rabatt|gutschein|bonus|code|aktion)\w*)/i;
+  /\b(?:neukund(?:en|in|innen|\*innen|[a-zäöüß]*)|erstkund\w*|erstbestell\w*|(?:f[üu]r\s+|bei\s+)?(?:die|ihre[nr]?|deine[nr]?)\s+erste[nr]?\s+(?:bestellung|einkauf)\b|1\.\s*(?:bestellung|einkauf)\b|new\s+customers?\b|first[-\s]+(?:order|purchase)\b|welcome\s+(?:order|offer|code|discount|voucher)\b|willkommens[-\s]*(?:rabatt|gutschein|bonus|code|aktion)\w*)/i;
 
 const GENERIC_TARGET_RE =
   /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|ihre\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
@@ -59,6 +59,7 @@ const EXCLUSION_FILLER_WORDS = new Set([
   'produkt', 'produkte', 'produkten', 'artikel', 'artikeln', 'ware', 'waren',
   'modell', 'modelle', 'modellen', 'items', 'item', 'products', 'product',
   'aktion', 'rabatt', 'gutschein', 'ausgeschlossen', 'ausgenommen',
+  'zb', 'ua', 'dh', 'ca', 'bzw', 'nr', 'inkl', 'exkl', 'sowie',
 ]);
 
 const UNIT_OR_GENERIC_TOKEN_RE = /^(?:\d+(?:hz|ah|kwh|wh|mah|gb|tb|mb|mm|cm|kg|w|v)|lifepo4|3-in-1|2-in-1|202\d)$/i;
@@ -70,6 +71,7 @@ const MODEL_QUALIFIER_RE = /^(?:pro|ultra|max|plus|mini|lite|air|se|compact|spee
 function canonicalizeModelText(text: string): string {
   return text
     .toLowerCase()
+    .replace(/\b(\d{1,2})\.(\d{3})(?=\s*(?:wh|mah|ah)\b)/gi, '$1$2')
     .replace(/\bgen(?:eration)?[\s.-]*(\d+)\b/g, ' gen$1 ')
     .replace(/\b(\d+)(?:\.|st|nd|rd|th)\s*gen(?:eration)?\b/g, ' gen$1 ')
     .replace(/-/g, ' ');
@@ -78,6 +80,14 @@ function canonicalizeModelText(text: string): string {
 function hasWholeToken(haystack: string, tok: string): boolean {
   const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?:^|[^a-z0-9äöüß])${esc}(?:$|[^a-z0-9äöüß])`, 'i').test(haystack);
+}
+
+function hasWholeSpecToken(canonHaystack: string, spec: string): boolean {
+  const m = /^(\d+)(ah|kwh|wh|gb|tb|hz)$/i.exec(spec);
+  if (!m) return false;
+  return new RegExp(`(?:^|[^a-z0-9äöüß])(?<!\\d[.,])${m[1]}\\s*${m[2]}(?:$|[^a-z0-9äöüß])`, 'i').test(
+    canonHaystack,
+  );
 }
 
 const TARGET_STOP_WORDS = new Set([
@@ -126,10 +136,14 @@ function evaluateExclusionClause(deal: NormalizedDeal, canonDealHaystack: string
 
   if (/^-\s+\S/.test(clause)) return true;
 
-  const capMatch = clause.match(/(?:[üu]ber|ab|over|above)\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i);
+  const capMatch = clause.match(/\b([üu]ber|ab|over|above|from)\s*(\d{1,6}(?:[.,]\d{1,2})?(?:,-)?)\s*(?:€|EUR\b|Euro\b)/i);
   if (capMatch) {
-    const cap = Number(capMatch[1].replace(/,-$/, '').replace(',', '.'));
-    if (Number.isFinite(cap) && cap > 0 && deal.salePrice > cap) return true;
+    const op = capMatch[1].toLowerCase();
+    const cap = Number(capMatch[2].replace(/,-$/, '').replace(',', '.'));
+    const isInclusive = op === 'ab' || op === 'from';
+    if (Number.isFinite(cap) && cap > 0 && (isInclusive ? deal.salePrice >= cap : deal.salePrice > cap)) {
+      return true;
+    }
   }
 
   const subClauses = clause.split(/\s+(?:und|oder|sowie|and|or)\s+|[,/]/i);
@@ -146,7 +160,7 @@ function evaluateExclusionClause(deal: NormalizedDeal, canonDealHaystack: string
 
     const subTokens = canonicalizeModelText(sub)
       .split(/[^a-z0-9äöüß]+/)
-      .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t) && !EXCLUSION_FILLER_WORDS.has(t));
+      .filter((t) => (t.length >= 2 || /^\d+$/.test(t)) && !TARGET_STOP_WORDS.has(t) && !EXCLUSION_FILLER_WORDS.has(t));
     if (subTokens.length > 0 && subTokens.every((t) => hasWholeToken(canonDealHaystack, t))) {
       return true;
     }
@@ -166,6 +180,12 @@ function hasExclusionConflict(deal: NormalizedDeal, canonDealHaystack: string, f
   const postfixRe =
     /(?:^|[\n.;!])\s*([^\n.;!:]{2,160}?)\s+\b(?:sind|ist|werden|bleiben|are|is)\b[^\n.;!]{0,60}?\b(?:ausgeschlossen|ausgenommen|excluded)\b/gi;
   while ((m = postfixRe.exec(prepared)) !== null) {
+    if (evaluateExclusionClause(deal, canonDealHaystack, m[1])) return true;
+  }
+
+  const noDiscountOnRe =
+    /(?:^|[\n.;!])\s*(?:auf|f[üu]r)\s+([^\n.;!:]{2,160}?)\s+(?:gibt\s+es\s+keine[nr]?|kein(?:e[nr]?)?)\s+(?:rabatt\w*|nachlass|gutschein\w*|abzug|preisvorteil)/gi;
+  while ((m = noDiscountOnRe.exec(prepared)) !== null) {
     if (evaluateExclusionClause(deal, canonDealHaystack, m[1])) return true;
   }
 
@@ -193,14 +213,14 @@ function matchesTargetPhrase(
   );
   const preBrandTokens = canonicalizeModelText(rawTarget)
     .split(/[^a-z0-9äöüß]+/)
-    .filter((t) => t.length >= 2 && !TARGET_STOP_WORDS.has(t));
+    .filter((t) => (t.length >= 2 || /^\d+$/.test(t)) && !TARGET_STOP_WORDS.has(t));
   if (preBrandTokens.length === 0) return false;
 
   const tokens = preBrandTokens.filter((t) => !brandWords.has(t));
   if (tokens.length === 0) return true;
 
   const specTokens = tokens.filter((t) => /^\d+(?:ah|kwh|wh|gb|tb|hz)$/i.test(t));
-  if (specTokens.length > 0 && !specTokens.some((s) => dealCompact.includes(s))) {
+  if (specTokens.length > 0 && !specTokens.some((s) => hasWholeSpecToken(canonDealHaystack, s))) {
     return false;
   }
   const specSet = new Set(specTokens);
@@ -211,7 +231,9 @@ function matchesTargetPhrase(
     return false;
   }
 
-  const matched = tokens.filter((t) => (specSet.has(t) ? dealCompact.includes(t) : hasWholeToken(canonDealHaystack, t)));
+  const matched = tokens.filter((t) =>
+    specSet.has(t) ? hasWholeSpecToken(canonDealHaystack, t) : hasWholeToken(canonDealHaystack, t),
+  );
   const needed = Math.max(1, Math.ceil(tokens.length * 0.6));
   return matched.length >= needed;
 }
@@ -325,7 +347,7 @@ export function resolveVerifiedOffer(input: {
     if (p.startsAt && Number.isFinite(Date.parse(p.startsAt))) {
       const startDiffMs = Date.parse(p.startsAt) - nowMs;
       if (startDiffMs > 0) {
-        const startSec = Math.max(1, Math.floor(startDiffMs / 1000));
+        const startSec = Math.max(0, Math.floor(startDiffMs / 1000));
         if (nextTransitionSeconds === null || startSec < nextTransitionSeconds) {
           nextTransitionSeconds = startSec;
         }
@@ -336,7 +358,7 @@ export function resolveVerifiedOffer(input: {
     if (p.endsAt && Number.isFinite(Date.parse(p.endsAt))) {
       const remainingMs = Date.parse(p.endsAt) - nowMs;
       if (remainingMs <= 0) continue;
-      const diffSec = Math.max(1, Math.floor(remainingMs / 1000));
+      const diffSec = Math.max(0, Math.floor(remainingMs / 1000));
       if (diffSec < minRemainingSeconds) minRemainingSeconds = diffSec;
       if (nextTransitionSeconds === null || diffSec < nextTransitionSeconds) {
         nextTransitionSeconds = diffSec;
@@ -408,15 +430,15 @@ export function resolveVerifiedOffer(input: {
     deal.salePrice <= minObserved &&
     (deal.historicalLowPrice == null || deal.salePrice <= deal.historicalLowPrice);
 
-  const outcomeFailed =
-    deal.lastVerifyOutcome === 'fetch-error' ||
-    deal.lastVerifyOutcome === 'no-price' ||
-    deal.lastVerifyOutcome === 'out-of-stock' ||
-    deal.lastVerifyOutcome === 'gone';
+  const outcomeSucceeded =
+    deal.lastVerifyOutcome === 'ok-live' || deal.lastVerifyOutcome === 'no-discount';
   const rawVerifiedMs = deal.lastVerified ? Date.parse(deal.lastVerified) : NaN;
-  const verifiedAt = !outcomeFailed && deal.lastVerified && Number.isFinite(rawVerifiedMs) ? deal.lastVerified : null;
+  const verifiedAt =
+    outcomeSucceeded && deal.lastVerified && Number.isFinite(rawVerifiedMs)
+      ? deal.lastVerified
+      : null;
   const isLiveVerified = Boolean(
-    verifiedAt && Number.isFinite(rawVerifiedMs) && rawVerifiedMs >= nowMs - LIVE_VERIFY_FRESH_MS,
+    verifiedAt && rawVerifiedMs >= nowMs - LIVE_VERIFY_FRESH_MS && rawVerifiedMs <= nowMs + 300_000,
   );
   const checkedAt = verifiedAt || deal.lastUpdated;
   const slug = deal.slug || deal.productId;
@@ -434,7 +456,7 @@ export function resolveVerifiedOffer(input: {
     bestVoucher,
     effectivePrice,
     effectiveDiscountPercent,
-    cacheTtlSeconds: Math.max(1, Math.min(3600, minRemainingSeconds)),
+    cacheTtlSeconds: Math.max(0, Math.min(3600, minRemainingSeconds)),
     nextTransitionSeconds,
     goUrl: (channel = 'web') => `${cleanBase}/go/${encodeURIComponent(slug)}?c=${encodeURIComponent(channel)}`,
   };

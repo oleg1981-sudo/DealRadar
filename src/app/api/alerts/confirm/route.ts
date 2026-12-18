@@ -83,7 +83,18 @@ export async function POST(req: NextRequest) {
     return new NextResponse(await invalidHtml(locale), { status: 400, headers: HEADERS });
   }
 
-  await confirmPriceAlert(email, productId);
+  try {
+    const confirmed = await confirmPriceAlert(email, productId);
+    if (!confirmed) {
+      return new NextResponse(await invalidHtml(locale), { status: 404, headers: HEADERS });
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : '';
+    if (msg.includes('Limit of 50 active')) {
+      return new NextResponse(await invalidHtml(locale), { status: 429, headers: HEADERS });
+    }
+    throw e;
+  }
 
   const t = await getConfirmTranslator(locale);
   const html = unsubscribePageHtml({

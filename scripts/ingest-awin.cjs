@@ -169,7 +169,7 @@ function reportUncategorised({ failRatio = 0.5, minRows = 3 } = {}) {
     const buckets = [...e.buckets].join('/');
     console.log(`  ${String(e.count).padStart(5)}/${total}  (${Math.round(ratio * 100)}%)  ${advertiser} [fallback=${buckets}]`);
     for (const s of e.samples) console.log(`         e.g. ${s}`);
-    if (e.count >= minRows && ratio >= failRatio) {
+    if (total >= minRows && ratio >= failRatio) {
       failed = true;
       console.log(
         `::error::${advertiser}: ${e.count} of ${total} retained rows have no category rule and were defaulted to "${buckets}". ` +
@@ -892,7 +892,7 @@ async function fetchExistingPrices({ supaUrl = SUPABASE_URL, key = KEY, fetchFn 
   const out = new Map();
   const headers = (extra) => ({ apikey: key, Authorization: `Bearer ${key}`, ...extra });
   for (let from = 0; ; from += 1000) {
-    const res = await fetchFn(`${supaUrl}/rest/v1/deals?source=eq.awin&select=product_id,product_name,shop_name,category,sale_price,original_price,discount_percent,reference_price_basis,last_verified,last_verify_outcome,gallery,hidden,first_published_at&order=product_id.asc`,
+    const res = await fetchFn(`${supaUrl}/rest/v1/deals?source=eq.awin&select=product_id,product_name,shop_name,category,currency,sale_price,original_price,discount_percent,reference_price_basis,last_verified,last_verify_outcome,gallery,hidden,first_published_at&order=product_id.asc`,
       { headers: headers({ Range: `${from}-${from + 999}` }) });
     if (!res.ok) throw new Error(`read existing failed: HTTP ${res.status} ${await res.text()}`);
     const rows = await res.json();
@@ -901,6 +901,7 @@ async function fetchExistingPrices({ supaUrl = SUPABASE_URL, key = KEY, fetchFn 
         product_name: r.product_name || '',
         shop_name: r.shop_name || '',
         category: r.category || null,
+        currency: r.currency || null,
         sale_price: Number(r.sale_price),
         original_price: Number(r.original_price),
         discount_percent: Number(r.discount_percent),
@@ -1049,7 +1050,9 @@ async function main() {
       const outcomeValid = e.last_verify_outcome === 'ok-live' || e.last_verify_outcome === 'no-discount';
       const freshVerified =
         outcomeValid && Number.isFinite(verifiedMs) && verifiedMs >= (runNow.getTime() - PRICE_FREEZE_TTL_MS);
-      if (freshVerified && Number.isFinite(e.sale_price)) {
+      const sameCurrency =
+        !e.currency || !d.currency || String(e.currency).toUpperCase() === String(d.currency).toUpperCase();
+      if (freshVerified && sameCurrency && Number.isFinite(e.sale_price)) {
         d.sale_price = e.sale_price;
         d.original_price = e.original_price;
         d.discount_percent = e.discount_percent;
@@ -1086,7 +1089,7 @@ async function main() {
       }
     }
     const total = updates.length + hiddenNew.length;
-    for (const group of [updates, hiddenNew]) {
+    for (const group of [hiddenNew, updates]) {
       for (let i = 0; i < group.length; i += BATCH) {
         batch = group.slice(i, i + BATCH);
         await flush();
@@ -1121,9 +1124,13 @@ async function main() {
               body: JSON.stringify({ category: targetCat }),
             },
           );
-          if (rRes.ok) recatTotal += chunk.length;
-        } catch {
-          // non-fatal best-effort category self-heal
+          if (rRes.ok) {
+            recatTotal += chunk.length;
+          } else {
+            console.warn(`[awin] category self-heal PATCH (${targetCat}) failed: HTTP ${rRes.status}`);
+          }
+        } catch (err) {
+          console.warn(`[awin] category self-heal PATCH (${targetCat}) threw: ${err?.message || err}`);
         }
       }
     }

@@ -18,18 +18,22 @@ const STORAGE_KEYWORD_RE =
 const EXPANSION_CLAUSE_RE =
   /(?:(?:erweiterbar|ausbaubar|expandable|scalable)\b[^.\n,;()]{0,60}?\d+(?:[.,]\d+)?\s*k?wh\b|\bbis\s+zu\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:erweiterbar|ausbaubar|gesamtkapazit[äa]t|max\.?\s*kapazit[äa]t)?\b|\bup\s+to\s+\d+(?:[.,]\d+)?\s*k?wh\s*(?:expandable|max(?:imum)?\s*capacity)\b)/gi;
 
-const YIELD_CLAUSE_RE =
-  /\b(?:jahres(?:strom)?ertrag|stromertrag|energieertrag|gesamtertrag|ertrag(?:\s+pro\s+(?:jahr|tag))?|annual\s+(?:energy\s+)?yield|daily\s+yield)\b[^.\n,;()]{0,50}?\d[\d.,]*\s*k?wh\b/gi;
+const POSTFIX_YIELD_CLAUSE_RE =
+  /(?:\bca\.?\s*)?\d[\d.,]*\s*k?wh(?:\s*\/\s*(?:jahr|a|tag)|\s+pro\s+(?:jahr|tag))?\s*(?:jahres(?:strom)?ertrag|stromertrag|energieertrag|gesamtertrag|tagesertrag|annual\s+(?:energy\s+)?yield|daily\s+yield)\b/gi;
+
+const PREFIX_YIELD_CLAUSE_RE =
+  /\b(?:jahres(?:strom)?ertrag|stromertrag|energieertrag|gesamtertrag|tagesertrag|ertrag(?:\s+pro\s+(?:jahr|tag))?|annual\s+(?:energy\s+)?yield|daily\s+yield)\b(?:[:\s=-]|ca\.|approx\.|max\.|bis\s+zu|von|etwa|rund){0,6}\s*\d[\d.,]*\s*k?wh\b/gi;
 
 export function parseEnergyWh(text: string): number | null {
   const raw = String(text || '');
   if (!raw) return null;
 
-  // Strip maximum-expansion and annual-yield marketing clauses ("erweiterbar auf bis zu 12 kWh", "Jahresertrag ca. 1250 kWh")
-  // and normalize German thousand-dot Wh integers ("1.280 Wh" -> "1280 Wh").
+  // Strip maximum-expansion and annual-yield marketing clauses (both postfix "1.200 kWh Jahresertrag"
+  // and prefix "Jahresertrag ca. 1.250 kWh") before extracting battery storage capacity.
   const s = raw
     .replace(EXPANSION_CLAUSE_RE, ' ')
-    .replace(YIELD_CLAUSE_RE, ' ')
+    .replace(POSTFIX_YIELD_CLAUSE_RE, ' ')
+    .replace(PREFIX_YIELD_CLAUSE_RE, ' ')
     .replace(/(?<![\d.,])(\d{1,2})\.(\d{3})(\s*wh\b)/gi, '$1$2$3');
 
   // Prefer explicit Wh first (e.g., "1280 Wh", "2048Wh") so exact Wh capacity beats coarse kWh prose.

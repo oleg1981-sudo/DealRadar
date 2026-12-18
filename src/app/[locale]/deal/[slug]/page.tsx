@@ -63,7 +63,7 @@ const BASE_URL = siteUrl();
 // function + live query (the Aug 6/8 incident). Cached per-arg, revalidated
 // hourly, so Netlify serves the page from its CDN. React cache() then dedupes
 // the deal lookup across generateMetadata + render within one request.
-const getDealCached = unstable_cache((slug: string) => getDealBySlug(slug), ['deal-by-slug'], { revalidate: 3600 });
+const getDealCached = unstable_cache((slug: string) => getDealBySlug(slug), ['deal-by-slug'], { revalidate: 900 });
 const getDeal = cache((slug: string) => getDealCached(slug));
 const getHistory = unstable_cache(
   (productId: string, currency?: string) => queryPriceHistory(productId, 90, currency),
@@ -74,7 +74,7 @@ const getRelatedPoolCached = unstable_cache(
   async (country: CountryCode, category: CategorySlug, brand: string) =>
     enrichDealCards(await getRelatedDealPool(country, category, brand || null, 9)),
   ['deal-related-pool'],
-  { revalidate: 3600 },
+  { revalidate: 900 },
 );
 const getMerchantPromotionsCached = unstable_cache(
   (merchantId: string) => getPromotionsForMerchant(merchantId),

@@ -8,7 +8,10 @@ export const runtime = 'nodejs';
 export async function GET(req: NextRequest, { params }: { params: { slug: string } }) {
   const setup = CURATED_SETUPS.find((s) => s.slug === params.slug);
   if (!setup) {
-    return NextResponse.json({ error: 'setup_not_found' }, { status: 404 });
+    return NextResponse.json(
+      { error: 'setup_not_found' },
+      { status: 404, headers: { 'Cache-Control': 'private, no-store', 'CDN-Cache-Control': 'no-store' } },
+    );
   }
 
   const base = siteUrl();
@@ -26,12 +29,18 @@ export async function GET(req: NextRequest, { params }: { params: { slug: string
       minTransition = item.nextTransitionSeconds;
     }
   }
-  const ttl = Math.max(1, Math.min(1800, minTransition ?? minTtl));
-  const swr = minTransition !== null ? Math.max(0, Math.min(3600, minTransition - ttl)) : Math.min(ttl, 3600);
-  const headers = {
-    'Cache-Control': `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`,
+  const rawTtl = minTransition !== null ? Math.min(minTtl, minTransition) : minTtl;
+  const headers: Record<string, string> = {
     'X-Robots-Tag': 'noindex, nofollow',
   };
+  if (rawTtl <= 0) {
+    headers['Cache-Control'] = 'private, no-store';
+    headers['CDN-Cache-Control'] = 'no-store';
+  } else {
+    const ttl = Math.min(1800, rawTtl);
+    const swr = minTransition !== null ? Math.max(0, Math.min(3600, minTransition - ttl)) : Math.min(ttl, 3600);
+    headers['Cache-Control'] = `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`;
+  }
 
   if (req.nextUrl.searchParams.get('format') === 'json') {
     return NextResponse.json(

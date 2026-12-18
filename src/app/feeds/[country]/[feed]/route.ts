@@ -63,12 +63,26 @@ export async function GET(
   );
   const promoMap = new Map(promoEntries);
 
-  const items = rankedDeals
-    .map((deal) => {
-      const promos = deal.merchantId ? promoMap.get(deal.merchantId) ?? [] : [];
-      const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl: base });
-      return { deal, offer };
-    })
+  const rankedOffers = rankedDeals.map((deal) => {
+    const promos = deal.merchantId ? promoMap.get(deal.merchantId) ?? [] : [];
+    const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl: base });
+    return { deal, offer };
+  });
+
+  // Compute earliest promotion transition (including future startsAt) BEFORE filtering vouchers.xml
+  // so an empty or pre-transition voucher feed never caches across an upcoming promotion start.
+  let minTransition: number | null = null;
+  for (const { offer } of rankedOffers) {
+    if (
+      offer.nextTransitionSeconds !== null &&
+      (minTransition === null || offer.nextTransitionSeconds < minTransition)
+    ) {
+      minTransition = offer.nextTransitionSeconds;
+    }
+  }
+  const minTtl = rankedOffers.reduce((acc, i) => Math.min(acc, i.offer.cacheTtlSeconds), 1800);
+
+  const items = rankedOffers
     .filter(({ offer }) => (feed === 'vouchers.xml' ? Boolean(offer.bestVoucher) : true))
     .slice(0, 25);
 
@@ -101,24 +115,21 @@ ${xmlItems}
 </channel>
 </rss>\n`;
 
-  let minTransition: number | null = null;
-  for (const { offer } of items) {
-    if (
-      offer.nextTransitionSeconds !== null &&
-      (minTransition === null || offer.nextTransitionSeconds < minTransition)
-    ) {
-      minTransition = offer.nextTransitionSeconds;
-    }
+  const effectiveTtl = minTransition !== null ? Math.min(minTtl, minTransition) : minTtl;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/rss+xml; charset=utf-8',
+  };
+  if (effectiveTtl <= 0) {
+    headers['Cache-Control'] = 'private, no-store';
+    headers['CDN-Cache-Control'] = 'no-store';
+  } else {
+    const ttl = Math.min(1800, effectiveTtl);
+    const swr = minTransition !== null ? Math.max(0, Math.min(600, minTransition - ttl)) : Math.min(ttl, 600);
+    headers['Cache-Control'] = `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`;
   }
-  const minTtl = items.reduce((acc, i) => Math.min(acc, i.offer.cacheTtlSeconds), 1800);
-  const ttl = Math.max(1, Math.min(1800, minTransition ?? minTtl));
-  const swr = minTransition !== null ? Math.max(0, Math.min(600, minTransition - ttl)) : Math.min(ttl, 600);
 
   return new NextResponse(xml, {
     status: 200,
-    headers: {
-      'Content-Type': 'application/rss+xml; charset=utf-8',
-      'Cache-Control': `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`,
-    },
+    headers,
   });
 }

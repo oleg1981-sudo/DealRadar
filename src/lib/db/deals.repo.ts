@@ -289,14 +289,15 @@ function clampOffset(offset: number, total: number, limit: number, withTotal: bo
  * deals are excluded: we never email about a deal we wouldn't show.
  */
 export async function dealsByIds(productIds: string[]): Promise<NormalizedDeal[]> {
-  if (!supabaseConfigured() || productIds.length === 0) return [];
+  const safeIds = [...new Set(productIds.filter((id) => typeof id === 'string' && /^[a-z0-9:._-]{1,160}$/i.test(id)))];
+  if (!supabaseConfigured() || safeIds.length === 0) return [];
   const out: NormalizedDeal[] = [];
-  for (let i = 0; i < productIds.length; i += 100) {
+  for (let i = 0; i < safeIds.length; i += 100) {
     const { data, error } = await supabase()
       .from(TABLE)
       .select('*')
       .in('country', ACTIVE_COUNTRIES)
-      .in('product_id', productIds.slice(i, i + 100))
+      .in('product_id', safeIds.slice(i, i + 100))
       .eq('hidden', false);
     if (error) throw new Error(`[deals.repo] dealsByIds failed: ${error.message}`);
     out.push(...(data ?? []).map(fromRow));
@@ -606,6 +607,7 @@ export async function getAllDealSlugs(): Promise<SitemapDeal[]> {
   // too: the first deploy of this asked for 2,000 and silently shipped 1,000.
   // The function's ordering is a total order, so pages neither overlap nor skip.
   const out: SitemapDeal[] = [];
+  const seenSlugs = new Set<string>();
   for (let offset = 0; offset < SITEMAP_MAX_DEAL_URLS; offset += REST_PAGE) {
     const pageSize = Math.min(REST_PAGE, SITEMAP_MAX_DEAL_URLS - offset);
     const { data, error } = await supabase().rpc('sitemap_deals', {
@@ -619,7 +621,12 @@ export async function getAllDealSlugs(): Promise<SitemapDeal[]> {
       return out;
     }
     const rows = (data ?? []) as { slug: string; country: string; lastmod: string | null }[];
-    out.push(...rows.map((r) => ({ slug: r.slug, country: r.country, lastmod: r.lastmod ?? null })));
+    for (const r of rows) {
+      if (r.slug && !seenSlugs.has(r.slug)) {
+        seenSlugs.add(r.slug);
+        out.push({ slug: r.slug, country: r.country, lastmod: r.lastmod ?? null });
+      }
+    }
     if (rows.length < pageSize) break; // catalogue smaller than the cap
   }
   return out;

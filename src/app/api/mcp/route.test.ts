@@ -80,6 +80,7 @@ beforeEach(() => {
     source: 'awin',
     lastUpdated: '2026-12-16T00:00:00.000Z',
     lastVerified: '2026-12-17T04:00:00.000Z',
+    lastVerifyOutcome: 'ok-live',
     slug: 'renogy-lifepo4-200ah-awin-1',
     eanCode: '0712345678901',
     upcCode: null,
@@ -343,5 +344,76 @@ describe('/api/mcp Streamable HTTP JSON-RPC server', () => {
       }),
     );
     expect((await cmpRes.json()).result.structuredContent.is_verified_historical_low).toBe(true);
+
+    // 5. Cross-advertiser revocations do not collide ("Shop DE" SAVE vs "Shop AT" revoked SAVE),
+    // code-less campaigns are excluded, and merchant substring "dm" does not match "Goldmaid"
+    h.allPromos = [
+      {
+        promotionId: 'de-save',
+        advertiserId: '1001',
+        advertiserName: 'Shop DE',
+        code: 'SAVE',
+        title: '10% auf alles',
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        status: 'active',
+      },
+      {
+        promotionId: 'at-revoked-save',
+        advertiserId: '2002',
+        advertiserName: 'Shop AT',
+        code: 'SAVE',
+        title: 'Revoked SAVE in AT',
+        discountType: null,
+        discountValue: null,
+        minSpend: null,
+        status: 'revoked',
+      },
+      {
+        promotionId: 'codeless-sale',
+        advertiserId: '1001',
+        advertiserName: 'Shop DE',
+        code: null,
+        title: 'General Sale Campaign',
+        discountType: null,
+        discountValue: null,
+        minSpend: null,
+        status: 'active',
+      },
+      {
+        promotionId: 'goldmaid-1',
+        advertiserId: '3003',
+        advertiserName: 'Goldmaid DE',
+        code: 'GOLD10',
+        title: '10% Schmuck',
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: null,
+        status: 'active',
+      },
+    ];
+    const shopRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 15,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { merchant: 'Shop' } },
+      }),
+    );
+    const shopJson = (await shopRes.json()).result.structuredContent;
+    expect(shopJson.active_count).toBe(1);
+    expect(shopJson.active_promotions[0].promotionId).toBe('de-save');
+
+    h.deal = null;
+    const dmRes = await POST(
+      rpcReq({
+        jsonrpc: '2.0',
+        id: 16,
+        method: 'tools/call',
+        params: { name: 'check_voucher', arguments: { merchant: 'dm' } },
+      }),
+    );
+    expect((await dmRes.json()).result.structuredContent.active_count).toBe(0);
   });
 });

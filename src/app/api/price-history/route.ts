@@ -4,7 +4,7 @@
  * History only grows once a day, so the 30-min Redis TTL is comfortably fresh.
  */
 import { NextRequest, NextResponse } from 'next/server';
-import { queryPriceHistory } from '@/lib/db/price-history.repo';
+import * as priceHistoryRepo from '@/lib/db/price-history.repo';
 import { cacheGet, cacheKey, cacheSet, rateLimitPublicApi } from '@/lib/cache/redis';
 import { clientIp } from '@/lib/utils/request-ip';
 
@@ -25,16 +25,32 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'bad_product_id' }, { status: 400 });
   }
 
-  const key = cacheKey('price-history', { productId });
+  const rawCurrency = (req.nextUrl.searchParams.get('currency') ?? '').trim().toUpperCase();
+  if (rawCurrency && !/^[A-Z]{3}$/.test(rawCurrency)) {
+    return NextResponse.json({ error: 'bad_currency' }, { status: 400 });
+  }
+
+  let currency = rawCurrency || undefined;
+  if (!currency) {
+    try {
+      if (typeof priceHistoryRepo.resolveProductCurrency === 'function') {
+        currency = await priceHistoryRepo.resolveProductCurrency(productId);
+      }
+    } catch {
+      currency = undefined;
+    }
+  }
+
+  const key = cacheKey('price-history', { productId, currency });
   const cached = await cacheGet<unknown[]>(key);
   if (cached) {
-    return NextResponse.json({ points: cached, cached: true });
+    return NextResponse.json({ points: cached, ...(currency ? { currency } : {}), cached: true });
   }
 
   try {
-    const points = await queryPriceHistory(productId);
+    const points = await priceHistoryRepo.queryPriceHistory(productId, 90, currency);
     await cacheSet(key, points);
-    return NextResponse.json({ points, cached: false });
+    return NextResponse.json({ points, ...(currency ? { currency } : {}), cached: false });
   } catch (e) {
     console.error('[api/price-history]', e);
     return NextResponse.json({ error: 'internal' }, { status: 500 });

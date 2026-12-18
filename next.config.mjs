@@ -62,6 +62,7 @@ const DEAL_CDN_CACHE = 'public, s-maxage=900, stale-while-revalidate=60';
 const CDN_CACHE_HEADERS = [
   { key: 'Netlify-CDN-Cache-Control', value: DEAL_CDN_CACHE },
   { key: 'CDN-Cache-Control', value: DEAL_CDN_CACHE },
+  { key: 'Vary', value: 'Accept' },
 ];
 const NO_STORE_CDN_HEADERS = [
   { key: 'Netlify-CDN-Cache-Control', value: 'no-store' },

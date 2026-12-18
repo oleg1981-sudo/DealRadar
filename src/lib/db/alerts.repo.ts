@@ -75,38 +75,48 @@ export async function countActiveAlerts(email: string): Promise<number> {
   return count ?? 0;
 }
 
+const PRODUCT_ID_RE = /^[a-z0-9:._-]{1,160}$/i;
+
 export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
   if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('[alerts.repo] Supabase is required in production');
+    }
     console.warn(`[alerts.repo] Supabase not configured — alert not persisted: ${a.email} → ${a.productId}`);
     return;
   }
+  const cleanPid = typeof a.productId === 'string' ? a.productId.trim() : '';
+  if (!PRODUCT_ID_RE.test(cleanPid)) {
+    throw new Error('invalid_product');
+  }
   const normalizedEmail = a.email.toLowerCase().trim();
-  const [canonicalDeals, existingRes] = await Promise.all([
-    dealsByIds([a.productId]),
-    supabase()
-      .from(TABLE)
-      .select('confirmed, confirmed_at')
-      .eq('email', normalizedEmail)
-      .eq('product_id', a.productId),
-  ]);
+  const canonicalDeals = await dealsByIds([cleanPid]);
+  const canonicalDeal = canonicalDeals.find((d) => d.productId === cleanPid) ?? null;
+  if (!canonicalDeal) {
+    throw new Error('invalid_product');
+  }
+
+  const existingRes = await supabase()
+    .from(TABLE)
+    .select('id, confirmed, confirmed_at, notified')
+    .eq('email', normalizedEmail)
+    .eq('product_id', canonicalDeal.productId);
 
   if (existingRes?.error) {
     throw new Error(`[alerts.repo] existing lookup failed: ${existingRes.error.message}`);
   }
 
-  const canonicalDeal = canonicalDeals[0] ?? null;
-  if (!canonicalDeal) {
-    throw new Error('invalid_product');
-  }
+  const existingRow = (existingRes?.data ?? [])[0] as
+    | { id?: unknown; confirmed?: boolean; confirmed_at?: string | null; notified?: boolean }
+    | undefined;
+  const activeConfirmed = existingRow?.confirmed === true && existingRow?.notified !== true;
 
-  const existingRow = (existingRes?.data ?? [])[0] as { confirmed?: boolean; confirmed_at?: string | null } | undefined;
-  const alreadyConfirmed = existingRow?.confirmed === true;
-
-  // Never allow an unauthenticated re-submit to overwrite a confirmed subscriber's target_price or reset notified.
-  if (alreadyConfirmed) {
+  // Never allow an unauthenticated re-submit to overwrite an active confirmed subscriber's target_price.
+  if (activeConfirmed) {
     return;
   }
 
+  const nowIso = new Date().toISOString();
   const resolvedProductName = canonicalDeal.productName.slice(0, 300);
   const resolvedCurrency = canonicalDeal.currency || 'EUR';
   const resolvedTargetPrice =
@@ -114,22 +124,37 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
       ? Math.min(a.targetPrice, canonicalDeal.salePrice)
       : canonicalDeal.salePrice;
 
-  const { error } = await supabase().from(TABLE).upsert(
-    {
-      email: normalizedEmail,
-      product_id: canonicalDeal.productId,
-      product_name: resolvedProductName,
-      target_price: resolvedTargetPrice,
-      currency: resolvedCurrency,
-      locale: a.locale ?? null,
-      notified: false,
-      notified_at: null,
-      confirmed: false,
-      confirmed_at: null,
-    },
-    { onConflict: 'email,product_id' },
-  );
-  if (error) throw new Error(`[alerts.repo] upsert failed: ${error.message}`);
+  const rowPayload = {
+    email: normalizedEmail,
+    product_id: canonicalDeal.productId,
+    product_name: resolvedProductName,
+    target_price: resolvedTargetPrice,
+    currency: resolvedCurrency,
+    locale: a.locale ?? null,
+    notified: false,
+    notified_at: null,
+    confirmed: false,
+    confirmed_at: null,
+    created_at: nowIso,
+  };
+
+  if (existingRow) {
+    // Either renewing an unconfirmed pending row (refreshes created_at against 14d purge without racing a concurrent confirm)
+    // or re-arming a previously notified row via fresh Double-Opt-In (.eq('notified', true) protects active rows).
+    let upd = supabase()
+      .from(TABLE)
+      .update(rowPayload)
+      .eq('email', normalizedEmail)
+      .eq('product_id', canonicalDeal.productId);
+    upd = existingRow.confirmed === true ? upd.eq('notified', true) : upd.eq('confirmed', false);
+    const { error } = await upd;
+    if (error) throw new Error(`[alerts.repo] update failed: ${error.message}`);
+  } else {
+    const { error } = await supabase()
+      .from(TABLE)
+      .upsert(rowPayload, { onConflict: 'email,product_id', ignoreDuplicates: true });
+    if (error) throw new Error(`[alerts.repo] upsert failed: ${error.message}`);
+  }
 
   const locale = a.locale || 'de';
   const token = generateConfirmToken(normalizedEmail, canonicalDeal.productId);
@@ -158,13 +183,24 @@ export async function createPriceAlert(a: PriceAlertInput): Promise<void> {
 }
 
 export async function confirmPriceAlert(email: string, productId: string): Promise<boolean> {
-  if (!supabaseConfigured()) return true;
-  const { error } = await supabase()
+  if (!supabaseConfigured()) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('[alerts.repo] Supabase is required in production');
+    }
+    return true;
+  }
+  const cleanPid = typeof productId === 'string' ? productId.trim() : '';
+  if (!PRODUCT_ID_RE.test(cleanPid)) return false;
+  const q = supabase()
     .from(TABLE)
     .update({ confirmed: true, confirmed_at: new Date().toISOString() })
     .eq('email', email.toLowerCase().trim())
-    .eq('product_id', productId);
-  if (error) throw new Error(`[alerts.repo] confirm failed: ${error.message}`);
+    .eq('product_id', cleanPid);
+  const res = typeof (q as { select?: unknown }).select === 'function' ? await q.select('id') : await q;
+  if (res.error) throw new Error(`[alerts.repo] confirm failed: ${res.error.message}`);
+  if (Array.isArray((res as { data?: unknown[] }).data)) {
+    return ((res as { data: unknown[] }).data.length ?? 0) > 0;
+  }
   return true;
 }
 
@@ -195,16 +231,33 @@ export async function notifyPriceDrops(deals: NormalizedDeal[]): Promise<number>
   // Chunk the id set: notifyPendingAlerts can pass up to 1000 ids, and a single
   // `.in()` with all of them is a multi-KB GET URL that risks a 414 at the edge.
   const ids = [...byId.keys()];
-  const data: { id: unknown; email: unknown; target_price: unknown; product_id: unknown; locale: unknown }[] = [];
+  const SUB_PAGE = 900;
+  const data: {
+    id: unknown;
+    email: unknown;
+    target_price: unknown;
+    currency?: unknown;
+    product_id: unknown;
+    locale: unknown;
+  }[] = [];
   for (let i = 0; i < ids.length; i += IN_CHUNK) {
-    const { data: rows, error } = await supabase()
-      .from(TABLE)
-      .select('id, email, target_price, product_id, locale')
-      .in('product_id', ids.slice(i, i + IN_CHUNK))
-      .eq('confirmed', true)
-      .eq('notified', false);
-    if (error) throw new Error(`[alerts.repo] query failed: ${error.message}`);
-    if (rows) data.push(...rows);
+    const idSlice = ids.slice(i, i + IN_CHUNK);
+    for (let offset = 0; ; offset += SUB_PAGE) {
+      let q = supabase()
+        .from(TABLE)
+        .select('id, email, target_price, currency, product_id, locale')
+        .in('product_id', idSlice)
+        .eq('confirmed', true)
+        .eq('notified', false)
+        .order('id', { ascending: true });
+      const hasRange = typeof (q as { range?: unknown }).range === 'function';
+      if (hasRange) q = q.range(offset, offset + SUB_PAGE - 1);
+      const { data: rows, error } = await q;
+      if (error) throw new Error(`[alerts.repo] query failed: ${error.message}`);
+      const page = rows ?? [];
+      data.push(...page);
+      if (!hasRange || page.length < SUB_PAGE) break;
+    }
   }
 
   const appUrl = siteUrl();
@@ -213,7 +266,30 @@ export async function notifyPriceDrops(deals: NormalizedDeal[]): Promise<number>
     const deal = byId.get(row.product_id as string);
     const targetPrice = Number(row.target_price);
     const recipientEmail = typeof row.email === 'string' ? row.email.trim() : '';
-    if (!deal || !recipientEmail || !Number.isFinite(targetPrice) || deal.salePrice >= targetPrice) continue;
+    if (!deal || !recipientEmail || !Number.isFinite(targetPrice)) continue;
+    // Strict currency match prevents mixed-currency feeds (e.g. USD 90 vs EUR 100) from firing false alerts.
+    if (row.currency && String(row.currency).trim().toUpperCase() !== String(deal.currency || 'EUR').trim().toUpperCase()) {
+      continue;
+    }
+    if (deal.salePrice >= targetPrice) continue;
+
+    // Claim row atomically BEFORE dispatching email so concurrent cron workers cannot double-send.
+    const claimQ = supabase()
+      .from(TABLE)
+      .update({ notified: true, notified_at: new Date().toISOString() })
+      .eq('id', row.id)
+      .eq('confirmed', true)
+      .eq('notified', false);
+    const claimRes =
+      typeof (claimQ as { select?: unknown }).select === 'function' ? await claimQ.select('id') : await claimQ;
+    if (claimRes.error) {
+      console.error(`[alerts.repo] failed to claim alert ${String(row.id)}: ${claimRes.error.message}`);
+      continue;
+    }
+    if (Array.isArray((claimRes as { data?: unknown[] }).data) && (claimRes as { data: unknown[] }).data.length === 0) {
+      continue;
+    }
+
     const locale = (row.locale as string) || 'en';
     const token = generateUnsubscribeToken(recipientEmail, deal.productId);
     const unsubUrl = `${appUrl}/api/alerts/unsubscribe?email=${encodeURIComponent(recipientEmail)}&productId=${encodeURIComponent(deal.productId)}&token=${token}&locale=${encodeURIComponent(locale)}`;
@@ -234,22 +310,20 @@ export async function notifyPriceDrops(deals: NormalizedDeal[]): Promise<number>
     const ok = await sendEmail({
       to: recipientEmail,
       subject: t('dropSubject', { productName: deal.productName }),
-      html: priceDropEmail(deal, Number(row.target_price), unsubUrl, ctaUrl, locale, t),
+      html: priceDropEmail(deal, targetPrice, unsubUrl, ctaUrl, locale, t),
       headers: unsubUrl
         ? { 'List-Unsubscribe': `<${unsubUrl}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }
         : undefined,
     });
     if (ok) {
-      const { error: ackErr } = await supabase()
-        .from(TABLE)
-        .update({ notified: true, notified_at: new Date().toISOString() })
-        .eq('id', row.id)
-        .eq('notified', false);
-      if (ackErr) {
-        console.error(`[alerts.repo] failed to mark alert ${String(row.id)} notified: ${ackErr.message}`);
-        continue;
-      }
       sent++;
+    } else {
+      // Release claim on transient provider failure so the next run can retry.
+      try {
+        await supabase().from(TABLE).update({ notified: false, notified_at: null }).eq('id', row.id);
+      } catch {
+        /* best-effort rollback */
+      }
     }
   }
   return sent;

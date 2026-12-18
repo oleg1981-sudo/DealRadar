@@ -57,7 +57,7 @@ const DE_ONLY_STATIC_PATHS = [
 ];
 
 /** The static child: genuinely translated pages with hreflang + DE-only canonical DACH pages. */
-export function staticSitemap(): string {
+export function staticSitemap(activeSetupSlugs?: ReadonlySet<string>): string {
   const base = siteUrl();
   const translatedPaths = [
     '',
@@ -66,9 +66,15 @@ export function staticSitemap(): string {
     '/terms',
     ...CATEGORY_SLUGS.map((c) => `/category/${c}`),
   ];
+  const deStaticPaths = activeSetupSlugs
+    ? DE_ONLY_STATIC_PATHS.filter((p) => {
+        if (!p.startsWith('/setups/')) return true;
+        return activeSetupSlugs.has(p.slice('/setups/'.length));
+      })
+    : DE_ONLY_STATIC_PATHS;
   const entries = [
     ...translatedPaths.map((p) => urlEntry(base, p)),
-    ...DE_ONLY_STATIC_PATHS.map((p) => `<url><loc>${xmlEscape(`${base}/de${p}`)}</loc></url>`),
+    ...deStaticPaths.map((p) => `<url><loc>${xmlEscape(`${base}/de${p}`)}</loc></url>`),
   ];
   return URLSET_OPEN + entries.join('\n') + '\n</urlset>\n';
 }

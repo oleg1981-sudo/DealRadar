@@ -27,11 +27,19 @@ export async function GET(req: Request, { params }: { params: { locale: string; 
   // Route handlers bypass the locale layout's notFound() AND the middleware
   // matcher (dotted paths) — validate here or /en.%0A…/md reflects attacker
   // text into the pinned-label surface [review wf_0a8eb867].
+  const NOT_FOUND_HEADERS = {
+    'Content-Type': 'text/plain; charset=utf-8',
+    Vary: 'Accept',
+    'Cache-Control': 'private, no-store',
+    'CDN-Cache-Control': 'no-store',
+    'Netlify-CDN-Cache-Control': 'no-store',
+    'X-Robots-Tag': 'noindex, nofollow',
+  };
   if (!(routing.locales as readonly string[]).includes(params.locale)) {
-    return new Response('not found', { status: 404 });
+    return new Response('not found', { status: 404, headers: NOT_FOUND_HEADERS });
   }
   const deal = await getDealBySlug(params.slug);
-  if (!deal) return new Response('not found', { status: 404 });
+  if (!deal) return new Response('not found', { status: 404, headers: NOT_FOUND_HEADERS });
 
   const base = siteUrl();
   const canonicalUrl = dealCanonicalUrl(base, params.slug, deal.country);
@@ -83,9 +91,10 @@ export async function GET(req: Request, { params }: { params: { locale: string; 
 
   const isNegotiatedRewrite = req.headers.get('x-dr-md-negotiated') === '1';
   const transition = offer.nextTransitionSeconds;
-  const ttl = Math.max(1, Math.min(3600, transition ?? offer.cacheTtlSeconds));
-  const swr = transition !== null ? Math.max(0, Math.min(300, transition - ttl)) : Math.min(ttl, 300);
-  const noStore = deal.hidden || isNegotiatedRewrite;
+  const rawTtl = transition ?? offer.cacheTtlSeconds;
+  const noStore = deal.hidden || isNegotiatedRewrite || rawTtl <= 0;
+  const ttl = noStore ? 0 : Math.min(3600, rawTtl);
+  const swr = noStore ? 0 : (transition !== null ? Math.max(0, Math.min(300, transition - ttl)) : Math.min(ttl, 300));
   const cachePolicy = noStore
     ? 'private, no-store'
     : `public, max-age=${ttl}, s-maxage=${ttl}, stale-while-revalidate=${swr}`;

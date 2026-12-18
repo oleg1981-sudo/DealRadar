@@ -2,8 +2,9 @@
 // autonomous-affiliate pipeline). Runs daily from GitHub Actions:
 //
 //   1. Pulls every programme across all relationship states from the AWIN
-//      Publisher API (GET /publishers/<id>/programmes — the API is READ-ONLY
-//      for relationships; joining stays a human click by design).
+//      Publisher API (GET /publishers/<id>/programmes; scheduled discovery is
+//      read-only, while explicit operator-approved pending invitations can be
+//      accepted via --accept-invitations --approved-ids=...).
 //   2. Mirrors them into public.affiliate_programmes, recording relationship
 //      TRANSITIONS (invitation appeared, application approved/rejected, ...).
 //   3. Scores not-joined programmes against the deterministic join policy
@@ -168,7 +169,14 @@ function normalizeInvitation(a) {
 }
 
 function evaluateInvitation(inv, details = null) {
-  const hasDetails = Boolean(details && typeof details === 'object');
+  const rawRanges = Array.isArray(details?.commissionRange) ? details.commissionRange : [];
+  const pctRanges = rawRanges.filter((r) => String(r?.type || '').toLowerCase() === 'percentage');
+  const pctValues = pctRanges
+    .flatMap((r) => [Number(r?.max), Number(r?.min)])
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const verifiedRatePct = pctValues.length > 0 ? Math.max(...pctValues) : null;
+  const hasDetails = Boolean(details && typeof details === 'object' && verifiedRatePct !== null);
+
   const desc = `${inv.description || ''} ${details?.programmeInfo?.description || ''}`.trim();
   const resolvedCountry =
     inv.country ||
@@ -180,13 +188,9 @@ function evaluateInvitation(inv, details = null) {
     (details?.programmeInfo?.currencyCode
       ? String(details.programmeInfo.currencyCode).trim().toUpperCase()
       : null);
-  const commissionRange = details?.commissionRange || inv.raw?.commissionRange || [];
-  const ratePctRaw = Number(
-    commissionRange?.[0]?.max ??
-    commissionRange?.[0]?.min ??
-    details?.kpi?.commissionMaxPct ??
-    0,
-  );
+
+  const aovRaw = details?.kpi?.averageOrderValue;
+  const apprRaw = details?.kpi?.approvalPercentage;
   const candidate = {
     programme_id: inv.id,
     name: inv.name,
@@ -194,10 +198,10 @@ function evaluateInvitation(inv, details = null) {
     country_code: resolvedCountry,
     currency_code: resolvedCurrency,
     display_url: inv.displayUrl,
-    commission_max_pct: Number.isFinite(ratePctRaw) && ratePctRaw > 0 ? ratePctRaw : undefined,
-    est_aov: Number(details?.kpi?.averageOrderValue || 0) || undefined,
-    approval_rate: Number(details?.kpi?.approvalPercentage || 0) || undefined,
-    raw: { commissionRange },
+    commission_max_pct: verifiedRatePct ?? undefined,
+    est_aov: aovRaw != null && aovRaw !== '' && Number(aovRaw) > 0 ? Number(aovRaw) : undefined,
+    approval_rate: apprRaw != null && apprRaw !== '' && Number(apprRaw) > 0 ? Number(apprRaw) : undefined,
+    raw: { commissionRange: pctRanges },
   };
   const blocked = isBlockedProgramme(candidate);
   const { score, verdict } = policy(candidate);
@@ -206,9 +210,10 @@ function evaluateInvitation(inv, details = null) {
     hasDetails &&
       !blocked &&
       resolvedCountry &&
-      resolvedCurrency &&
-      econ.ratePct !== null &&
-      econ.ratePct >= 1 &&
+      SCORE.country[resolvedCountry] !== undefined &&
+      resolvedCurrency === 'EUR' &&
+      verifiedRatePct !== null &&
+      verifiedRatePct >= 1 &&
       (verdict === 'apply' || verdict === 'consider'),
   );
   return {
@@ -220,7 +225,7 @@ function evaluateInvitation(inv, details = null) {
     blocked,
     score,
     verdict,
-    ratePct: econ.ratePct,
+    ratePct: verifiedRatePct,
     expectedNetEur: econ.expectedNetEur,
     economicOk,
     termsSummary: details?.programmeInfo?.termsAndConditions ? String(details.programmeInfo.termsAndConditions).slice(0, 240) : null,
@@ -355,6 +360,9 @@ async function acceptInvitations({ token = TOKEN, approvedIds = parseAcceptIds(p
         httpStatus: detailsRes.status,
       });
       console.warn(`[awin-sync] REJECT #${id} (${inv.name}): programmedetails unavailable (HTTP ${detailsRes.status})`);
+      if (IS_MAIN && (!detailsRes.status || detailsRes.status >= 500 || detailsRes.status === 401 || detailsRes.status === 403)) {
+        process.exitCode = 1;
+      }
       continue;
     }
     const evaluated = evaluateInvitation(inv, detailsRes.data);
@@ -659,12 +667,9 @@ async function runMain(argv = process.argv) {
         });
       }
     } catch (e) {
-      // One state failing (e.g. vocab drift on "notjoined") must not kill the sync unless auth failed.
       const msg = redactSecrets(e.message);
-      console.error(`[awin-sync] WARN ${msg}`);
-      if (/HTTP\s+(?:401|403)\b/.test(msg)) {
-        process.exitCode = 1;
-      }
+      console.error(`[awin-sync] ERROR ${msg}`);
+      process.exitCode = 1;
     }
   }
   if (fetched.length === 0) { console.error('[awin-sync] nothing fetched — aborting'); process.exit(1); }
@@ -739,29 +744,14 @@ async function runMain(argv = process.argv) {
   if (events.length > 0 || newRecommendations.length > 0) {
     let invitePendingLines = [];
     try {
-      const invRes = await fetch(
-        `${API}/public/v1/publishers/${PUBLISHER_ID}/advertisers?partnershipStatus=INVITE_PENDING&limit=50`,
-        { headers: { Authorization: `Bearer ${TOKEN}`, Accept: 'application/json' } },
-      );
-      if (invRes.ok) {
-        const invJson = await invRes.json();
-        const invList = Array.isArray(invJson?.results)
-          ? invJson.results
-          : Array.isArray(invJson?.advertisers)
-            ? invJson.advertisers
-            : Array.isArray(invJson)
-              ? invJson
-              : [];
-        invitePendingLines = invList
-          .map((a) => ({
-            id: Number(a.id ?? a.advertiserId ?? 0),
-            name: String(a.name ?? a.advertiserName ?? ''),
-            country: String(a.primaryRegion?.countryCode ?? 'DE'),
-          }))
-          .filter((a) => a.id && !isBlockedProgramme({ programme_id: a.id, name: a.name }))
-          .slice(0, 15)
-          .map((a) => `- **${a.name}** (#${a.id}, ${a.country}) — review in [AWIN Invitations](https://ui.awin.com/awin/affiliate/${PUBLISHER_ID}/navigation/merchants)`);
-      }
+      const invList = await fetchPendingInvitations(TOKEN);
+      invitePendingLines = invList
+        .filter((a) => a.id && !isBlockedProgramme({ programme_id: a.id, name: a.name, description: a.description }))
+        .slice(0, 15)
+        .map(
+          (a) =>
+            `- **${a.name}** (#${a.id}, ${a.country || 'UNKNOWN'}) — review in [AWIN Invitations](https://ui.awin.com/awin/affiliate/${PUBLISHER_ID}/navigation/merchants)`,
+        );
     } catch {
       // Optional v1 endpoint — ignore failures gracefully.
     }

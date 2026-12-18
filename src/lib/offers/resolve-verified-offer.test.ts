@@ -27,6 +27,7 @@ function baseDeal(over: Partial<NormalizedDeal> = {}): NormalizedDeal {
     source: 'awin',
     lastUpdated: '2026-12-16T10:00:00.000Z',
     lastVerified: '2026-12-17T05:00:00.000Z',
+    lastVerifyOutcome: 'ok-live',
     slug: 'shark-hydrovac-wd210eu-awin-1',
     eanCode: null,
     upcCode: null,

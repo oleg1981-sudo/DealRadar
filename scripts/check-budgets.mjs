@@ -4,7 +4,7 @@
  * (NFR-COST-1/2/3, task T-INF-9):
  *
  *   1. DB row count        > 5,000,000 rows/table (provisional default, A-09)  MEASURABLE
- *   2. AWIN feed egress    > 350 MB / run                                     MEASURABLE
+ *   2. AWIN feed egress    > 600 MB / run                                     MEASURABLE
  *   3. GH Actions minutes  > 2,000 / mo                                       STUB — unmeasured
  *   4. Vertex/LLM tokens   > 20,000,000 / mo                                  STUB — unmeasured
  *

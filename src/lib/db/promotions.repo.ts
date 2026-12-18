@@ -43,7 +43,7 @@ function fromPromoRow(r: Record<string, unknown>): MerchantPromotion {
   };
 }
 
-const REST_PAGE = 1000;
+const REST_PAGE = 900;
 
 async function backfillAdvertiserNames(promos: MerchantPromotion[]): Promise<MerchantPromotion[]> {
   if (promos.length === 0) return promos;
@@ -62,10 +62,13 @@ async function backfillAdvertiserNames(promos: MerchantPromotion[]): Promise<Mer
   ];
   if (missingIds.length > 0 && supabaseConfigured()) {
     try {
-      const { data } = await supabase()
+      const { data, error } = await supabase()
         .from('affiliate_programmes')
         .select('programme_id, name')
         .in('programme_id', missingIds);
+      if (error) {
+        console.warn('[promotions.repo] affiliate_programmes backfill warning:', error.message);
+      }
       for (const row of (data ?? []) as { programme_id?: unknown; name?: unknown }[]) {
         const pid = row.programme_id != null ? String(row.programme_id).trim() : '';
         const name = typeof row.name === 'string' ? row.name.trim() : '';
@@ -82,35 +85,43 @@ async function backfillAdvertiserNames(promos: MerchantPromotion[]): Promise<Mer
   );
 }
 
+async function fetchPagedMerchantStatus(idStr: string, status: 'active' | 'revoked'): Promise<Record<string, unknown>[] | null> {
+  const out: Record<string, unknown>[] = [];
+  for (let offset = 0; offset < 4500; offset += REST_PAGE) {
+    let q = supabase()
+      .from('merchant_promotions')
+      .select('*')
+      .eq('advertiser_id', idStr)
+      .eq('status', status)
+      .order('updated_at', { ascending: false })
+      .order('promotion_id', { ascending: true });
+    const hasRange = typeof (q as { range?: unknown }).range === 'function';
+    q = hasRange ? q.range(offset, offset + REST_PAGE - 1) : q.limit(REST_PAGE);
+    const { data, error } = await q;
+    if (error) {
+      console.warn(`[promotions.repo] merchant ${status} query failed:`, error.message);
+      return null;
+    }
+    const page = (data ?? []) as Record<string, unknown>[];
+    out.push(...page);
+    if (!hasRange || page.length < REST_PAGE) break;
+  }
+  return out;
+}
+
 export async function getPromotionsForMerchant(advertiserId: string | null | undefined): Promise<MerchantPromotion[]> {
   if (!advertiserId || !supabaseConfigured()) return [];
   try {
     const idStr = String(advertiserId);
-    const [activeRes, revokedRes] = await Promise.all([
-      supabase()
-        .from('merchant_promotions')
-        .select('*')
-        .eq('advertiser_id', idStr)
-        .eq('status', 'active')
-        .order('updated_at', { ascending: false })
-        .limit(100),
-      supabase()
-        .from('merchant_promotions')
-        .select('*')
-        .eq('advertiser_id', idStr)
-        .eq('status', 'revoked')
-        .order('updated_at', { ascending: false })
-        .limit(200),
+    const [activeRows, revokedRows] = await Promise.all([
+      fetchPagedMerchantStatus(idStr, 'active'),
+      fetchPagedMerchantStatus(idStr, 'revoked'),
     ]);
-    if (activeRes.error) {
-      console.warn('[promotions.repo] merchant active query warning:', activeRes.error.message);
+    // Fail closed if either active or revoked read failed so a revoked code can never surface as eligible.
+    if (activeRows === null || revokedRows === null) {
+      return [];
     }
-    if (revokedRes.error) {
-      console.warn('[promotions.repo] merchant revoked query warning:', revokedRes.error.message);
-    }
-    const merged = [...(activeRes.data ?? []), ...(revokedRes.data ?? [])].map((r) =>
-      fromPromoRow(r as Record<string, unknown>),
-    );
+    const merged = [...activeRows, ...revokedRows].map((r) => fromPromoRow(r));
     return backfillAdvertiserNames(merged);
   } catch (err) {
     console.warn('[promotions.repo] merchant query failed:', err instanceof Error ? err.message : String(err));
@@ -122,7 +133,7 @@ export async function getAllActiveAndRevokedPromotions(): Promise<MerchantPromot
   if (!supabaseConfigured()) return [];
   try {
     const all: MerchantPromotion[] = [];
-    for (let offset = 0; offset < 5000; offset += REST_PAGE) {
+    for (let offset = 0; offset < 9000; offset += REST_PAGE) {
       const { data, error } = await supabase()
         .from('merchant_promotions')
         .select('*')
@@ -131,8 +142,8 @@ export async function getAllActiveAndRevokedPromotions(): Promise<MerchantPromot
         .order('promotion_id', { ascending: true })
         .range(offset, offset + REST_PAGE - 1);
       if (error) {
-        console.warn('[promotions.repo] list query warning:', error.message);
-        break;
+        console.warn('[promotions.repo] list query failed (failing closed):', error.message);
+        return [];
       }
       const rows = (data ?? []).map((r) => fromPromoRow(r as Record<string, unknown>));
       all.push(...rows);

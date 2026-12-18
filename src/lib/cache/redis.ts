@@ -68,10 +68,12 @@ export async function cacheSet(key: string, value: unknown, ttlSeconds = CACHE_T
  *                             primary throttle.
  *   deals     120 req / 1m  — the main read/browse path (listing, filters,
  *                             pagination), so it gets the highest ceiling.
- *   publicApi  60 req / 1m  — public agent/developer endpoints (/api/v1/offers,
- *                             /api/mcp), matching advertised RateLimit-Limit: 60.
+ *   publicApi     60 req / 1m — public agent/developer endpoints (/api/v1/offers,
+ *                               /api/mcp), matching advertised RateLimit-Limit: 60.
+ *   outboundClick 120 req / 1m — dedicated outbound /go/[slug] redirect bucket so
+ *                               API traffic never starves human buyer clicks.
  */
-type LimiterName = 'alerts' | 'refresh' | 'postbacks' | 'search' | 'deals' | 'publicApi';
+type LimiterName = 'alerts' | 'refresh' | 'postbacks' | 'search' | 'deals' | 'publicApi' | 'outboundClick';
 type SlidingWindowDuration = Parameters<typeof Ratelimit.slidingWindow>[1];
 
 const RATE_LIMIT_BUDGETS: Record<LimiterName, [tokens: number, window: SlidingWindowDuration]> = {
@@ -81,6 +83,7 @@ const RATE_LIMIT_BUDGETS: Record<LimiterName, [tokens: number, window: SlidingWi
   search: [30, '1 m'],
   deals: [120, '1 m'],
   publicApi: [60, '1 m'],
+  outboundClick: [120, '1 m'],
 };
 
 const limiters = new Map<LimiterName, Ratelimit | null>();
@@ -142,6 +145,10 @@ export async function rateLimitDeals(identifier: string): Promise<{ success: boo
 
 export async function rateLimitPublicApi(identifier: string): Promise<{ success: boolean }> {
   return checkRateLimit('publicApi', identifier);
+}
+
+export async function rateLimitOutboundClick(identifier: string): Promise<{ success: boolean }> {
+  return checkRateLimit('outboundClick', identifier);
 }
 
 /**

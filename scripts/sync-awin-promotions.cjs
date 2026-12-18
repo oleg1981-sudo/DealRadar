@@ -46,7 +46,7 @@ function parseRevokeArgs(argv) {
   return revoked;
 }
 
-const AMT_TOKEN = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,5}(?:[.,]\\d{1,2})?)(?:,-)?';
+const AMT_TOKEN = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{1,2})?|\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d{1,5}(?:[.,]\\d{1,2})?)(?:,-)?';
 const CUR_TOKEN = '(?:€|EUR\\b|Euro\\b)';
 const SPEND_NOUN = '(?:Mindestbestellwert|Mindesteinkaufswert|Mindestumsatz|Bestellwert|Warenkorb(?:wert)?|Warenwert|Einkaufswert|MBW)';
 
@@ -86,15 +86,20 @@ function inferDiscount(...parts) {
   // Strip ambiguous numeric ranges ("10-15 € sparen", "5-10%") first so "-15 €" never masquerades as a fixed coupon.
   const withoutRanges = raw.replace(new RegExp(`\\b\\d+(?:[.,]\\d+)?\\s*[-–—]\\s*\\d+(?:[.,]\\d+)?\\s*(?:${CUR_TOKEN}|%)`, 'gi'), ' ');
 
-  // Special-case German "19% MwSt. geschenkt" promotions (true net reduction = 1 - 1/1.19 = 15.97%).
-  if (/\b19\s*%\s*mwst\.?(?:-anteil)?\s*(?:geschenkt|sparen|rabatt|erlassen)\b/i.test(withoutRanges)) {
+  // Special-case German "19% MwSt. / Mehrwertsteuer geschenkt" promotions (true net reduction = 1 - 1/1.19 = 15.97%).
+  if (
+    /\b19\s*%\s*(?:mwst\.?|mehrwertsteuer)(?:-anteil)?\s*(?:geschenkt|sparen|rabatt|erlassen)\b|\b(?:schenken|erlassen|sparen)\b[^.\n]{0,40}?\b19\s*%\s*(?:mwst\.?|mehrwertsteuer)\b/i.test(
+      withoutRanges,
+    )
+  ) {
     return { type: 'percentage', value: 15.97 };
   }
 
   // Strip hero-banner "bis (zu) -?50%" ceilings, comparison/sale prices ("Jetzt nur 1.299 € statt 1.499 €"), and min-spend thresholds first.
   const cleaned = withoutRanges
     .replace(new RegExp(`\\b(?:bis(?:\\s+zu)?|up\\s+to)\\s*-?\\s*${AMT_TOKEN}\\s*(?:${CUR_TOKEN}|%)`, 'gi'), ' ')
-    .replace(new RegExp(`\\b(?:jetzt\\s+nur|f(?:[üu]|ue)r\\s+nur|nur|for\\s+only|statt|uvp|was)\\s*${AMT_TOKEN}\\s*${CUR_TOKEN}?`, 'gi'), ' ')
+    .replace(new RegExp(`\\b(?:jetzt\\s+nur|f(?:[üu]|ue)r\\s+nur|nur|for\\s+only)\\s*${AMT_TOKEN}\\s*${CUR_TOKEN}`, 'gi'), ' ')
+    .replace(new RegExp(`\\b(?:statt|uvp|was)\\s*${AMT_TOKEN}\\s*${CUR_TOKEN}?`, 'gi'), ' ')
     .replace(
       new RegExp(
         `\\b(?:ab|bei)\\s+(?:einem\\s+)?(?:${SPEND_NOUN}(?:\\s+von)?\\s*)?${AMT_TOKEN}\\s*${CUR_TOKEN}(?:\\s*${SPEND_NOUN})?`,
@@ -113,8 +118,8 @@ function inferDiscount(...parts) {
     if (Number.isFinite(v) && v > 0) return { type: 'fixed', value: v };
   }
 
-  // 2. Percentage discount (reject implausible > 70% claims instead of clamping 95% -> 90%).
-  const pct = cleaned.match(/(\d{1,2}(?:[.,]\d{1,2})?)\s*%/);
+  // 2. Percentage discount (reject implausible > 70% claims and require leading boundary so "150%" never matches "50%").
+  const pct = cleaned.match(/(?<![\d.,])(\d{1,4}(?:[.,]\d{1,2})?)\s*%/);
   if (pct) {
     const v = Number(pct[1].replace(',', '.'));
     if (Number.isFinite(v) && v > 0 && v <= 70) return { type: 'percentage', value: v };
@@ -171,6 +176,16 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
   const advNameRaw = raw.advertiser?.name ?? raw.advertiserName ?? null;
   const advertiserName = advNameRaw ? repairMojibake(String(advNameRaw)).trim() : null;
 
+  let discountType = raw.discountType || inferred.type;
+  let discountValue = raw.discountValue != null ? Number(raw.discountValue) : inferred.value;
+  if (discountType === 'percentage' && (!Number.isFinite(discountValue) || discountValue <= 0 || discountValue > 70)) {
+    discountType = null;
+    discountValue = null;
+  } else if (discountType === 'fixed' && (!Number.isFinite(discountValue) || discountValue <= 0)) {
+    discountType = null;
+    discountValue = null;
+  }
+
   return {
     promotion_id: promotionId,
     advertiser_id: advertiserId,
@@ -178,8 +193,8 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     code,
     title,
     description: repairedDesc ? repairedDesc.slice(0, 2000) : null,
-    discount_type: raw.discountType || inferred.type,
-    discount_value: raw.discountValue ?? inferred.value,
+    discount_type: discountType,
+    discount_value: discountValue,
     min_spend: raw.minSpend != null ? Number(raw.minSpend) : inferredMinSpend,
     currency: 'EUR',
     attributable: Boolean(raw.voucher?.attributable === true || raw.attributable === true),
@@ -401,8 +416,12 @@ async function main() {
   const srk = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
   if (!token) {
-    console.warn('[promotions] AWIN_API_TOKEN not set — exiting cleanly with no API sync.');
-    return;
+    console.error('[promotions] AWIN_API_TOKEN is required.');
+    process.exit(1);
+  }
+  if (!dryRun && (!supaUrl || !srk)) {
+    console.error('[promotions] SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required unless --dry-run is set.');
+    process.exit(1);
   }
 
   const nowIso = new Date().toISOString();
@@ -414,6 +433,11 @@ async function main() {
     ? raw.filter((r) => dachIds.has(String(r.advertiser?.id ?? r.advertiserId ?? '')))
     : raw;
   const normalized = scopedRaw.map((r) => normalizePromotion(r, nowIso)).filter(Boolean);
+  const droppedInvalid = scopedRaw.length - normalized.length;
+  if (droppedInvalid > 0) {
+    console.warn(`[promotions] ${droppedInvalid}/${scopedRaw.length} upstream promotion record(s) failed validation — retirement suppressed for safety`);
+  }
+  const snapshotComplete = Boolean(raw._complete && droppedInvalid === 0);
 
   let existingRevoked = [];
   let existingActive = [];
@@ -446,13 +470,13 @@ async function main() {
     if (!res.ok) throw new Error(`promotions upsert failed: HTTP ${res.status} ${await res.text()}`);
   }
 
-  // Retire previously active AWIN promotions absent from a complete, full-region sync snapshot.
-  if (raw._complete && normalized.length > 0 && existingActive.length > 0) {
+  // Retire previously active AWIN promotions absent from a complete, full-region, fully-validated sync snapshot.
+  if (snapshotComplete && normalized.length > 0 && existingActive.length > 0) {
     const seenPromoIds = new Set(merged.map((m) => String(m.promotion_id)));
     const staleIds = existingActive
       .map((r) => String(r.promotion_id || ''))
       .filter((id) => id && !seenPromoIds.has(id) && /^[\w:.-]+$/.test(id));
-    if (existingActive.length >= 10 && staleIds.length > existingActive.length * 0.5) {
+    if (existingActive.length >= 2 && staleIds.length > existingActive.length * 0.5) {
       console.warn(
         `[promotions] skipping mass retirement (${staleIds.length}/${existingActive.length} > 50% drop) to guard against partial upstream response`,
       );

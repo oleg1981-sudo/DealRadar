@@ -1,7 +1,8 @@
 import type { ProgrammeKpis } from '@/lib/db/programmes.repo';
 import type { NormalizedDeal } from '@/lib/providers/types';
 
-const GIFT_CARD_TITLE_RE = /\b(?:geschenkkarte|geschenkgutschein|gutscheinkarte|gift\s*cards?)\b/i;
+export const GIFT_CARD_TITLE_RE =
+  /(?:^|[^a-z0-9äöüß])(?:(?:e-?|wert|geschenk|aktions|shopping|online)[-\s]*(?:gutscheine?|karten?)|gutschein[-\s]*karten?|geschenk[-\s]*karten?|e-?gift(?:[-\s]*(?:cards?|karten?|vouchers?|certificates?))?|gift[-\s]*(?:cards?|vouchers?|certificates?)|voucher[-\s]*cards?)(?:$|[^a-z0-9äöüß])/i;
 
 export function isJunkOffer(
   deal: Pick<NormalizedDeal, 'salePrice' | 'discountPercent' | 'lastVerified' | 'referencePriceBasis'> & {

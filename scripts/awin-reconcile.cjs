@@ -68,35 +68,71 @@ function redactSecrets(text, token = '') {
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[REDACTED-UUID]');
 }
 
+function finiteOrNull(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 function normalizeAwinTransaction(tx) {
   const txId = String(tx.id ?? tx.transactionId ?? '').trim();
   if (!txId) return null;
-  const parts = tx.transactionParts || [];
-  const rawCommission = tx.commissionAmount?.amount
-    ?? parts.reduce((sum, p) => sum + Number(p?.commissionAmount?.amount || 0), 0);
-  const rawSale = tx.saleAmount?.amount
-    ?? parts.reduce((sum, p) => sum + Number(p?.amount?.amount || 0), 0);
-  const commCurRaw =
-    tx.commissionAmount?.currency ||
-    parts.find((p) => p?.commissionAmount?.currency)?.commissionAmount?.currency ||
-    null;
-  const saleCurRaw =
-    tx.saleAmount?.currency ||
-    parts.find((p) => p?.amount?.currency)?.amount?.currency ||
-    null;
-  const commCur = commCurRaw ? String(commCurRaw).trim().toUpperCase() : null;
-  const saleCur = saleCurRaw ? String(saleCurRaw).trim().toUpperCase() : null;
-  const currency =
-    commCur && saleCur && commCur !== saleCur
-      ? `${commCur}/${saleCur}`
-      : (commCur || saleCur || null);
+  const parts = Array.isArray(tx.transactionParts) ? tx.transactionParts : [];
+  const hasTopComm = tx.commissionAmount?.amount !== undefined && tx.commissionAmount?.amount !== null;
+  const hasTopSale = tx.saleAmount?.amount !== undefined && tx.saleAmount?.amount !== null;
 
-  const clickRefs = tx.clickRefs || {};
+  const rawCommission = hasTopComm
+    ? tx.commissionAmount.amount
+    : parts.reduce((sum, p) => sum + Number(p?.commissionAmount?.amount || 0), 0);
+  const rawSale = hasTopSale
+    ? tx.saleAmount.amount
+    : parts.reduce((sum, p) => sum + Number(p?.amount?.amount || 0), 0);
+
+  const commCurrencies = [];
+  if (hasTopComm) {
+    commCurrencies.push(
+      tx.commissionAmount?.currency ? String(tx.commissionAmount.currency).trim().toUpperCase() : 'UNKNOWN',
+    );
+  } else {
+    for (const p of parts) {
+      const amt = Number(p?.commissionAmount?.amount || 0);
+      const cur = p?.commissionAmount?.currency ? String(p.commissionAmount.currency).trim().toUpperCase() : '';
+      if (cur) commCurrencies.push(cur);
+      else if (amt !== 0) commCurrencies.push('UNKNOWN');
+    }
+  }
+
+  const saleCurrencies = [];
+  if (hasTopSale) {
+    if (tx.saleAmount?.currency) saleCurrencies.push(String(tx.saleAmount.currency).trim().toUpperCase());
+  } else {
+    for (const p of parts) {
+      if (p?.amount?.currency) saleCurrencies.push(String(p.amount.currency).trim().toUpperCase());
+    }
+  }
+
+  const distinctComm = [...new Set(commCurrencies.filter(Boolean))];
+  const distinctSale = [...new Set(saleCurrencies.filter(Boolean))];
+  const numericCommission = Number(rawCommission || 0);
+
+  let currency = null;
+  if (distinctComm.includes('UNKNOWN')) {
+    currency = null;
+  } else if (distinctComm.length > 1) {
+    currency = distinctComm.sort().join('/');
+  } else if (distinctComm.length === 1) {
+    const commCur = distinctComm[0];
+    const saleCur = distinctSale.length > 1 ? distinctSale.sort().join('/') : (distinctSale[0] || null);
+    currency = saleCur && saleCur !== commCur ? `${commCur}/${saleCur}` : commCur;
+  } else if (numericCommission === 0 && distinctSale.length === 1) {
+    currency = distinctSale[0];
+  }
+
+    const clickRefs = tx.clickRefs || {};
   const clickref = clickRefs.clickRef ? String(clickRefs.clickRef) : null;
   const clickref2 = clickRefs.clickRef2 ? String(clickRefs.clickRef2) : null;
   const clickref4 = clickRefs.clickRef4 ? String(clickRefs.clickRef4) : null;
 
-  const numericCommission = Number(rawCommission || 0);
   const status = numericCommission < 0 ? 'declined' : mapStatus(tx.commissionStatus);
 
   return {
@@ -154,7 +190,7 @@ function summarizeLedger(transactions, clicksByAdvertiser = new Map(), options =
     const amt = Number(tx.commission_earned || 0);
     const txMs = tx.transaction_date ? Date.parse(tx.transaction_date) : NaN;
     const inClickCohort =
-      windowStartMs === null || !Number.isFinite(txMs) || txMs >= windowStartMs;
+      windowStartMs === null || (Number.isFinite(txMs) && txMs >= windowStartMs);
 
     if (tx.status === 'approved' || tx.status === 'paid') {
       row.approvedEur += amt;
@@ -280,10 +316,21 @@ async function upsertTransactionsResilient(supaUrl, pgHeaders, transactions, fet
       });
       if (!rowRes.ok) {
         const rowBody = await rowRes.text();
+        let parsedErr = null;
+        try {
+          parsedErr = JSON.parse(rowBody);
+        } catch {
+          /* plain text error body */
+        }
+        const pgCode = parsedErr && typeof parsedErr === 'object' ? String(parsedErr.code || '') : '';
+        const errDetail =
+          parsedErr && typeof parsedErr === 'object'
+            ? `${parsedErr.message || ''} ${parsedErr.details || ''} ${parsedErr.hint || ''}`
+            : rowBody;
         const isProductFkViolation =
-          rowBody.includes('23503') ||
-          rowBody.includes('transactions_product_id_fkey') ||
-          /foreign\s+key/i.test(rowBody);
+          errDetail.includes('transactions_product_id_fkey') ||
+          ((pgCode ? pgCode === '23503' : /\b23503\b/.test(rowBody)) &&
+            (/product_id/i.test(errDetail) || /foreign\s+key/i.test(errDetail)));
         if (row.product_id && isProductFkViolation) {
           rowRes = await fetchFn(endpoint, {
             method: 'POST',
@@ -317,8 +364,12 @@ async function main() {
   const srk = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
   if (!token) {
-    console.warn('[reconcile] AWIN_API_TOKEN not set — exiting cleanly with no API sync.');
-    return;
+    console.error('[reconcile] AWIN_API_TOKEN is required.');
+    process.exit(1);
+  }
+  if (!dryRun && (!supaUrl || !srk)) {
+    console.error('[reconcile] SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required unless --dry-run is set.');
+    process.exit(1);
   }
 
   const end = new Date();
@@ -334,8 +385,7 @@ async function main() {
         `&timezone=UTC&dateType=${dateType}`;
       const rows = await awinFetch(url, token);
       if (!Array.isArray(rows)) {
-        console.warn(`[reconcile] unexpected non-array AWIN transactions payload (${typeof rows}) for ${dateType} ${w.start}`);
-        continue;
+        throw new Error(`Unexpected non-array AWIN transactions payload (${typeof rows}) for ${dateType} ${w.start}`);
       }
       for (const raw of rows) {
         const norm = normalizeAwinTransaction(raw);
@@ -351,7 +401,10 @@ async function main() {
     `https://api.awin.com/publishers/${publisherId}/programmes?relationship=joined`,
     token,
   );
-  const joinedList = (Array.isArray(joined) ? joined : []).filter(
+  if (!Array.isArray(joined)) {
+    throw new Error(`Unexpected non-array AWIN joined programmes payload (${typeof joined})`);
+  }
+  const joinedList = joined.filter(
     (p) => allRegions || TARGET_REGIONS.has(String(p?.primaryRegion?.countryCode || '').toUpperCase()),
   );
   console.log(`[reconcile] inspecting programme KPIs & commission bounds for ${joinedList.length} joined programmes (allRegions=${allRegions})`);
@@ -372,13 +425,16 @@ async function main() {
         bounds = extractCommissionBounds(details, groups);
       }
       const kpi = details?.kpi || {};
+      const progCur = String(details?.programmeInfo?.currencyCode ?? prog?.currencyCode ?? 'EUR')
+        .trim()
+        .toUpperCase();
       programmeMetrics.push({
         programme_id: prog.id,
         commission_min_pct: bounds.minPct,
         commission_max_pct: bounds.maxPct,
-        validation_days: Number.isFinite(Number(kpi.validationDays)) ? Number(kpi.validationDays) : null,
-        approval_rate: Number.isFinite(Number(kpi.approvalPercentage)) ? Number(kpi.approvalPercentage) : null,
-        epc_eur: Number.isFinite(Number(kpi.epc)) ? Number(kpi.epc) : null,
+        validation_days: finiteOrNull(kpi.validationDays),
+        approval_rate: finiteOrNull(kpi.approvalPercentage),
+        epc_eur: progCur === 'EUR' ? finiteOrNull(kpi.epc) : null,
       });
     } catch (e) {
       console.warn(`[reconcile] skipped programmedetails for ${prog.id}: ${e.message}`);
@@ -446,7 +502,10 @@ async function main() {
   const ledger = summarizeLedger(transactions, clicksByAdv, { windowStartIso: startIso });
   console.log('\n[reconcile] Advertiser P&L Summary:');
   for (const r of ledger.slice(0, 25)) {
-    console.log(`  adv=${r.advertiserId.padEnd(8)} clicks=${String(r.clicks).padStart(4)} approved=€${r.approvedEur.toFixed(2)} pending=€${r.pendingEur.toFixed(2)} declined=€${r.declinedEur.toFixed(2)} epc=€${r.epcEur.toFixed(3)}`);
+    const nonEurNote = r.nonEurCount > 0 ? ` nonEur=${r.nonEurCount}` : '';
+    console.log(
+      `  adv=${r.advertiserId.padEnd(8)} clicks=${String(r.clicks).padStart(4)} approved=€${r.approvedEur.toFixed(2)} pending=€${r.pendingEur.toFixed(2)} declined=€${r.declinedEur.toFixed(2)} epc=€${r.epcEur.toFixed(3)}${nonEurNote}`,
+    );
   }
 }
 
@@ -458,6 +517,7 @@ if (IS_MAIN) {
 }
 
 module.exports = {
+  finiteOrNull,
   splitDateWindows,
   mapStatus,
   normalizeAwinTransaction,

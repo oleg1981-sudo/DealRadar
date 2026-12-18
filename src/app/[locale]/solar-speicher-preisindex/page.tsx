@@ -28,14 +28,15 @@ export default async function SolarIndexPage({ params }: Props) {
   const t = await getTranslations({ locale: params.locale, namespace: 'solarIndex' });
   const base = siteUrl();
 
-  const [lifepoPool, renogyPool, solarPool] = await Promise.all([
+  const [lifepoPool, renogyPool, solarPool, balkonPool] = await Promise.all([
     queryDeals({ country: 'DE', q: 'LiFePO4', limit: 60, includeLowTicket: true }).catch(() => []),
     queryDeals({ country: 'DE', brand: 'Renogy', limit: 60, includeLowTicket: true }).catch(() => []),
     queryDeals({ country: 'DE', q: 'Solar Speicher', limit: 40, includeLowTicket: true }).catch(() => []),
+    queryDeals({ country: 'DE', q: 'Balkonspeicher', limit: 40, includeLowTicket: true }).catch(() => []),
   ]);
 
   const byId = new Map<string, (typeof lifepoPool)[number]>();
-  for (const d of [...lifepoPool, ...renogyPool, ...solarPool]) {
+  for (const d of [...lifepoPool, ...renogyPool, ...solarPool, ...balkonPool]) {
     if (!byId.has(d.productId)) byId.set(d.productId, d);
   }
   const combined = [...byId.values()];

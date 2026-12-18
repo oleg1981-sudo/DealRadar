@@ -20,7 +20,7 @@
 'use strict';
 
 const { normalizeBrand } = require('./brand-normalize.cjs');
-const { isGiftCardProduct } = require('./awin-category.cjs');
+const { isGiftCardProduct, nameOverrideCategory } = require('./awin-category.cjs');
 
 const PRICE_RE = /^(\d+(?:[.,]\d+)?) ?([A-Z]{3})$/;
 
@@ -52,19 +52,66 @@ const GOOGLE_TOP_LEVEL = {
   'Animals & Pet Supplies': 'pets',
   'Business & Industrial': 'home-garden',
   'Sporting Goods': 'sports',
-  'Health & Beauty': 'beauty',
   'Food, Beverages & Tobacco': 'food-grocery',
   'Toys & Games': 'toys',
   'Baby & Toddler': 'toys',
-  'Arts & Entertainment': 'toys',
   'Vehicles & Parts': 'automotive',
   'Media': 'books',
 };
 
-/** Top-level Google taxonomy segment → CategorySlug, or null when unmapped. */
+/** Google taxonomy path → CategorySlug, inspecting sub-segments before top-level, or null when unmapped/ambiguous. */
 function mapGoogleCategory(pathText) {
-  const top = String(pathText || '').split('>')[0].trim();
+  const full = String(pathText || '').trim();
+  if (!full) return null;
+  const segments = full.split('>').map((s) => s.trim()).filter(Boolean);
+  const top = segments[0] || '';
   if (!top) return null;
+  const sub = segments.slice(1).join(' > ');
+
+  if (top === 'Health & Beauty') {
+    if (!sub) return null; // bare "Health & Beauty" is ambiguous — defer to product title rules
+    if (
+      /\b(?:health\s+care|medical|medicine\s*&\s*drugs|vitamins?\s*&\s*supplements?|biometrics|fitness\s*&\s*nutrition|first\s+aid|vision\s+care|mobility\s*&\s*accessibility|occupational\s*&\s*physical\s+therapy|respiratory\s+care)\b/i.test(
+        sub,
+      )
+    ) {
+      return 'health';
+    }
+    if (
+      /\b(?:personal\s+care|cosmetics|hair\s+care|skin\s+care|shaving\s*&\s*grooming|oral\s+care|bath\s*&\s*body|fragrance|perfume|nail\s+care|jewelry\s+cleaning)\b/i.test(
+        sub,
+      )
+    ) {
+      return 'beauty';
+    }
+    return null;
+  }
+
+  if (top === 'Arts & Entertainment') {
+    if (!sub) return null;
+    if (/\b(?:musical\s+instruments?|sound\s+recording)\b/i.test(sub)) return 'electronics';
+    if (
+      /\b(?:arts?\s*&\s*crafts?|hobbies\s*&\s*creative\s+arts|collectibles|home\s+brewing|sewing|painting|crafting)\b/i.test(
+        sub,
+      )
+    ) {
+      return 'home-garden';
+    }
+    if (/\b(?:arcade\s+equipment|indoor\s+games)\b/i.test(sub)) return 'toys';
+    return null;
+  }
+
+  if (top === 'Baby & Toddler' && sub) {
+    if (
+      /\b(?:baby\s+transport|car\s+seats?|nursing\s*&\s*feeding|diapering|baby\s+bathing|baby\s+safety|cribs?|nursery)\b/i.test(
+        sub,
+      )
+    ) {
+      return 'home-garden';
+    }
+    if (/\b(?:swaddling|sleeping\s+bags?)\b/i.test(sub)) return 'fashion';
+  }
+
   return GOOGLE_TOP_LEVEL[top] || null;
 }
 
@@ -129,14 +176,15 @@ function normalizeEnhancedRow(g, ctx) {
   const discountPercent = genuine ? Math.round(((originalPrice - salePrice) / originalPrice) * 100) : 0;
 
   const advCat = ctx.advertiserCategory ? ctx.advertiserCategory(g('advertiser_name')) : null;
+  const nameCat = nameOverrideCategory(g('title'));
   const googleCat = mapGoogleCategory(g('google_product_category'));
   if (!googleCat && g('google_product_category').trim() && ctx.onUnmappedCategory) {
     ctx.onUnmappedCategory(g('google_product_category').trim());
   }
   let category;
   let categoryDefaulted = false;
-  if (advCat || googleCat) {
-    category = advCat ?? googleCat;
+  if (advCat || nameCat || googleCat) {
+    category = advCat ?? nameCat ?? googleCat;
     if (ctx.onMappedCategory) ctx.onMappedCategory(g('advertiser_name'));
   } else {
     const fb = ctx.fallbackCategory(

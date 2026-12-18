@@ -48,6 +48,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { isSafePublicUrl, safeFetch } = require('./lib/safe-fetch.cjs');
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
@@ -107,45 +108,11 @@ function unwrapTrackerUrl(u) {
   return u;
 }
 
-function isSafePublicUrl(rawUrl) {
-  let u;
-  try { u = new URL(rawUrl); } catch { return false; }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
-    return false;
-  }
-  if (host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
-    return false;
-  }
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-    if (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/** GET a URL following redirects, one gentle retry on 429. Returns the final
- *  HTTP status (0 on network error). We only need the status, not the body. */
+/** GET a URL following validated redirects (per-hop SSRF + DNS checks), one gentle retry on 429.
+ *  Returns the final HTTP status (0 on network error or blocked redirect). */
 async function liveStatus(url, attempt = 0) {
-  if (!isSafePublicUrl(url)) return 0;
-  let res;
-  try {
-    res = await fetch(url, { headers: HEADERS, redirect: 'follow', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  } catch {
-    return 0; // network error / timeout — transient
-  }
-  if (res.url && !isSafePublicUrl(res.url)) return 0;
+  const { res, error } = await safeFetch(url, { headers: HEADERS, timeoutMs: FETCH_TIMEOUT_MS });
+  if (!res || error) return 0;
   if (res.status === 429 && attempt < 1) {
     const ra = parseInt(res.headers.get('retry-after') || '', 10);
     await sleep(Number.isFinite(ra) ? Math.min(ra * 1000, 5000) : 2000);

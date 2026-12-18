@@ -156,12 +156,13 @@ describe('AWIN invitation filtering, multi-network onboarding & alert broadcast 
   it('enforces publish-deal-alerts <= 3/run, <= 1/merchant diversity, [Anzeige], and no community spam', () => {
     expect(ANTI_SPAM_POLICY.prohibitedCommunities).toEqual(['mydealz.de', 'reddit']);
 
+    const freshVerified = new Date().toISOString();
     const deals = [
-      { product_id: 'm1-a', merchant_id: '100', shop_name: 'Shop A', product_name: 'Item A1', slug: 'a1', sale_price: 299, discount_percent: 40, currency: 'EUR', hidden: false },
-      { product_id: 'm1-b', merchant_id: '100', shop_name: 'Shop A', product_name: 'Item A2', slug: 'a2', sale_price: 399, discount_percent: 35, currency: 'EUR', hidden: false },
-      { product_id: 'm2-a', merchant_id: '200', shop_name: 'Shop B', product_name: 'Item B1', slug: 'b1', sale_price: 199, discount_percent: 30, currency: 'EUR', hidden: false },
-      { product_id: 'm3-a', merchant_id: '300', shop_name: 'Shop C', product_name: 'Item C1', slug: 'c1', sale_price: 149, discount_percent: 25, currency: 'EUR', hidden: false },
-      { product_id: 'm4-a', merchant_id: '400', shop_name: 'Shop D', product_name: 'Item D1', slug: 'd1', sale_price: 129, discount_percent: 20, currency: 'EUR', hidden: false },
+      { product_id: 'm1-a', merchant_id: '100', shop_name: 'Shop A', product_name: 'Item A1', slug: 'a1', sale_price: 299, discount_percent: 40, currency: 'EUR', hidden: false, last_verify_outcome: 'ok-live', last_verified: freshVerified },
+      { product_id: 'm1-b', merchant_id: '100', shop_name: 'Shop A', product_name: 'Item A2', slug: 'a2', sale_price: 399, discount_percent: 35, currency: 'EUR', hidden: false, last_verify_outcome: 'ok-live', last_verified: freshVerified },
+      { product_id: 'm2-a', merchant_id: '200', shop_name: 'Shop B', product_name: 'Item B1', slug: 'b1', sale_price: 199, discount_percent: 30, currency: 'EUR', hidden: false, last_verify_outcome: 'ok-live', last_verified: freshVerified },
+      { product_id: 'm3-a', merchant_id: '300', shop_name: 'Shop C', product_name: 'Item C1', slug: 'c1', sale_price: 149, discount_percent: 25, currency: 'EUR', hidden: false, last_verify_outcome: 'ok-live', last_verified: freshVerified },
+      { product_id: 'm4-a', merchant_id: '400', shop_name: 'Shop D', product_name: 'Item D1', slug: 'd1', sale_price: 129, discount_percent: 20, currency: 'EUR', hidden: false, last_verify_outcome: 'ok-live', last_verified: freshVerified },
     ];
 
     const selected = selectPublishableDeals(deals, new Set(), new Map(), 10);

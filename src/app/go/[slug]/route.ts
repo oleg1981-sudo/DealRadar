@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { rateLimitPublicApi } from '@/lib/cache/redis';
+import { rateLimitOutboundClick } from '@/lib/cache/redis';
 import { getDealBySlug } from '@/lib/db/deals.repo';
 import { supabase, supabaseConfigured } from '@/lib/db/supabase';
 import { decorateAffiliateUrl } from '@/lib/utils/affiliate';
@@ -33,17 +33,16 @@ const SAFE_RESPONSE_HEADERS = {
 };
 
 export async function GET(req: NextRequest, context: { params: { slug: string } }) {
-  const { success } = await rateLimitPublicApi(clientIp(req));
-  if (!success) {
-    return NextResponse.json(
-      { error: 'rate_limit_exceeded' },
-      { status: 429, headers: { ...SAFE_RESPONSE_HEADERS, 'Retry-After': '60' } },
-    );
-  }
-
   const slug = context.params?.slug ?? '';
   if (!slug || slug.length > 512) {
     return NextResponse.json({ error: 'invalid_slug' }, { status: 400, headers: SAFE_RESPONSE_HEADERS });
+  }
+
+  const { success } = await rateLimitOutboundClick(clientIp(req));
+  if (!success) {
+    // Gracefully redirect to the canonical PDP rather than stranding a shopper on a JSON 429 error screen.
+    const fallbackPdp = dealCanonicalUrl(siteUrl(), slug, 'DE');
+    return NextResponse.redirect(fallbackPdp, { status: 302, headers: SAFE_RESPONSE_HEADERS });
   }
 
   const deal = await getDealBySlug(slug);

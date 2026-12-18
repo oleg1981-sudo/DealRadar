@@ -149,8 +149,8 @@ jobs:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
           if [ -z "$APP_URL" ] || [ -z "$CRON_SECRET" ]; then
-            echo "::warning::APP_URL or CRON_SECRET not set — skipping /api/refresh-alerts."
-            exit 0
+            echo "::error::APP_URL or CRON_SECRET not set — with owner-gating (FR-3.3) this job only runs where secrets must exist [FR-3.4]"
+            exit 1
           fi
           body=$(curl -sS --max-time 90 -w '\n%{http_code}' -X POST \
             -H "Authorization: Bearer $CRON_SECRET" \

@@ -139,4 +139,23 @@ describe('POST /api/alerts', () => {
     expect(await badRes.json()).toEqual({ error: 'invalid_product' });
     expect(h.created).toHaveLength(0);
   });
+
+  it.each([
+    'junk","awin:DE:adv127459:1',
+    'awin:123,awin:456',
+    'awin:(123)',
+    'no-colon',
+  ])('rejects PostgREST .in() list-injection productId %j before touching DB', async (injectedPid) => {
+    const res = await POST(createReq({
+      email: 'victim@example.com',
+      productId: injectedPid,
+      productName: 'Test',
+      price: 100,
+      currency: 'EUR',
+      locale: 'de',
+    }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'invalid_product' });
+    expect(h.created).toHaveLength(0);
+  });
 });
