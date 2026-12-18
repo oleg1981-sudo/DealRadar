@@ -185,9 +185,13 @@ function normalizeEnhancedRow(g, ctx) {
     sale.currency === price.currency &&
     sale.value < price.value &&
     sale.value >= price.value * 0.15;
+  const rawPct = genuine ? Math.round(((price.value - sale.value) / price.value) * 100) : 0;
+  const meaningfulDiscount = genuine && rawPct >= 1;
   const salePrice = genuine ? sale.value : price.value;
-  const originalPrice = price.value;
-  const discountPercent = genuine ? Math.round(((originalPrice - salePrice) / originalPrice) * 100) : 0;
+  // When a micro-cent difference rounds `discountPercent` to 0 (e.g. 70.05 -> 70.00), normalize `originalPrice`
+  // to `salePrice` so 0% rows never masquerade as standalone price discounts.
+  const originalPrice = meaningfulDiscount ? price.value : salePrice;
+  const discountPercent = meaningfulDiscount ? rawPct : 0;
 
   const advCat = ctx.advertiserCategory ? ctx.advertiserCategory(g('advertiser_name')) : null;
   const nameCat = nameOverrideCategory(g('title'));

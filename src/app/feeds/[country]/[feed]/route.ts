@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { queryDeals } from '@/lib/db/deals.repo';
-import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
+import * as programmesRepo from '@/lib/db/programmes.repo';
 import * as promotionsRepo from '@/lib/db/promotions.repo';
 import { isActiveCountry } from '@/lib/geo/countries';
 
@@ -55,6 +55,30 @@ export async function GET(
   const selfUrl = `${base}/feeds/${country.toLowerCase()}/${feed}`;
   const minPrice = feed === 'high-ticket.xml' ? 100 : 20;
   let dbFailed = false;
+  const loadKpisForFeed = async () => {
+    let hasResultFn = false;
+    try {
+      hasResultFn = typeof programmesRepo.getJoinedProgrammeKpisResult === 'function';
+    } catch {
+      hasResultFn = false;
+    }
+    if (hasResultFn) {
+      try {
+        const res = await programmesRepo.getJoinedProgrammeKpisResult();
+        if (!res.ok) dbFailed = true;
+        return res.kpis;
+      } catch {
+        dbFailed = true;
+        return new Map();
+      }
+    }
+    try {
+      return await programmesRepo.getJoinedProgrammeKpis();
+    } catch {
+      dbFailed = true;
+      return new Map();
+    }
+  };
   const [highTicketDeals, topDiscountDeals, kpis] = await Promise.all([
     queryDeals({
       country: country as CountryCode,
@@ -74,7 +98,7 @@ export async function GET(
       dbFailed = true;
       return [];
     }),
-    getJoinedProgrammeKpis().catch(() => new Map()),
+    loadKpisForFeed(),
   ]);
 
   const rawById = new Map<string, (typeof highTicketDeals)[number]>();

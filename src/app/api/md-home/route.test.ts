@@ -27,13 +27,28 @@ vi.mock('@/lib/db/programmes.repo', () => ({
   }),
   getJoinedProgrammeKpis: async () => h.kpis,
 }));
+vi.mock('@/lib/cache/redis', () => ({
+  rateLimitPublicApi: async () => ({ success: true }),
+}));
+vi.mock('@/lib/db/price-history.repo', () => ({
+  queryPriceHistory: async () => [],
+  queryPriceHistoryBatch: async () => new Map(),
+}));
+vi.mock('@/lib/db/promotions.repo', () => ({
+  getPromotionsForMerchantResult: async () => ({ promotions: [], ok: true }),
+  getPromotionsForMerchant: async () => [],
+}));
 vi.mock('@/lib/utils/site-url', () => ({
   siteUrl: () => 'https://dealradar.me',
 }));
 
 import { GET } from './route';
+import { GET as getOffersApi } from '@/app/api/v1/offers/route';
+import { GET as getRssFeed } from '@/app/feeds/[country]/[feed]/route';
+import { NextRequest } from 'next/server';
 
-function sampleDeal(): NormalizedDeal {
+function sampleDeal(over: Partial<NormalizedDeal> = {}): NormalizedDeal {
+  const freshIso = new Date(Date.now() - 60_000).toISOString();
   return {
     productId: 'awin:DE:adv19810:1',
     slug: 'shark-detect-pro-awin-1',
@@ -57,7 +72,10 @@ function sampleDeal(): NormalizedDeal {
     isSponsored: false,
     source: 'awin',
     merchantId: '19810',
-    lastUpdated: '2026-12-18T06:00:00Z',
+    lastUpdated: freshIso,
+    lastVerified: freshIso,
+    lastVerifyOutcome: 'ok-live',
+    ...over,
   };
 }
 
@@ -103,5 +121,37 @@ describe('GET /api/md-home', () => {
     const body = await res.text();
     expect(body).toContain('Shark Detect Pro Akku-Staubsauger');
     expect(body).toContain('https://dealradar.me/de/deal/shark-detect-pro-awin-1');
+  });
+
+  it('excludes unverified fetch-error deals from Featured Verified DE Offers and prevents public caching on REST/RSS KPI failures', async () => {
+    h.deals = [
+      sampleDeal({
+        productId: 'awin:DE:adv19810:unverified-err',
+        slug: 'unverified-error-deal',
+        productName: 'Unverified Error Deal',
+        lastVerified: null,
+        lastVerifyOutcome: 'fetch-error',
+      }),
+    ];
+    const mdRes = await GET(new Request('https://dealradar.me/api/md-home'));
+    expect(mdRes.status).toBe(200);
+    const mdBody = await mdRes.text();
+    expect(mdBody).not.toContain('Unverified Error Deal');
+    expect(mdBody).not.toContain('## Featured Verified DE Offers');
+
+    // Configured KPI read failure forces private, no-store on both REST /api/v1/offers and RSS /feeds/de/top-deals.xml
+    h.deals = [sampleDeal()];
+    h.kpiOk = false;
+    const restRes = await getOffersApi(new NextRequest('https://dealradar.me/api/v1/offers?market=DE&limit=5'));
+    expect(restRes.status).toBe(200);
+    expect(restRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(restRes.headers.get('CDN-Cache-Control')).toBe('no-store');
+
+    const rssRes = await getRssFeed(new Request('https://dealradar.me/feeds/de/top-deals.xml'), {
+      params: { country: 'de', feed: 'top-deals.xml' },
+    });
+    expect(rssRes.status).toBe(200);
+    expect(rssRes.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(rssRes.headers.get('CDN-Cache-Control')).toBe('no-store');
   });
 });

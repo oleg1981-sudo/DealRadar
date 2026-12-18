@@ -170,6 +170,12 @@ function pickVariant(variants, deal, variantId, inCents = true) {
       const skuMatches = variantsWithSku.filter((v) => v.sku.trim().toUpperCase() === dealSkuUpper);
       if (skuMatches.length === 1) return skuMatches[0];
       if (skuMatches.length > 1) {
+        const hasUnavailable = skuMatches.some((v) => v?.available === false);
+        const hasNonUnavailable = skuMatches.some((v) => v?.available !== false);
+        // Ambiguous duplicate-SKU variants with conflicting availability cannot be safely certified without an explicit variant ID.
+        if (hasUnavailable && hasNonUnavailable) {
+          return null;
+        }
         const pricedSku = skuMatches.filter((v) => parseShopifyPrice(v?.price, inCents) != null);
         const pool = pricedSku.length > 0 ? pricedSku : skuMatches;
         let best = pool[0];
@@ -213,19 +219,32 @@ function normalizeImages(images) {
 }
 
 function toState(obj, v, hasStock, inCents = true) {
-  const price = parseShopifyPrice(v?.price, inCents);
-  if (price == null || !Number.isFinite(price) || price <= 0) {
-    return { error: 'no-price' };
-  }
   // Never inherit product-level `obj.available`: on multi-variant Shopify payloads, `obj.available === true`
   // only means *some* sibling variant is in stock, not the selected variant `v`.
   const explicitAvail = typeof v?.available === 'boolean' ? v.available : null;
+  const price = parseShopifyPrice(v?.price, inCents);
+  const validPrice = price != null && Number.isFinite(price) && price > 0 ? price : null;
+  // Preserve authoritative variant-level unavailability (`available === false`) BEFORE requiring a numeric price
+  // so sold-out `.json`/`.js` variants with `price: null` hide as `out-of-stock` instead of returning `no-price`.
+  if (validPrice == null) {
+    if (explicitAvail === false) {
+      return {
+        ok: true,
+        available: false,
+        price: null,
+        compareAt: null,
+        descriptionHtml: typeof obj?.body_html === 'string' ? obj.body_html : typeof obj?.description === 'string' ? obj.description : null,
+        images: normalizeImages(obj?.images),
+      };
+    }
+    return { error: 'no-price' };
+  }
   return {
     ok: true,
     // Preserve explicit variant-level `available === false` even on `.json` fallback payloads so an explicitly
     // unavailable variant is never normalized to `null` and certified `ok-live`.
     available: hasStock ? explicitAvail : (explicitAvail === false ? false : null),
-    price,
+    price: validPrice,
     compareAt: parseShopifyPrice(v?.compare_at_price, inCents),
     // The merchant's full rendered product description — the same rich HTML the
     // merchant PDP shows (`description` on the .js payload, `body_html` on .json).

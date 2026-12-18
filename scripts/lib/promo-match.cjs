@@ -19,6 +19,11 @@ const HIGH_EV_LEGACY_ALLOWLIST = new Set(Object.keys(HIGH_EV_ALLOWLIST_CAPS));
 const STALE_VERIFY_WINDOW_MS = 48 * 3600 * 1000;
 const FEED_SEEN_FRESH_MS = 3 * 24 * 3600 * 1000;
 const STALE_METRICS_MAX_AGE_MS = 48 * 3600 * 1000;
+// Match PDP `HTML_VOUCHER_CACHE_HORIZON_MS` (900s revalidate + 60s SWR = 960s) so 0%-discount deals
+// are never unlocked by an about-to-expire voucher that the PDP itself already suppresses.
+const PDP_VOUCHER_CACHE_HORIZON_MS = 960 * 1000;
+const MAX_VERIFIABLE_PROMO_TEXT_CHARS = 32000;
+const UNVERIFIED_OVERSIZED_TERMS_RE = /\[UNVERIFIED_OVERSIZED_TERMS\]/;
 
 const MULTI_BUY_BUNDLE_RE =
   /\b(?:kaufe\s*[2-9]|buy\s*[2-9]|beim\s+kauf\s+von\s+[2-9]|ab\s+[2-9]\s+(?:produkten|artikeln|st(?:[üu]|ue)ck)|[2-9]\s+f[üu]r\s+[1-8]\b|[2-9]\s+for\s+[1-8]\b)\b/i;
@@ -31,7 +36,18 @@ const FOREIGN_CURRENCY_MARKER_RE =
 const EUR_CURRENCY_MARKER_RE =
   /(?:€|(?<![A-Za-zÄÖÜäöüß])(?:EUR|Euro)(?![A-Za-zÄÖÜäöüß]))/i;
 const NON_DE_ONLY_MARKET_RE =
-  /\b(?:(?:(?:nur|g[üu]ltig\s+nur|gilt\s+nur|exklusiv|ausschlie[ßs]lich)\s+(?:in|f[üu]r)|only\s+(?:valid\s+)?(?:in|for)|valid\s+only\s+(?:in|for))\s+(?:(?:kunden|bestellungen|lieferungen)\s+(?:in|aus|nach)\s+)?(?:(?:der|die|das)\s+)?(?:schweiz|switzerland|[öo]sterreich|austria|uk|united\s+kingdom|gro[ßs]britannien|polen|poland|usa|united\s+states|\bch\b|\bat\b|\bgb\b)|(?:nur|g[üu]ltig\s+nur|gilt\s+nur)\s+auf\s+[\w.-]+\.(?:ch|at|co\.uk)\b)(?![^\n.;!]{0,50}\b(?:deutschland|germany|dach|de)\b)/i;
+  /\b(?:(?:(?:(?:nur|exklusiv|ausschlie[ßs]lich)(?:\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?|(?:g[üu]ltig|gilt|einl[öo]sbar|anwendbar)\s+(?:nur|exklusiv|ausschlie[ßs]lich))\s+(?:in|f[üu]r|bei)|only\s+(?:valid|redeemable|applicable)?\s*(?:in|for)|(?:valid|redeemable|applicable)\s+only\s+(?:in|for))\s+(?:(?:kunden|bestellungen|lieferungen)\s+(?:in|aus|nach)\s+)?(?:(?:der|die|das)\s+)?(?:schweiz|switzerland|[öo]sterreich|austria|uk|united\s+kingdom|gro[ßs]britannien|polen|poland|usa|united\s+states|\bch\b|\bat\b|\bgb\b)|(?:(?:nur|exklusiv|ausschlie[ßs]lich)(?:\s+g[üu]ltig)?|(?:g[üu]ltig|gilt)\s+(?:nur|exklusiv|ausschlie[ßs]lich))\s+auf\s+[\w.-]+\.(?:ch|at|co\.uk)\b)(?![^\n.;!]{0,60}\b(?:deutschland|germany|dach|\bde\b))/i;
+
+function hasUnverifiableOversizedTerms(promo) {
+  const desc = String(promo?.description || '');
+  const terms = String(promo?.terms || '');
+  return (
+    UNVERIFIED_OVERSIZED_TERMS_RE.test(desc) ||
+    UNVERIFIED_OVERSIZED_TERMS_RE.test(terms) ||
+    desc.trim().length > MAX_VERIFIABLE_PROMO_TEXT_CHARS ||
+    terms.trim().length > MAX_VERIFIABLE_PROMO_TEXT_CHARS
+  );
+}
 
 const GENERIC_TARGET_RE =
   /^(?:alles\b|alle\s+(?:produkte|artikel)\b|das\s+gesamte\s+sortiment\b|deine\s+bestellung\b|ihre\s+bestellung\b|your\s+(?:entire\s+)?order\b|entire\s+order\b|everything\b|site-?wide\b|all\s+[\w-]+\s+products?\b|all\s+products?\b)/i;
@@ -154,7 +170,7 @@ function extractExplicitSkuTokens(text, code) {
 }
 
 const INLINE_POSITIVE_SPEND_SPLIT_RE =
-  /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:g[üu]ltig\b|einl[öo]sbar\b|anwendbar\b|nur\s+(?:g[üu]ltig|ab|bei)\b|erst\s+ab\b|mindest(?:bestell|einkaufs|umsatz|waren)\w*|mbw\b|bestellwert\b|warenkorb(?:wert)?\b|einkaufswert\b|warenwert\b|min(?:imum)?\s*(?:spend|order|basket|purchase)\b|(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?(?:\d|mindest|bestell|waren|einkaufs|mbw)))/gi;
+  /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:g[üu]ltig\b|einl[öo]sbar\b|anwendbar\b|nur\s+(?:g[üu]ltig|ab|bei)\b|erst\s+ab\b|mindest(?:bestell|einkaufs|umsatz|waren)\w*|mbw\b|bestellwert\b|warenkorb(?:wert)?\b|einkaufswert\b|warenwert\b|min(?:imum)?\s*(?:spend|order|basket|purchase)\b|(?:ab|bei)(?:\s+|(?=\d))(?:einem\s+)?(?:\d|€|£|\$|(?:EUR|Euro|CHF|GBP|USD|PLN)\b|mindest|bestell|waren|einkaufs|mbw)))/gi;
 const INLINE_NEGATIVE_CLAUSE_SPLIT_RE =
   /(?:,(?!\d)|\||\s[-–—]\s)\s*(?=(?:nicht\s+(?:einl[öo]sbar|g[üu]ltig|anwendbar|kombinierbar)?\s*(?:auf|f[üu]r|bei|mit)\b|gilt\s+nicht\s+(?:auf|f[üu]r|bei|mit)\b|ausgenommen\b|ausgeschlossen\b|au[ßs]er\b|excludes?\b|except(?:\s+for)?\b|excluding\b|not\s+valid\s+(?:on|for)\b))/gi;
 const INLINE_POSITIVE_TRAILING_COMMA_SPLIT_RE =
@@ -169,11 +185,12 @@ function prepareExclusionText(raw) {
     .replace(/\bexkl\./gi, 'exkl')
     .replace(/\bca\./gi, 'ca')
     .replace(/\bnr\./gi, 'nr')
-    .replace(/\b(\d{1,3})\.(\d{3})\b/g, '$1$2')
+    .replace(/(?<=\d)\.(?=\d{3}(?!\d))/g, '')
+    .replace(/(?<=\d)\.(?=\d{1,2}(?!\d))/g, ',')
     .replace(INLINE_POSITIVE_SPEND_SPLIT_RE, '\n')
     .replace(INLINE_NEGATIVE_CLAUSE_SPLIT_RE, '\n')
     .replace(INLINE_POSITIVE_TRAILING_COMMA_SPLIT_RE, '$1\n')
-    .replace(/(?<!\d)\s+[-–—]\s+(?!\d)/g, '\n');
+    .replace(/(?!(?<=\d)\s+[-–—]\s+(?=\d))\s+[-–—]\s+/g, '\n');
 }
 
 function evaluateExclusionClause(deal, canonDealHaystack, rawClause) {
@@ -194,7 +211,7 @@ function evaluateExclusionClause(deal, canonDealHaystack, rawClause) {
     }
   }
 
-  const subClauses = clause.split(/\s+(?:und|oder|sowie|and|or)\s+|[,/]/i);
+  const subClauses = clause.split(/\s+(?:und|oder|sowie|and|or)\s+|(?:,(?!\d)|\/)/i);
   for (const rawSub of subClauses) {
     const sub = rawSub.trim();
     if (!sub || BOILERPLATE_EXCLUSION_RE.test(sub)) continue;
@@ -289,6 +306,7 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   const combined = `${title} ${description}`;
   const fullPromoText = `${title}\n${description}\n${terms}`;
 
+  if (hasUnverifiableOversizedTerms(promo)) return false;
   if (MULTI_BUY_BUNDLE_RE.test(fullPromoText)) return false;
   if (NEW_CUSTOMER_ONLY_RE.test(fullPromoText)) return false;
 
@@ -302,7 +320,7 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
     return false;
   }
 
-  const effectiveMinSpend = promo.minSpend != null ? promo.minSpend : extractInlineMinSpend(promo);
+  const effectiveMinSpend = resolveEffectiveEurMinSpend(promo);
   if (effectiveMinSpend != null && deal.salePrice < effectiveMinSpend) {
     return false;
   }
@@ -427,52 +445,74 @@ function cleanPositiveSpendClauses(rawPromo) {
     );
 }
 
-function extractInlineMinSpend(rawPromo) {
-  const cleaned = cleanPositiveSpendClauses(rawPromo);
-  if (!cleaned) return null;
-  const patterns = [
-    new RegExp(
-      `\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${INLINE_SPEND_NOUN}(?:\\s+von)?\\s*)?${INLINE_AMT_TOKEN}${INLINE_NUM_END}\\s*${INLINE_CUR_TOKEN}(?:\\s*${INLINE_SPEND_NOUN})?`,
-      'i',
-    ),
-    new RegExp(`${INLINE_SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${INLINE_AMT_TOKEN}${INLINE_NUM_END}(?!\\s*${INLINE_FOREIGN_CUR_TOKEN})\\s*${INLINE_CUR_TOKEN}?`, 'i'),
-    new RegExp(
-      `min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${INLINE_CUR_TOKEN}?\\s*${INLINE_AMT_TOKEN}${INLINE_NUM_END}(?!\\s*${INLINE_FOREIGN_CUR_TOKEN})\\s*${INLINE_CUR_TOKEN}?`,
-      'i',
-    ),
-  ];
-  for (const re of patterns) {
-    const m = cleaned.match(re);
-    if (m) {
-      const val = parseCapAmountEur(m[1]);
+function extractFirstNumericGroup(m) {
+  if (!m) return null;
+  for (let i = 1; i < m.length; i++) {
+    const g = m[i];
+    if (g && /\d/.test(g) && !/^(?:£|\$|€|EUR|Euro|GBP|CHF|USD|PLN)$/i.test(g.trim())) {
+      const val = parseCapAmountEur(g);
       if (Number.isFinite(val) && val > 0) return val;
     }
   }
   return null;
 }
 
+function extractInlineMinSpend(rawPromo) {
+  const cleaned = cleanPositiveSpendClauses(rawPromo);
+  if (!cleaned) return null;
+  const eurMoney = `(?:${INLINE_CUR_TOKEN}\\s*${INLINE_AMT_TOKEN}${INLINE_NUM_END}|${INLINE_AMT_TOKEN}${INLINE_NUM_END}\\s*${INLINE_CUR_TOKEN})`;
+  const eurMoneyOptional = `(?:${INLINE_CUR_TOKEN}\\s*${INLINE_AMT_TOKEN}${INLINE_NUM_END}|${INLINE_AMT_TOKEN}${INLINE_NUM_END}(?!\\s*${INLINE_FOREIGN_CUR_TOKEN})\\s*${INLINE_CUR_TOKEN}?)`;
+  const patterns = [
+    new RegExp(
+      `\\b(?:ab|bei)(?:\\s+|(?=[\\d€]))(?:einem\\s+)?(?:${INLINE_SPEND_NOUN}(?:\\s+von)?\\s*)?${eurMoney}(?:\\s*${INLINE_SPEND_NOUN})?`,
+      'i',
+    ),
+    new RegExp(`${INLINE_SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${eurMoneyOptional}`, 'i'),
+    new RegExp(
+      `min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${eurMoneyOptional}`,
+      'i',
+    ),
+  ];
+  for (const re of patterns) {
+    const val = extractFirstNumericGroup(cleaned.match(re));
+    if (val != null) return val;
+  }
+  return null;
+}
+
+function resolveEffectiveEurMinSpend(rawPromo) {
+  const promo = rawPromo && rawPromo.title !== undefined ? rawPromo : normalizePromo(rawPromo);
+  const inlineMin = extractInlineMinSpend(promo);
+  const structMin =
+    promo.minSpend != null && Number.isFinite(Number(promo.minSpend)) && Number(promo.minSpend) > 0
+      ? Number(promo.minSpend)
+      : null;
+  if (structMin != null && inlineMin != null) return Math.max(structMin, inlineMin);
+  return structMin != null ? structMin : inlineMin;
+}
+
 function extractInlineForeignMinSpend(rawPromo) {
   const cleaned = cleanPositiveSpendClauses(rawPromo);
   if (!cleaned) return null;
+  const foreignMoney = `(?:(${INLINE_FOREIGN_CUR_TOKEN})\\s*${INLINE_AMT_TOKEN}${INLINE_NUM_END}|${INLINE_AMT_TOKEN}${INLINE_NUM_END}\\s*(${INLINE_FOREIGN_CUR_TOKEN}))`;
   const foreignPatterns = [
     new RegExp(
-      `\\b(?:ab|bei)(?:\\s+|(?=\\d))(?:einem\\s+)?(?:${INLINE_SPEND_NOUN}(?:\\s+von)?\\s*)?${INLINE_AMT_TOKEN}${INLINE_NUM_END}\\s*${INLINE_FOREIGN_CUR_TOKEN}(?:\\s*${INLINE_SPEND_NOUN})?`,
+      `\\b(?:ab|bei)(?:\\s+|(?=[\\d£$]))(?:einem\\s+)?(?:${INLINE_SPEND_NOUN}(?:\\s+von)?\\s*)?${foreignMoney}(?:\\s*${INLINE_SPEND_NOUN})?`,
       'i',
     ),
-    new RegExp(`${INLINE_SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${INLINE_AMT_TOKEN}${INLINE_NUM_END}\\s*${INLINE_FOREIGN_CUR_TOKEN}`, 'i'),
+    new RegExp(`${INLINE_SPEND_NOUN}(?:\\s*(?:von|ab|:))?\\s*${foreignMoney}`, 'i'),
     new RegExp(
-      `min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*(${INLINE_FOREIGN_CUR_TOKEN})?\\s*${INLINE_AMT_TOKEN}${INLINE_NUM_END}\\s*(${INLINE_FOREIGN_CUR_TOKEN})?`,
+      `min(?:imum)?\\s*(?:spend|order|basket|purchase)(?:\\s+of)?\\s*${foreignMoney}`,
       'i',
     ),
   ];
   for (const re of foreignPatterns) {
     const m = cleaned.match(re);
-    if (m) {
-      if (m.length === 4 && !m[1] && !m[3]) continue;
-      const rawAmt = m.length === 4 ? m[2] : m[1];
-      const val = parseCapAmountEur(rawAmt);
-      if (Number.isFinite(val) && val > 0) return val;
-    }
+    if (!m) continue;
+    const hasForeignToken = m.slice(1).some((g) => g && /^(?:£|\$|GBP|CHF|USD|PLN)$/i.test(g.trim()));
+    if (!hasForeignToken) continue;
+    const val = extractFirstNumericGroup(m);
+    if (val != null) return val;
   }
   return null;
 }
@@ -497,6 +537,7 @@ function isForeignRestrictedEurPromo(rawPromo, prejoinedText) {
 function computeVoucherSavings(salePrice, rawPromo, dealCurrency = 'EUR') {
   const promo = rawPromo && rawPromo.discountType !== undefined ? rawPromo : normalizePromo(rawPromo);
   if (!promo.code || !promo.discountValue || promo.discountValue <= 0 || salePrice <= 0) return 0;
+  if (hasUnverifiableOversizedTerms(promo)) return 0;
   const promoCur = String(promo.currency || 'EUR').trim().toUpperCase();
   const targetCur = String(dealCurrency || 'EUR').trim().toUpperCase();
   if (promoCur !== targetCur) return 0;
@@ -504,7 +545,7 @@ function computeVoucherSavings(salePrice, rawPromo, dealCurrency = 'EUR') {
   if (targetCur === 'EUR' && isForeignRestrictedEurPromo(promo, fullTextForCurrency)) {
     return 0;
   }
-  const effectiveMinSpend = promo.minSpend != null ? promo.minSpend : extractInlineMinSpend(promo);
+  const effectiveMinSpend = resolveEffectiveEurMinSpend(promo);
   if (effectiveMinSpend != null && salePrice < effectiveMinSpend) return 0;
   if (promo.discountType === 'percentage') {
     if (promo.discountValue > 70) return 0;
@@ -521,8 +562,9 @@ function computeVoucherSavings(salePrice, rawPromo, dealCurrency = 'EUR') {
   return 0;
 }
 
-function filterActivePromotions(promotions, now = new Date()) {
+function filterActivePromotions(promotions, now = new Date(), minRemainingMs = 0) {
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(String(now));
+  const horizonMs = Number.isFinite(Number(minRemainingMs)) && Number(minRemainingMs) > 0 ? Number(minRemainingMs) : 0;
   const revokedByAdv = new Map();
   const normalized = (promotions || []).map(normalizePromo);
 
@@ -539,7 +581,7 @@ function filterActivePromotions(promotions, now = new Date()) {
     const revokedCodes = revokedByAdv.get(p.advertiserId);
     if (p.code && revokedCodes && revokedCodes.has(p.code.trim().toUpperCase())) continue;
     if (p.startsAt && Number.isFinite(Date.parse(p.startsAt)) && Date.parse(p.startsAt) > nowMs) continue;
-    if (p.endsAt && Number.isFinite(Date.parse(p.endsAt)) && Date.parse(p.endsAt) <= nowMs) continue;
+    if (p.endsAt && Number.isFinite(Date.parse(p.endsAt)) && Date.parse(p.endsAt) - nowMs <= horizonMs) continue;
     const list = activeByAdv.get(p.advertiserId) || [];
     list.push(p);
     activeByAdv.set(p.advertiserId, list);
@@ -551,12 +593,13 @@ function evaluateAllowlistLifecycle(deals, promotions, {
   allowlistIds = HIGH_EV_LEGACY_ALLOWLIST,
   staleFeedAdvIds = new Set(),
   staleMetadataUnavailable = false,
+  minVoucherHorizonMs = PDP_VOUCHER_CACHE_HORIZON_MS,
   now = new Date(),
 } = {}) {
   const allowSet = allowlistIds instanceof Set ? allowlistIds : new Set((allowlistIds || []).map(String));
   const staleSet = staleFeedAdvIds instanceof Set ? staleFeedAdvIds : new Set((staleFeedAdvIds || []).map(String));
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(String(now));
-  const activeByAdv = filterActivePromotions(promotions, new Date(nowMs));
+  const activeByAdv = filterActivePromotions(promotions, new Date(nowMs), minVoucherHorizonMs);
 
   const unlockIds = [];
   const rehideIds = [];
@@ -593,6 +636,12 @@ function evaluateAllowlistLifecycle(deals, promotions, {
     const updatedMs = d.lastUpdated ? Date.parse(d.lastUpdated) : NaN;
     const staleUnseenInFeed = Number.isFinite(updatedMs) && updatedMs < (nowMs - FEED_SEEN_FRESH_MS);
 
+    const hasStandaloneDiscount =
+      d.discountPercent > 0 ||
+      (d.originalPrice > d.salePrice &&
+        d.originalPrice > 0 &&
+        Math.round(((d.originalPrice - d.salePrice) / d.originalPrice) * 100) >= 1);
+
     if (d.hidden && hasMatch && hasDesc && !isUnavailableOutcome && !isDefaultedCategory && !staleUnseenInFeed) {
       if (staleMetadataUnavailable || staleSet.has(advId)) {
         const verifiedMs = d.lastVerified ? Date.parse(d.lastVerified) : NaN;
@@ -606,7 +655,7 @@ function evaluateAllowlistLifecycle(deals, promotions, {
       } else {
         unlockIds.push(d.productId);
       }
-    } else if (!d.hidden && (!hasMatch || isUnavailableOutcome || isDefaultedCategory) && !(d.originalPrice > d.salePrice)) {
+    } else if (!d.hidden && (!hasMatch || isUnavailableOutcome || isDefaultedCategory) && !hasStandaloneDiscount) {
       rehideIds.push(d.productId);
     }
   }
@@ -635,10 +684,18 @@ async function fetchPaged(baseUrl, headers, pathAndQuery, fetchFn = fetch) {
   return out;
 }
 
+function quotePostgrestInValue(rawId) {
+  const s = String(rawId ?? '');
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) {
+    throw new Error(`promo-match invalid product_id for PostgREST PATCH: ${JSON.stringify(rawId)}`);
+  }
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
 async function patchVisibilityBatch(baseUrl, headers, ids, hidden, _nowIso, fetchFn = fetch) {
-  const safeIds = ids.filter((id) => /^[\w:.-]+$/.test(id));
-  for (let i = 0; i < safeIds.length; i += 80) {
-    const chunk = safeIds.slice(i, i + 80).map((id) => `"${id}"`).join(',');
+  const validIds = (ids || []).map((id) => String(id ?? ''));
+  for (let i = 0; i < validIds.length; i += 80) {
+    const chunk = validIds.slice(i, i + 80).map(quotePostgrestInValue).join(',');
     const outcomeGuard = hidden
       ? '&discount_percent=eq.0'
       : '&or=(last_verify_outcome.is.null,last_verify_outcome.in.(ok-live,no-discount))';
@@ -750,10 +807,12 @@ module.exports = {
   HIGH_EV_ALLOWLIST_CAPS,
   HIGH_EV_LEGACY_ALLOWLIST,
   STALE_VERIFY_WINDOW_MS,
+  PDP_VOUCHER_CACHE_HORIZON_MS,
   extractAdvertiserId,
   extractExplicitSkuTokens,
   extractMaxSavingsCapEur,
   extractInlineMinSpend,
+  resolveEffectiveEurMinSpend,
   isPromotionApplicableToDeal,
   computeVoucherSavings,
   filterActivePromotions,

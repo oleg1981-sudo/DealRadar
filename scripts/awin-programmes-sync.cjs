@@ -155,14 +155,22 @@ function policy(p) {
 }
 
 function normalizeInvitation(a) {
-  const rawCountry = a?.primaryRegion?.countryCode ?? a?.countryCode ?? null;
-  const rawCurrency = a?.currencyCode ?? null;
+  const rawCountries = [a?.primaryRegion?.countryCode, a?.countryCode, a?.country]
+    .filter((v) => v != null && String(v).trim() !== '')
+    .map((v) => String(v).trim().toUpperCase());
+  const rawCurrencies = [a?.currencyCode, a?.currency]
+    .filter((v) => v != null && String(v).trim() !== '')
+    .map((v) => String(v).trim().toUpperCase());
+  const uniqCountries = [...new Set(rawCountries)];
+  const uniqCurrencies = [...new Set(rawCurrencies)];
   return {
     id: Number(a?.id ?? a?.advertiserId ?? 0),
     name: String(a?.name ?? a?.advertiserName ?? '').trim(),
     description: String(a?.description ?? ''),
-    country: rawCountry ? String(rawCountry).trim().toUpperCase() : null,
-    currency: rawCurrency ? String(rawCurrency).trim().toUpperCase() : null,
+    country: uniqCountries.length === 1 ? uniqCountries[0] : null,
+    currency: uniqCurrencies.length === 1 ? uniqCurrencies[0] : null,
+    rawCountries: uniqCountries,
+    rawCurrencies: uniqCurrencies,
     displayUrl: a?.displayUrl || a?.url || null,
     raw: a,
   };
@@ -181,6 +189,11 @@ function evaluateInvitation(inv, details = null) {
   const observedCountries = new Set(
     [
       inv.country,
+      inv.countryCode,
+      ...(Array.isArray(inv.rawCountries) ? inv.rawCountries : []),
+      inv.raw?.country,
+      inv.raw?.countryCode,
+      inv.raw?.primaryRegion?.countryCode,
       details?.programmeInfo?.primaryRegion?.countryCode,
       details?.programmeInfo?.countryCode,
       details?.primaryRegion?.countryCode,
@@ -191,12 +204,15 @@ function evaluateInvitation(inv, details = null) {
   );
   const epcField = details?.kpi?.epc;
   const aovField = details?.kpi?.averageOrderValue;
-  // Collect EVERY currency alias independently (never short-circuiting with `??`) so conflicting nested fields
-  // such as `{ currency: "EUR", currencyCode: "GBP" }` are always detected as a metadataConflict.
+  // Collect EVERY currency alias independently (never short-circuiting with `??`) across both normalized and raw invitation
+  // payloads so conflicting fields such as `{ currency: "GBP", currencyCode: "EUR" }` always flag `metadataConflict: true`.
   const observedCurrencies = new Set(
     [
       inv.currency,
       inv.currencyCode,
+      ...(Array.isArray(inv.rawCurrencies) ? inv.rawCurrencies : []),
+      inv.raw?.currency,
+      inv.raw?.currencyCode,
       details?.programmeInfo?.currencyCode,
       details?.programmeInfo?.currency,
       details?.currencyCode,

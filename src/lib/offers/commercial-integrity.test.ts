@@ -66,7 +66,7 @@ const {
   runBroadcastCycle,
   main: runPublishDealAlertsMain,
 } = req('../../../scripts/publish-deal-alerts.cjs');
-const { acceptInvitations, evaluateInvitation } = req('../../../scripts/awin-programmes-sync.cjs');
+const { acceptInvitations, evaluateInvitation, normalizeInvitation } = req('../../../scripts/awin-programmes-sync.cjs');
 const {
   finiteOrNull,
   normalizeAwinTransaction,
@@ -3147,5 +3147,561 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
       },
     });
     expect(nextCycleDeliveries).toBe(0);
+  });
+
+  it('rejects non-DE market locks, currency-first thresholds as fake discounts, spaced-dash/decimal exclusion interference, and oversized >32KB terms', async () => {
+    const item100 = makeDeal({
+      productId: 'awin:DE:adv19810:item-100',
+      productName: 'Philips Senseo Kaffeemaschine',
+      salePrice: 100,
+      originalPrice: 100,
+      discountPercent: 0,
+      currency: 'EUR',
+      hidden: false,
+    });
+    const item200 = makeDeal({ ...item100, productId: 'awin:DE:adv19810:item-200', salePrice: 200, originalPrice: 200 });
+    const item260 = makeDeal({ ...item100, productId: 'awin:DE:adv19810:item-260', salePrice: 260, originalPrice: 260 });
+
+    // 1. Austrian "Nur gültig in Österreich ab 150 EUR", Swiss "ab CHF 150", and explicit minSpend: 50 vs "Deutschland: ab 150 EUR"
+    const atLockedNorm = normalizePromotion({
+      id: 'at-only-eur',
+      advertiserId: '19810',
+      currency: 'EUR',
+      voucherCode: 'AT10',
+      title: '10 € Rabatt',
+      terms: 'Nur gültig in Österreich ab 150 EUR',
+    });
+    expect(atLockedNorm?.currency).toBe('NON_DE');
+    expect(atLockedNorm?.discount_value).toBeNull();
+
+    const persistedAtLocked = makePromo({
+      promotionId: 'at-only-persisted',
+      advertiserId: '19810',
+      code: 'AT10',
+      title: '10 € Rabatt',
+      terms: 'Nur gültig in Österreich ab 150 EUR',
+      discountType: 'fixed',
+      discountValue: 10,
+      minSpend: 150,
+      currency: 'EUR',
+    });
+    expect(isShopperOfferPromotion(persistedAtLocked)).toBe(false);
+    expect(isPromotionApplicableToDeal(item200, persistedAtLocked)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(item200, persistedAtLocked)).toBe(false);
+    expect(
+      resolveVerifiedOffer({ deal: item200, promotions: [persistedAtLocked], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(200);
+
+    const chfPrefixPromo = makePromo({
+      promotionId: 'chf-prefix-150',
+      advertiserId: '19810',
+      code: 'CHF10',
+      title: '10 € Rabatt',
+      terms: 'Nur gültig in der Schweiz ab CHF 150',
+      discountType: 'fixed',
+      discountValue: 10,
+      minSpend: null,
+      currency: 'EUR',
+    });
+    expect(isShopperOfferPromotion(chfPrefixPromo)).toBe(false);
+    expect(isPromotionApplicableToDeal(item100, chfPrefixPromo)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(item100, chfPrefixPromo)).toBe(false);
+    expect(
+      resolveVerifiedOffer({ deal: item100, promotions: [chfPrefixPromo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(100);
+
+    const conflictingStructuredMinDach = makePromo({
+      promotionId: 'dach-struct-50',
+      advertiserId: '19810',
+      code: 'DACH50',
+      title: '10% Rabatt',
+      terms: 'Schweiz: ab 50 CHF. Deutschland: ab 150 EUR',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: 50,
+      currency: 'EUR',
+    });
+    expect(isPromotionApplicableToDeal(item100, conflictingStructuredMinDach)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(item100, conflictingStructuredMinDach)).toBe(false);
+    expect(
+      resolveVerifiedOffer({
+        deal: item100,
+        promotions: [conflictingStructuredMinDach],
+        baseUrl: 'https://dealradar.me',
+      }).effectivePrice,
+    ).toBe(100);
+    expect(
+      resolveVerifiedOffer({
+        deal: item200,
+        promotions: [conflictingStructuredMinDach],
+        baseUrl: 'https://dealradar.me',
+      }).effectivePrice,
+    ).toBe(180);
+
+    // 2. Currency-first minimum spend ("Gutschein: Mindestbestellwert €150", "ab EUR150") never fabricates fixed discounts
+    const curFirstMbwNorm = normalizePromotion({
+      id: 'mbw-cur-first',
+      advertiserId: '19810',
+      title: 'Gutschein: Mindestbestellwert €150',
+      currency: 'EUR',
+      voucherCode: 'TEST10',
+    });
+    expect(curFirstMbwNorm?.discount_type).toBeNull();
+    expect(curFirstMbwNorm?.discount_value).toBeNull();
+    expect(curFirstMbwNorm?.min_spend).toBe(150);
+    const curFirstRuntime = makePromo({
+      promotionId: 'mbw-cur-first',
+      advertiserId: '19810',
+      code: 'TEST10',
+      title: 'Gutschein: Mindestbestellwert €150',
+      discountType: curFirstMbwNorm?.discount_type ?? null,
+      discountValue: curFirstMbwNorm?.discount_value ?? null,
+      minSpend: curFirstMbwNorm?.min_spend ?? null,
+      currency: 'EUR',
+    });
+    expect(
+      resolveVerifiedOffer({ deal: item260, promotions: [curFirstRuntime], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(260);
+
+    const abEur150Promo = makePromo({
+      promotionId: 'ab-eur150',
+      advertiserId: '19810',
+      code: 'EUR150CODE',
+      title: '10% Rabatt',
+      terms: 'ab EUR150',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+      currency: 'EUR',
+    });
+    expect(
+      resolveVerifiedOffer({ deal: item100, promotions: [abEur150Promo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(100);
+    expect(
+      resolveVerifiedOffer({ deal: item200, promotions: [abEur150Promo], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(180);
+
+    // 3. Bare minimum + spaced dash ("MBW 150 - Produkte ab 250€ sind ausgeschlossen") and decimal-dot exclusion ("ab250.00€")
+    const bareDashExclPromo = makePromo({
+      promotionId: 'bare-dash-excl',
+      advertiserId: '19810',
+      code: 'DASH10',
+      title: '10% Rabatt',
+      terms: 'MBW 150 - Produkte ab 250€ sind ausgeschlossen',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+    });
+    const dotDecimalExclPromo = makePromo({
+      promotionId: 'dot-dec-excl',
+      advertiserId: '19810',
+      code: 'DOT10',
+      title: '10% Rabatt',
+      terms: 'ab150€, Produkte ab250.00€ sind ausgeschlossen',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: null,
+    });
+    for (const p of [bareDashExclPromo, dotDecimalExclPromo]) {
+      expect(
+        resolveVerifiedOffer({ deal: item100, promotions: [p], baseUrl: 'https://dealradar.me' }).effectivePrice,
+        p.promotionId,
+      ).toBe(100);
+      expect(
+        resolveVerifiedOffer({ deal: item200, promotions: [p], baseUrl: 'https://dealradar.me' }).effectivePrice,
+        p.promotionId,
+      ).toBe(180);
+      expect(
+        resolveVerifiedOffer({ deal: item260, promotions: [p], baseUrl: 'https://dealradar.me' }).effectivePrice,
+        p.promotionId,
+      ).toBe(260);
+      expect(cjsPromoMatch.isPromotionApplicableToDeal(item100, p)).toBe(false);
+      expect(cjsPromoMatch.isPromotionApplicableToDeal(item200, p)).toBe(true);
+      expect(cjsPromoMatch.isPromotionApplicableToDeal(item260, p)).toBe(false);
+    }
+
+    // 4. Oversized >32,000-character terms fail closed across TS resolver, CJS matcher, and voucher hub
+    const oversizedMiddleNewsletterTerms = `${'Hinweis. '.repeat(3114)}zum Newsletter anmelden ${'Hinweis. '.repeat(500)}`;
+    expect(oversizedMiddleNewsletterTerms.length).toBeGreaterThan(32_000);
+    const oversizedNorm = normalizePromotion({
+      id: 'oversized-nl',
+      advertiserId: '19810',
+      voucherCode: 'OVER10',
+      title: '10% Rabatt',
+      terms: oversizedMiddleNewsletterTerms,
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    const oversizedRuntime = makePromo({
+      promotionId: 'oversized-nl',
+      advertiserId: '19810',
+      code: 'OVER10',
+      title: String(oversizedNorm?.title),
+      terms: (oversizedNorm?.terms as string) ?? null,
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    expect(isShopperOfferPromotion(oversizedRuntime)).toBe(false);
+    expect(isPromotionApplicableToDeal(item200, oversizedRuntime)).toBe(false);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(item200, oversizedRuntime)).toBe(false);
+    expect(
+      resolveVerifiedOffer({ deal: item200, promotions: [oversizedRuntime], baseUrl: 'https://dealradar.me' })
+        .effectivePrice,
+    ).toBe(200);
+  });
+
+  it('preserves WhatsApp recipient history across temporary recipient removal, handles null-price unavailable variants, understated integer totals, positive solar bindings, coffee bundles, and allowlist slash IDs', async () => {
+    // 1. WhatsApp recipient roster changes ([A, B] -> [A] -> [A, B]) never collapse v2 digests or replay to B
+    const broadcastDeals = [
+      {
+        product_id: 'awin:DE:adv19810:roster-1',
+        slug: 'roster-deal-1',
+        product_name: 'Shark Detect Pro',
+        shop_name: 'SharkNinja DE',
+        merchant_id: '19810',
+        sale_price: 219,
+        original_price: 299,
+        discount_percent: 27,
+        currency: 'EUR',
+        hidden: false,
+        last_verified: '2026-12-18T10:00:00Z',
+        last_verify_outcome: 'ok-live',
+      },
+    ];
+    const sentTo: string[] = [];
+    const mockWaFetch = async (_url: string, init?: RequestInit) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (body.to) sentTo.push(String(body.to));
+      return new Response('ok', { status: 200 });
+    };
+
+    const rosterCycle1 = await runBroadcastCycle({
+      deals: broadcastDeals,
+      promos: [],
+      prevMeta: null,
+      channels: {
+        waToken: 'wa-tok',
+        waPhoneId: 'phone-1',
+        waRecipients: ['491510000001', '491510000002'],
+        broadcastKeySalt: 'fixed-salt',
+      },
+      now: new Date('2026-12-18T12:00:00Z'),
+      fetchImpl: mockWaFetch,
+    });
+    expect(sentTo.sort()).toEqual(['491510000001', '491510000002']);
+
+    sentTo.length = 0;
+    const rosterCycle2 = await runBroadcastCycle({
+      deals: broadcastDeals,
+      promos: [],
+      prevMeta: rosterCycle1.meta,
+      channels: {
+        waToken: 'wa-tok',
+        waPhoneId: 'phone-1',
+        waRecipients: ['491510000001'],
+        broadcastKeySalt: 'fixed-salt',
+      },
+      now: new Date('2026-12-18T12:05:00Z'),
+      fetchImpl: mockWaFetch,
+    });
+    expect(sentTo).toEqual([]);
+    expect(rosterCycle2.meta.byChannel['awin:DE:adv19810:roster-1']).toHaveLength(2);
+
+    sentTo.length = 0;
+    await runBroadcastCycle({
+      deals: broadcastDeals,
+      promos: [],
+      prevMeta: rosterCycle2.meta,
+      channels: {
+        waToken: 'wa-tok',
+        waPhoneId: 'phone-1',
+        waRecipients: ['491510000001', '491510000002'],
+        broadcastKeySalt: 'fixed-salt',
+      },
+      now: new Date('2026-12-18T12:10:00Z'),
+      fetchImpl: mockWaFetch,
+    });
+    expect(sentTo).toEqual([]);
+
+    // Equal and older checkpoint revisions are both rejected identically to PostgreSQL trigger
+    expect(applyMonotonicCheckpoint({ revision: 7, ids: ['A', 'B'] }, { revision: 7, ids: ['A'] })).toEqual({
+      revision: 7,
+      ids: ['A', 'B'],
+    });
+    expect(applyMonotonicCheckpoint({ revision: 7, ids: ['A', 'B'] }, { ids: ['A'] })).toEqual({
+      revision: 7,
+      ids: ['A', 'B'],
+    });
+
+    // 2. Shopify `.json` variant with `available: false` and `price: null` hides as `out-of-stock`,
+    // and duplicate matching SKUs with opposing availability fail closed as `no-variant`
+    const nullPriceSoldOutDeal = {
+      product_id: 'awin:DE:adv1:null-price-oos',
+      merchant_sku: 'ABC',
+      sale_price: 200,
+      country: 'DE',
+      merchant_url: 'https://shop.example.de/products/item',
+    };
+    const nullPriceOosState = await liveState(nullPriceSoldOutDeal, async (url: string) => {
+      if (url.includes('.js?')) return { status: 503, url, json: null };
+      return {
+        status: 200,
+        url,
+        json: { product: { variants: [{ id: 1, sku: 'ABC', available: false, price: null }] } },
+      };
+    });
+    expect(nullPriceOosState.ok).toBe(true);
+    expect(nullPriceOosState.available).toBe(false);
+    expect(decide(nullPriceSoldOutDeal, nullPriceOosState)).toEqual({ hide: true, reason: 'out-of-stock' });
+
+    const duplicateOpposingSkuState = await liveState(nullPriceSoldOutDeal, async (url: string) => ({
+      status: 200,
+      url,
+      json: {
+        variants: [
+          { id: 1, sku: 'ABC', price: 20000, available: true },
+          { id: 2, sku: 'ABC', price: 21000, available: false },
+        ],
+      },
+    }));
+    expect(duplicateOpposingSkuState).toEqual({ error: 'no-variant' });
+
+    // 3. Understated integer `pagination.total` (0, 50, 100 on a 200-row page) fetches all 401 rows with `_complete: false`
+    const origFetch = globalThis.fetch;
+    try {
+      for (const understatedTotal of [0, 50, 100]) {
+        let reqs = 0;
+        globalThis.fetch = (async () => {
+          reqs++;
+          if (reqs === 1) {
+            return new Response(
+              JSON.stringify({
+                data: Array.from({ length: 200 }, (_, i) => ({
+                  id: `u1-${i + 1}`,
+                  advertiser: { id: 19810, name: 'SharkNinja DE' },
+                  title: '10% Rabatt',
+                })),
+                pagination: { total: understatedTotal },
+              }),
+              { status: 200 },
+            );
+          }
+          if (reqs === 2) {
+            return new Response(
+              JSON.stringify({
+                data: Array.from({ length: 200 }, (_, i) => ({
+                  id: `u2-${i + 1}`,
+                  advertiser: { id: 19810, name: 'SharkNinja DE' },
+                  title: '10% Rabatt',
+                })),
+                pagination: { total: 401 },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: [{ id: 'u3-401', advertiser: { id: 19810, name: 'SharkNinja DE' }, title: '10% Rabatt' }],
+              pagination: { total: 401 },
+            }),
+            { status: 200 },
+          );
+        }) as typeof fetch;
+
+        const fetched = await fetchAwinPromotions('2951525', 'tok', ['DE', 'AT', 'CH']);
+        expect(reqs).toBe(3);
+        expect(fetched).toHaveLength(401);
+        expect(fetched._complete).toBe(false);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 4. Solar index positive storage binding ignores USB-C cable and standalone PV200 accessory counts
+    const solar512Deals = [
+      makeDeal({
+        productId: 'awin:DE:adv1:usbc-1',
+        productName: 'Powerstation 1024Wh, 2 Stück USB-C Ladekabel',
+        salePrice: 512,
+      }),
+      makeDeal({
+        productId: 'awin:DE:adv1:pv200-1',
+        productName: 'EcoFlow Powerstation 1024Wh, 2 Stück PV200',
+        salePrice: 512,
+      }),
+      makeDeal({
+        productId: 'awin:DE:adv1:mit-usbc',
+        productName: 'Powerstation 1024Wh mit 2 Stück USB-C Ladekabel',
+        salePrice: 512,
+      }),
+    ];
+    for (const d of solar512Deals) {
+      expect(parseEnergyWh(d.productName), d.productName).toBe(1024);
+    }
+    const solar512Rows = buildSolarIndexRows(solar512Deals);
+    expect(solar512Rows).toHaveLength(3);
+    for (const r of solar512Rows) {
+      expect(r.eurPerKwh).toBe(500);
+    }
+
+    // 5. Coffee compatibility colons, multi-brand `für` lists, and appliance + starter consumable bundles
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Kaffeekapseln für Nespresso, Senseo & Dolce Gusto Maschinen',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('food-grocery');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Kaffeekapseln kompatibel mit: Nespresso / Senseo Maschinen',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('food-grocery');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Philips Senseo Select CSA230/50 mit 48 Kaffeepads',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('home-garden');
+    expect(
+      classifyCategory({
+        categoryName: 'Coffee',
+        productName: 'Nespresso Vertuo Pop mit 14 Kaffeekapseln',
+        advertiserName: 'Generic Merchant',
+      }).slug,
+    ).toBe('home-garden');
+
+    // 6. Full normalizeInvitation -> evaluateInvitation pipeline detects conflicting currency vs currencyCode
+    const normInv = normalizeInvitation({
+      id: 91236,
+      name: 'Conflicting Alias Store',
+      countryCode: 'DE',
+      currency: 'GBP',
+      currencyCode: 'EUR',
+      displayUrl: 'https://example.de',
+    });
+    const evalInv = evaluateInvitation(normInv, {
+      programmeInfo: { primaryRegion: { countryCode: 'DE' }, currencyCode: 'EUR', termsAndConditions: 'Standard' },
+      kpi: { averageOrderValue: 250, approvalPercentage: 85 },
+      commissionRange: [{ type: 'percentage', min: 3, max: 8, currency: 'EUR' }],
+    });
+    expect(evalInv.metadataConflict).toBe(true);
+    expect(evalInv.economicOk).toBe(false);
+
+    // 7. Enhanced feed rounded 0% normalization, slash-containing product_id PATCH support, and 960s PDP voucher horizon
+    const roundedEnhanced = normalizeEnhancedRow(
+      (k: string) =>
+        (
+          ({
+            availability: 'in_stock',
+            condition: 'new',
+            advertiser_id: '19810',
+            advertiser_name: 'SharkNinja DE',
+            id: 'X/1',
+            aw_deep_link: 'https://www.awin1.com/cread.php?awinmid=19810',
+            title: 'Shark Handstaubsauger',
+            description: 'Kompakt',
+            price: '70.05 EUR',
+            sale_price: '70.00 EUR',
+            google_product_category: 'Home & Garden',
+          }) as Record<string, string>
+        )[k] || '',
+      {
+        country: 'DE',
+        allowedCurrencies: new Set(['EUR']),
+        feedDescription: (s: string) => s || null,
+        fallbackCategory: () => ({ slug: 'home-garden', defaulted: false }),
+      },
+    );
+    expect(roundedEnhanced?.discount_percent).toBe(0);
+    expect(roundedEnhanced?.original_price).toBe(70);
+    expect(roundedEnhanced?.sale_price).toBe(70);
+
+    let slashPatchCount = 0;
+    let patchedUrl = '';
+    const slashRehideRes = await cjsPromoMatch.matchAndUnlockAllowlistDeals({
+      supabaseUrl: 'https://supa.example.co',
+      serviceRoleKey: 'srk-test',
+      allowlistIds: new Set(['19810']),
+      staleFeedAdvIds: new Set(),
+      now: new Date('2026-12-18T12:00:00Z'),
+      fetchFn: async (url: string, init?: RequestInit) => {
+        if (init?.method === 'PATCH') {
+          slashPatchCount++;
+          patchedUrl = url;
+          return new Response(null, { status: 204 });
+        }
+        if (url.includes('/rest/v1/merchant_promotions')) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              product_id: 'awin:DE:adv19810:X/1',
+              product_name: 'Shark Handstaubsauger',
+              description: 'Kompakt',
+              sale_price: 70,
+              original_price: 70.05,
+              discount_percent: 0,
+              currency: 'EUR',
+              hidden: false,
+              merchant_id: '19810',
+              last_updated: '2026-12-18T10:00:00Z',
+              last_verify_outcome: 'no-discount',
+              last_verified: '2026-12-18T10:00:00Z',
+            },
+          ]),
+          { status: 200 },
+        );
+      },
+    });
+    expect(slashRehideRes.rehidden).toBe(1);
+    expect(slashPatchCount).toBe(1);
+    expect(decodeURIComponent(patchedUrl)).toContain('"awin:DE:adv19810:X/1"');
+
+    // Voucher expiring in 5 minutes (<= 960s PDP cache horizon) never unlocks a hidden 0%-discount row
+    const horizonCheck = cjsPromoMatch.evaluateAllowlistLifecycle(
+      [
+        {
+          product_id: 'awin:DE:adv19810:horizon-120',
+          product_name: 'Shark Staubsauger',
+          description: 'Sauger',
+          sale_price: 120,
+          original_price: 120,
+          discount_percent: 0,
+          currency: 'EUR',
+          hidden: true,
+          merchant_id: '19810',
+          last_updated: '2026-12-18T11:00:00Z',
+          last_verify_outcome: 'no-discount',
+          last_verified: '2026-12-18T11:00:00Z',
+        },
+      ],
+      [
+        {
+          promotion_id: 'exp-5min',
+          advertiser_id: '19810',
+          code: 'SOON10',
+          title: '10% auf alles',
+          discount_type: 'percentage',
+          discount_value: 10,
+          currency: 'EUR',
+          ends_at: '2026-12-18T12:05:00Z',
+          status: 'active',
+        },
+      ],
+      { allowlistIds: new Set(['19810']), now: new Date('2026-12-18T12:00:00Z') },
+    );
+    expect(horizonCheck.unlockIds).toEqual([]);
   });
 });

@@ -120,11 +120,11 @@ const POST_COFFEE_NAME_OVERRIDES = [
 
 const NAME_CATEGORY_OVERRIDES = [...PRE_COFFEE_NAME_OVERRIDES, ...POST_COFFEE_NAME_OVERRIDES];
 
-// Allow `/`, `,`, `+`, `&` inside explicit compatibility lists ("kompatibel mit Nespresso / Senseo Maschinen",
-// "kompatibel mit Nespresso, Senseo & Dolce Gusto Maschinen") and `/`, `+`, `&` inside target/starter-pack tails
-// ("für Kaffeepads", "inkl. 14 Kapseln") so multi-brand compatibility lists never leave machine nouns in `primarySubject`.
+// Allow optional colons and `/`, `,`, `+`, `&` inside compatibility lists ("kompatibel mit: Nespresso / Senseo Maschinen",
+// "für Nespresso, Senseo & Dolce Gusto Maschinen") and strip bundled starter consumable tails ("mit 48 Kaffeepads",
+// "mit 14 Kaffeekapseln", "inkl. 14 Kapseln") so `primarySubject` isolates the primary product identity.
 const COFFEE_COMPAT_CLAUSE_RE =
-  /\b(?:(?:kompatibel\s+mit|passend\s+f(?:[üu]|ue)r|geeignet\s+f(?:[üu]|ue)r|compatible\s+with)\s+[^;|():]{1,140}|(?:inkl(?:usive|\.)?|f(?:[üu]|ue)r|for)\s+[^,;():|]{1,110})/gi;
+  /\b(?:(?:kompatibel\s+mit|passend\s+f(?:[üu]|ue)r|geeignet\s+f(?:[üu]|ue)r|compatible\s+with)\s*:?\s*[^;|()]{1,140}|(?:f(?:[üu]|ue)r|for)\s*:?\s*(?:[^;|()]{1,140}?\b(?:maschinen?|automaten?|vollautomaten?|kapselmaschinen?|padmaschinen?|systeme?)\b|[^,;():|]{1,110})|(?:inkl(?:usive|\.)?|including)\s*:?\s*[^,;():|]{1,110}|(?:mit|\+|plus)\s+(?:ca\.?\s*)?(?:\d+\s*(?:x\s*\d+\s*)?(?:st(?:[üu]|ue)ck\s+|stk\.?\s+|er\s+)?)(?:[a-zäöüß-]+\s+){0,2}(?:kaffeekapseln|kaffeepads|kaffeebohnen|kapseln|pads|pods?|capsules?|bohnen|probierpaket\w*|starter[-\s]*(?:set|paket)\w*)\b[^;|()]{0,60})/gi;
 
 const COFFEE_PRIMARY_HARDWARE_OR_CARE_RE =
   /\b(?:kaffeepadmaschine\w*|kapselmaschine\w*|padmaschine\w*|kaffeemaschine\w*|espressomaschine\w*|siebtr(?:[äa]|ae)ger\w*|kaffeevollautomat\w*|vollautomat\w*|coffee\s*makers?|espresso\s*makers?|milchaufsch(?:[äa]|ae)umer\w*|aeroccino\w*|kapselhalter\w*|kapselst(?:[äa]|ae)nder\w*|kapselspender\w*|padhalter\w*|paddose\w*|entkalker\w*|reinigungstabletten\b|wasserfilter\w*|(?:nespresso|dolce\s*gusto|tassimo|senseo|cafissimo)\b.*\b(?:maschine\w*|automat\w*|entkalker\w*))\b/i;

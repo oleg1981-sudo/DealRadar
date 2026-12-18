@@ -9,6 +9,7 @@
  *
  * Body (optional): { "countries": ["DE","FR"], "categories": ["electronics"] }
  */
+import { revalidateTag } from 'next/cache';
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchDealsAcrossProviders, initProviders } from '@/lib/providers/registry';
 import { upsertDeals, updateHistoricalLows } from '@/lib/db/deals.repo';
@@ -36,8 +37,20 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   }
 
-  let body: { countries?: CountryCode[]; categories?: CategorySlug[] } = {};
+  let body: { countries?: CountryCode[]; categories?: CategorySlug[]; revalidateOnly?: boolean; tags?: string[] } = {};
   try { body = await req.json(); } catch { /* empty body = full sync */ }
+
+  if (body.revalidateOnly) {
+    const allowedTags = new Set(['promotions', 'deals']);
+    const applied: string[] = [];
+    for (const tag of Array.isArray(body.tags) ? body.tags : ['promotions', 'deals']) {
+      if (allowedTags.has(tag)) {
+        revalidateTag(tag);
+        applied.push(tag);
+      }
+    }
+    return NextResponse.json({ ok: true, revalidatedTags: applied });
+  }
 
   const countries = body.countries ?? [...ACTIVE_COUNTRIES];
   const categories = body.categories ?? [...CATEGORY_SLUGS];

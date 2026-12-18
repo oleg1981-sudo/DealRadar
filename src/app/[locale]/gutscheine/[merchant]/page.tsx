@@ -1,15 +1,19 @@
 import { cache } from 'react';
 import type { Metadata } from 'next';
 import { headers } from 'next/headers';
-import { unstable_cache } from 'next/cache';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getTranslations, setRequestLocale } from 'next-intl/server';
-import { getAllActiveAndRevokedPromotionsResult, type MerchantPromotion } from '@/lib/db/promotions.repo';
-import { distinctShopsResult, queryDeals } from '@/lib/db/deals.repo';
+import type { MerchantPromotion } from '@/lib/db/promotions.repo';
+import { queryDeals } from '@/lib/db/deals.repo';
 import { supabaseConfigured } from '@/lib/db/supabase';
 import { isPromotionApplicableToDeal, resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
 import { partitionMerchantVoucherPromotions } from '@/lib/offers/voucher-hub';
+import {
+  loadFreshDistinctShops,
+  loadFreshHubPromotions,
+  loadFullPromotionsForAdvertisers,
+} from '@/lib/offers/voucher-hub-cache';
 import { VoucherBox } from '@/components/deals/VoucherBox';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 import { gaItemAttr } from '@/lib/analytics/items';
@@ -19,63 +23,11 @@ import { siteUrl } from '@/lib/utils/site-url';
 
 export const dynamic = 'force-dynamic';
 
-// Short-TTL (180s–300s) server cache for healthy (`ok: true`) raw promotions and distinct shop names
-// so unauthenticated or nonexistent merchant-slug requests never trigger repeated full-table Supabase scans,
-// while throwing on `!ok` so transient DB errors are never cached and keeping `Date.now()` voucher expiry dynamic.
-async function readHealthyAllPromotions(): Promise<MerchantPromotion[]> {
-  const res = await getAllActiveAndRevokedPromotionsResult();
-  if (!res.ok) {
-    throw new Error('[merchant-voucher-hub] promotions query failed');
-  }
-  return res.promotions;
-}
-
-async function readHealthyDistinctShops(): Promise<string[]> {
-  const res = await distinctShopsResult('DE');
-  if (!res.ok) {
-    throw new Error('[merchant-voucher-hub] distinct_shops query failed');
-  }
-  return res.shops;
-}
-
-const getCachedHealthyAllPromotions = unstable_cache(
-  readHealthyAllPromotions,
-  ['vouchers-hub-all-promotions'],
-  { revalidate: 180, tags: ['promotions'] },
+const getAllPromosForRequest = cache(() => loadFreshHubPromotions(Date.now()));
+const getDistinctShopsForRequest = cache(() => loadFreshDistinctShops(Date.now()));
+const getFullMerchantPromosForRequest = cache((key: string) =>
+  loadFullPromotionsForAdvertisers(key ? key.split(',').filter(Boolean) : []),
 );
-
-const getCachedHealthyDistinctShops = unstable_cache(
-  readHealthyDistinctShops,
-  ['vouchers-hub-distinct-shops-de'],
-  { revalidate: 300, tags: ['deals'] },
-);
-
-const getAllPromosForRequest = cache(async () => {
-  if (!supabaseConfigured()) {
-    return (await getAllActiveAndRevokedPromotionsResult()).promotions;
-  }
-  try {
-    return await getCachedHealthyAllPromotions();
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('incrementalCache missing')) {
-      return readHealthyAllPromotions();
-    }
-    throw err;
-  }
-});
-const getDistinctShopsForRequest = cache(async () => {
-  if (!supabaseConfigured()) {
-    return (await distinctShopsResult('DE')).shops;
-  }
-  try {
-    return await getCachedHealthyDistinctShops();
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('incrementalCache missing')) {
-      return readHealthyDistinctShops();
-    }
-    throw err;
-  }
-});
 
 async function mapConcurrent<T, R>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const results = new Array<R>(items.length);
@@ -151,20 +103,26 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
     getDistinctShopsForRequest(),
   ]);
   const base = siteUrl();
-  const matched = matchMerchantPromos(allPromos, params.merchant);
+  const compactMatched = matchMerchantPromos(allPromos, params.merchant);
   const matchedShopName = shops.find((s) => slugify(s) === params.merchant) ?? null;
-  const namedPromo = matched.find((p) => p.advertiserName);
-  const matchedAdvIds = [...new Set(matched.map((p) => p.advertiserId).filter(Boolean))];
+  const compactAdvIds = [...new Set(compactMatched.map((p) => p.advertiserId).filter(Boolean))];
   const advertiserIds =
-    matchedAdvIds.length > 0
-      ? matchedAdvIds
+    compactAdvIds.length > 0
+      ? compactAdvIds
       : /^\d+$/.test(params.merchant)
         ? [params.merchant]
         : [];
 
-  if (matched.length === 0 && !matchedShopName && advertiserIds.length === 0) {
+  if (compactMatched.length === 0 && !matchedShopName && advertiserIds.length === 0) {
     notFound();
   }
+
+  // Load full 32 KB merchant-scoped promotions ONLY for the matched advertiser IDs so full commercial terms,
+  // exclusions, and caps are preserved for deal matching while the shared slug index stays compact (<2 MiB).
+  const fullScopedPromos =
+    advertiserIds.length > 0 ? await getFullMerchantPromosForRequest(advertiserIds.join(',')) : [];
+  const matched = fullScopedPromos.length > 0 ? fullScopedPromos : compactMatched;
+  const namedPromo = matched.find((p) => p.advertiserName) ?? compactMatched.find((p) => p.advertiserName);
 
   const dealsByAdvertiser = new Map<string, Awaited<ReturnType<typeof queryDeals>>>();
   let scopedDeals = [] as Awaited<ReturnType<typeof queryDeals>>;

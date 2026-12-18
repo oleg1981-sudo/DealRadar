@@ -83,12 +83,14 @@ describe('13-locale pages, metadata & message parity', () => {
     const calcCode = fs.readFileSync(path.join(ROOT, 'src/components/tools/ChairFitCalculator.tsx'), 'utf8');
     expect(calcCode).toContain("useTranslations('chairFit')");
 
+    const hubCacheCode = fs.readFileSync(path.join(ROOT, 'src/lib/offers/voucher-hub-cache.ts'), 'utf8');
     const hubDirCode = fs.readFileSync(path.join(ROOT, 'src/app/[locale]/gutscheine/page.tsx'), 'utf8');
     const hubMerchCode = fs.readFileSync(path.join(ROOT, 'src/app/[locale]/gutscheine/[merchant]/page.tsx'), 'utf8');
-    expect(hubDirCode).toContain('unstable_cache');
-    expect(hubDirCode).toContain('if (!res.ok)');
-    expect(hubMerchCode).toContain('unstable_cache');
-    expect(hubMerchCode).toContain('if (!res.ok)');
+    expect(hubCacheCode).toContain('unstable_cache');
+    expect(hubCacheCode).toContain('if (!res.ok)');
+    expect(hubCacheCode).toContain('MAX_VOUCHER_HUB_SNAPSHOT_AGE_MS');
+    expect(hubDirCode).toContain('loadFreshHubPromotions');
+    expect(hubMerchCode).toContain('loadFreshHubPromotions');
   });
 
   it('resolves distinct localized metadata and dynamic setup/chair keys across all 13 locales via createTranslator', () => {

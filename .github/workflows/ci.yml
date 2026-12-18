@@ -63,3 +63,46 @@ jobs:
             -c "CREATE DATABASE dealradar_ci_clean;"
           SUPABASE_DB_URL="postgresql://postgres:postgres@127.0.0.1:5432/dealradar_ci_clean" node scripts/apply-schema.mjs
           SUPABASE_DB_URL="postgresql://postgres:postgres@127.0.0.1:5432/dealradar_ci_clean" node scripts/apply-schema.mjs
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d dealradar_ci_clean -v ON_ERROR_STOP=1 <<'SQL'
+            insert into public.ops_metrics (key, value, meta)
+            values ('published_alert_ids', 2, '{"revision": 2, "ids": ["p1", "p2"]}'::jsonb)
+            on conflict (key) do update set value = excluded.value, meta = excluded.meta, recorded_at = now();
+
+            -- Older (1), equal (2), and missing revision writes must all be rejected atomically:
+            insert into public.ops_metrics (key, value, meta)
+            values ('published_alert_ids', 1, '{"revision": 1, "ids": ["p1"]}'::jsonb)
+            on conflict (key) do update set value = excluded.value, meta = excluded.meta, recorded_at = now();
+            insert into public.ops_metrics (key, value, meta)
+            values ('published_alert_ids', 1, '{"revision": 2, "ids": ["p1"]}'::jsonb)
+            on conflict (key) do update set value = excluded.value, meta = excluded.meta, recorded_at = now();
+            insert into public.ops_metrics (key, value, meta)
+            values ('published_alert_ids', 0, '{"ids": []}'::jsonb)
+            on conflict (key) do update set value = excluded.value, meta = excluded.meta, recorded_at = now();
+
+            do $$
+            declare
+              v_rev text;
+              v_ids text;
+            begin
+              select meta->>'revision', (meta->'ids')::text into v_rev, v_ids
+              from public.ops_metrics where key = 'published_alert_ids';
+              if v_rev is distinct from '2' or v_ids is distinct from '["p1", "p2"]' then
+                raise exception 'monotonic checkpoint guard failed on stale/equal/missing revision: rev=% ids=%', v_rev, v_ids;
+              end if;
+            end $$;
+
+            -- Strictly newer revision (3) must advance cleanly:
+            insert into public.ops_metrics (key, value, meta)
+            values ('published_alert_ids', 3, '{"revision": 3, "ids": ["p1", "p2", "p3"]}'::jsonb)
+            on conflict (key) do update set value = excluded.value, meta = excluded.meta, recorded_at = now();
+
+            do $$
+            declare
+              v_rev text;
+            begin
+              select meta->>'revision' into v_rev from public.ops_metrics where key = 'published_alert_ids';
+              if v_rev is distinct from '3' then
+                raise exception 'monotonic checkpoint guard failed to advance on revision 3: rev=%', v_rev;
+              end if;
+            end $$;
+          SQL

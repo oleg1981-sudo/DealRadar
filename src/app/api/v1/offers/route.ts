@@ -3,9 +3,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDealBySlug, queryDeals } from '@/lib/db/deals.repo';
 import { lookupDealsByGtin } from '@/lib/db/gtin';
 import { queryPriceHistory, queryPriceHistoryBatch, type PricePoint } from '@/lib/db/price-history.repo';
-import { getJoinedProgrammeKpis } from '@/lib/db/programmes.repo';
+import * as programmesRepo from '@/lib/db/programmes.repo';
 import * as promotionsRepo from '@/lib/db/promotions.repo';
 import type { MerchantPromotion } from '@/lib/db/promotions.repo';
+import { supabaseConfigured } from '@/lib/db/supabase';
 import { rateLimitPublicApi } from '@/lib/cache/redis';
 import { isActiveCountry } from '@/lib/geo/countries';
 import { resolveVerifiedOffer } from '@/lib/offers/resolve-verified-offer';
@@ -125,6 +126,30 @@ export async function GET(req: NextRequest) {
       deals = byGtin.filter((d) => !d.hidden);
     } else {
       const candidateLimit = 80;
+      const loadKpisForOffers = async () => {
+        let hasResultFn = false;
+        try {
+          hasResultFn = typeof programmesRepo.getJoinedProgrammeKpisResult === 'function';
+        } catch {
+          hasResultFn = false;
+        }
+        if (hasResultFn) {
+          try {
+            const res = await programmesRepo.getJoinedProgrammeKpisResult();
+            if (supabaseConfigured() && !res.ok) secondaryReadFailed = true;
+            return res.kpis;
+          } catch {
+            if (supabaseConfigured()) secondaryReadFailed = true;
+            return new Map();
+          }
+        }
+        try {
+          return await programmesRepo.getJoinedProgrammeKpis();
+        } catch {
+          if (supabaseConfigured()) secondaryReadFailed = true;
+          return new Map();
+        }
+      };
       const [discountPool, highTicketPool, kpis] = await Promise.all([
         queryDeals({
           country: market,
@@ -142,7 +167,7 @@ export async function GET(req: NextRequest) {
           limit: candidateLimit,
           sort: 'price-desc',
         }),
-        getJoinedProgrammeKpis().catch(() => new Map()),
+        loadKpisForOffers(),
       ]);
       const deduped = new Map<string, NormalizedDeal>();
       for (const d of [...discountPool, ...highTicketPool]) {

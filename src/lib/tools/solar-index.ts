@@ -55,16 +55,15 @@ const ACCESSORY_PACK_TAIL_CLAUSE_RE =
   /(?:(?:\b(?:inkl(?:usive|\.)?|mit|including)\b|\+)\s*(?![^/;\n]*\b(?:speicher\w*|batterie\w*|akku\w*|powerstation\w*|lifepo4|lfp|solarbank\w*|\d{1,5}(?:[.,]\d{1,3})?\s*k?wh|\d{2,4}(?:[.,]\d)?\s*ah)\b)[^/;\n]*$)/i;
 
 const NON_BATTERY_SPEC_QUALIFIERS =
-  '(?:\\b(?:je(?:weils)?|[aà]|ca\\.?|inkl\\.?|mit)\\b|\\d{2,4}[-\\s]*w(?:p|att)?(?:[-\\s]+|\\b)|[a-z]{1,6}\\d{2,4}[a-z]?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
+  '(?:\\b(?:je(?:weils)?|[aà]|ca\\.?|inkl\\.?|mit|usb(?:[-\\s]*[abc234])?|typ[-\\s]*c)\\b|\\d{2,4}[-\\s]*w(?:p|att)?(?:[-\\s]+|\\b)|[a-z]{1,6}\\d{2,4}[a-z]?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
 
 const NON_BATTERY_ACCESSORY_NOUNS =
-  '(?:solarmodul\\w*|solarpanel\\w*|pv[-\\s]*modul\\w*|solarsaga\\w*|modul\\w*|panel\\w*|solarkabel\\w*|anschlusskabel\\w*|verl[äa]ngerungskabel\\w*|ladekabel\\w*|netzkabel\\w*|kabel\\w*|tragetasche\\w*|tasche\\w*|schutzh[üu]lle\\w*|adapter\\w*|montageset\\w*|montage\\w*|halterung\\w*|wandhalterung\\w*|solarhalterung\\w*|stecker\\w*|mc4\\b|schraub\\w*|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b|laderegler\\w*|(?:mikro|micro)[-\\s]*(?:wechselrichter|inverter)\\w*)';
+  '(?:pv\\d{2,4}[a-z]?\\b|solarmodul\\w*|solarpanel\\w*|pv[-\\s]*modul\\w*|solarsaga\\w*|modul\\w*|panel\\w*|solarkabel\\w*|anschlusskabel\\w*|verl[äa]ngerungskabel\\w*|ladekabel\\w*|netzkabel\\w*|kabel\\w*|tragetasche\\w*|tasche\\w*|schutzh[üu]lle\\w*|adapter\\w*|montageset\\w*|montage\\w*|halterung\\w*|wandhalterung\\w*|solarhalterung\\w*|stecker\\w*|mc4\\b|schraub\\w*|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b|laderegler\\w*|(?:mikro|micro)[-\\s]*(?:wechselrichter|inverter)\\w*)';
 
 const STORAGE_COUNT_TARGET_NOUN_RE =
-  /^\s*[-\s,/]*\b(?:speicher\w*|balkonspeicher\w*|solarspeicher\w*|stromspeicher\w*|batterie\w*|akku\w*|zusatzakku\w*|erweiterungsakku\w*|powerstation\w*|solarbank\w*|lifepo4|lfp)\b/i;
+  /^\s*[-\s,/]*\b(?:speicher\w*|balkonspeicher\w*|solarspeicher\w*|stromspeicher\w*|batterie\w*|akku\w*|zusatzakku\w*|erweiterungsakku\w*|powerstation\w*|solarbank\w*|lifepo4|lfp|\d{1,2}(?:[.,]\d)?\s*v\b|\d{1,5}(?:[.,]\d{1,3})?\s*k?wh\b|\d{2,4}(?:[.,]\d)?\s*ah\b)/i;
 
-const NON_STORAGE_IMMEDIATE_NOUN_RE =
-  /^\s*[-\s,]*[A-ZÄÖÜ][a-zäöüß]{3,}\b/;
+const PIECE_COUNT_END_OF_CLAUSE_RE = /^\s*(?:$|[,;|)/]|[-–—]\s)/;
 
 const NON_BATTERY_COUNT_FOLLOW_RE = new RegExp(
   `^\\s*${NON_BATTERY_SPEC_QUALIFIERS}${NON_BATTERY_ACCESSORY_NOUNS}`,
@@ -106,14 +105,14 @@ function extractPackCountMultiplier(text: string): number | null {
       const after = primaryClause.slice(m.index + m[0].length, m.index + m[0].length + 95);
       const before = primaryClause.slice(Math.max(0, m.index - 65), m.index);
       if (NON_BATTERY_COUNT_FOLLOW_RE.test(after) || NON_BATTERY_COUNT_PRECEDE_RE.test(before)) continue;
-      // When a bare `N Stück` follows an already-stated Wh/kWh capacity and immediately precedes a capitalized
-      // German noun that is NOT a battery/storage noun (e.g. "1024Wh, 2 Stück Tragetasche"), do not multiply storage.
-      const isBarePieceCount = !/er[-\s]*(?:set|pack|paket|bundle|packung)/i.test(m[0]) && !m[0].trim().startsWith('(');
-      const capacityAlreadyPrecedes = /\d\s*(?:kwh|wh|ah)\b/i.test(before);
+      // Require positive storage binding for piece counts (`N Stück` / `N Stk.` / `N pcs`):
+      // only multiply battery capacity when the piece count either terminates the storage clause
+      // (e.g. "Anker SOLIX F2000 Plus 2048Wh 2 Stück", "LiFePO4 12V 100Ah (2 Stück)") or immediately precedes
+      // an explicit storage noun / V / Wh / kWh / Ah unit (rejecting open-world accessories like "2 Stück USB-C Ladekabel", "2 Stück PV200").
+      const isWholeSetExpression = /er[-\s]*(?:set|pack|paket|bundle|packung)/i.test(m[0]);
       if (
-        isBarePieceCount &&
-        capacityAlreadyPrecedes &&
-        NON_STORAGE_IMMEDIATE_NOUN_RE.test(after) &&
+        !isWholeSetExpression &&
+        !PIECE_COUNT_END_OF_CLAUSE_RE.test(after) &&
         !STORAGE_COUNT_TARGET_NOUN_RE.test(after)
       ) {
         continue;

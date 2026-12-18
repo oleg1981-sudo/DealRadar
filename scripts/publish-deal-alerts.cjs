@@ -211,22 +211,15 @@ function sanitizeDestinationKey(rawKey, channels, legacyMap = null) {
   if (/^v2_[0-9a-f]{16}$/i.test(rest)) {
     const lower = `whatsapp:${rest.toLowerCase()}`;
     const lookup = legacyMap || buildLegacyWhatsappKeyMigrationMap(channels);
+    // Migrate ONLY when cryptographically proven against a known historical salt and recipient preimage;
+    // preserve unmatched v2 digests verbatim so temporarily removing a recipient never collapses delivery history.
     if (lookup.has(lower)) return lookup.get(lower);
-    const recipients = Array.isArray(channels?.waRecipients) ? channels.waRecipients : [];
-    if (recipients.length === 1) {
-      return whatsappDestinationKey(recipients[0], channels);
-    }
     return lower;
   }
   if (/^h_[0-9a-f]{16}$/i.test(rest)) {
     const lookup = legacyMap || buildLegacyWhatsappKeyMigrationMap(channels);
     const lower = `whatsapp:${rest.toLowerCase()}`;
     if (lookup.has(lower)) return lookup.get(lower);
-    const recipients = Array.isArray(channels?.waRecipients) ? channels.waRecipients : [];
-    // Single configured WhatsApp recipient: an older `whatsapp:h_<16hex>` maps unambiguously to that recipient.
-    if (recipients.length === 1) {
-      return whatsappDestinationKey(recipients[0], channels);
-    }
     return lower;
   }
   return whatsappDestinationKey(rest, channels);
@@ -235,9 +228,19 @@ function sanitizeDestinationKey(rawKey, channels, legacyMap = null) {
 function applyMonotonicCheckpoint(existingMeta, incomingMeta) {
   if (!incomingMeta || typeof incomingMeta !== 'object') return existingMeta;
   if (!existingMeta || typeof existingMeta !== 'object') return incomingMeta;
-  const oldRev = Number.isInteger(existingMeta.revision) ? existingMeta.revision : Number(existingMeta.revision);
-  const newRev = Number.isInteger(incomingMeta.revision) ? incomingMeta.revision : Number(incomingMeta.revision);
-  if (Number.isFinite(oldRev) && oldRev > 0 && (!Number.isFinite(newRev) || newRev < oldRev)) {
+  const oldRev =
+    typeof existingMeta.revision === 'number' && Number.isInteger(existingMeta.revision)
+      ? existingMeta.revision
+      : typeof existingMeta.revision === 'string' && /^\d+$/.test(existingMeta.revision)
+        ? Number(existingMeta.revision)
+        : NaN;
+  const newRev =
+    typeof incomingMeta.revision === 'number' && Number.isInteger(incomingMeta.revision)
+      ? incomingMeta.revision
+      : typeof incomingMeta.revision === 'string' && /^\d+$/.test(incomingMeta.revision)
+        ? Number(incomingMeta.revision)
+        : NaN;
+  if (Number.isFinite(oldRev) && oldRev >= 0 && (!Number.isFinite(newRev) || newRev <= oldRev)) {
     return existingMeta;
   }
   return incomingMeta;
@@ -478,23 +481,15 @@ async function runBroadcastCycle({
     }
   }
 
-  // Reconcile any multi-recipient unrecognized legacy `whatsapp:h_<16hex>` or rotated-salt `whatsapp:v2_<16hex>` records:
+  // Reconcile any unmigrated legacy `whatsapp:h_<16hex>` records while preserving all `whatsapp:v2_*` digests verbatim:
   // - If `pid` was already fully completed (`prevIds.includes(pid)`), mark current `whatsapp:v2_*` recipients completed.
   // - Otherwise isolate ambiguous partial WhatsApp targets in `abandoned` so no already-messaged recipient is double-sent.
   const activeWaDestKeys = activeDestKeys.filter((k) => k.startsWith('whatsapp:v2_'));
-  const activeWaSet = new Set(activeWaDestKeys);
   if (activeWaDestKeys.length > 0) {
     for (const [pid, list] of Object.entries(byChannel)) {
       const hasUnmigratedLegacyHash = list.some((k) => /^whatsapp:h_[0-9a-f]{16}$/i.test(k));
-      const storedWaV2 = list.filter((k) => /^whatsapp:v2_[0-9a-f]{16}$/i.test(k));
-      const hasUnrecognizedRotatedSaltSet =
-        storedWaV2.length > 0 && !storedWaV2.some((k) => activeWaSet.has(k));
-      if (!hasUnmigratedLegacyHash && !hasUnrecognizedRotatedSaltSet) continue;
-      const filtered = list.filter((k) => {
-        if (/^whatsapp:h_[0-9a-f]{16}$/i.test(k)) return false;
-        if (hasUnrecognizedRotatedSaltSet && /^whatsapp:v2_[0-9a-f]{16}$/i.test(k)) return false;
-        return true;
-      });
+      if (!hasUnmigratedLegacyHash) continue;
+      const filtered = list.filter((k) => !/^whatsapp:h_[0-9a-f]{16}$/i.test(k));
       sanitizedLegacyKeys = true;
       if (prevIds.includes(pid)) {
         byChannel[pid] = [...new Set([...filtered, ...activeWaDestKeys])];

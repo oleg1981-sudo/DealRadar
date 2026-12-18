@@ -52,9 +52,24 @@ export async function GET(req: Request) {
     });
   }
 
+  const nowMs = Date.now();
+  const liveVerifyFreshMs = 7 * 24 * 3600 * 1000;
+  const isLiveVerifiedOffer = (d: (typeof highTicket)[number]): boolean => {
+    const outcomeOk = d.lastVerifyOutcome === 'ok-live' || d.lastVerifyOutcome === 'no-discount';
+    const verifiedMs = d.lastVerified ? Date.parse(d.lastVerified) : NaN;
+    return (
+      outcomeOk &&
+      Number.isFinite(verifiedMs) &&
+      verifiedMs >= nowMs - liveVerifyFreshMs &&
+      verifiedMs <= nowMs + 300_000
+    );
+  };
+
   const deduped = new Map<string, (typeof highTicket)[number]>();
   for (const d of [...highTicket, ...topDiscount]) {
-    if (!isJunkOffer(d) && !deduped.has(d.productId)) deduped.set(d.productId, d);
+    if (!d.hidden && !isJunkOffer(d) && isLiveVerifiedOffer(d) && !deduped.has(d.productId)) {
+      deduped.set(d.productId, d);
+    }
   }
   const topDeals = rankDealsByYield([...deduped.values()], {
     kpiMap: kpis,
