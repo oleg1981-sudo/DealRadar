@@ -5392,4 +5392,337 @@ describe('commercial integrity across taxonomy, voucher matching, live verifiers
       ).toEqual({ slug: expectedCat, defaulted: false });
     }
   });
+
+  it('closes abbreviated Nachlass/post-exclusion caps, comma market lists, VAT/colon spend minimums, product-level/object JSON-LD itemCondition, 1-cent SKU conflicts, non-DE clause scoping, contradictory DB persistence, dp1 promo attribution, solar PV bundles, and botanical/CO2 capsule taxonomy', async () => {
+    const reconcileModule = req('../../../scripts/awin-reconcile.cjs');
+    const { decorateAffiliateUrl } = await import('@/lib/utils/affiliate');
+
+    const deal100 = makeDeal({ productId: 'awin:DE:adv19810:sofa-100', productName: 'Design Sofa Grau', merchantId: '19810', salePrice: 100, originalPrice: 100, discountPercent: 0, currency: 'EUR' });
+    const deal10001 = makeDeal({ productId: 'awin:DE:adv19810:sofa-10001', productName: 'Design Sofa Grau', merchantId: '19810', salePrice: 100.01, originalPrice: 100.01, discountPercent: 0, currency: 'EUR' });
+    const deal150 = makeDeal({ productId: 'awin:DE:adv19810:sofa-150', productName: 'Design Sofa Grau', merchantId: '19810', salePrice: 150, originalPrice: 150, discountPercent: 0, currency: 'EUR' });
+    const deal2000 = makeDeal({ productId: 'awin:DE:adv19810:ebike-2000', productName: 'E-Bike Pro', merchantId: '19810', salePrice: 2000, originalPrice: 2000, discountPercent: 0, currency: 'EUR' });
+
+    // 1. Abbreviated `max. Nachlass:` and post-exclusion `max. 50 € Ersparnis` caps clamp €2,000 item to €1,950
+    for (const capTitle of [
+      '10% Rabatt, max. 50 € Ersparnis',
+      '10% Rabatt, max. Nachlass: 50 €',
+      '10% Rabatt, ausgenommen Österreich, max. 50 € Ersparnis',
+    ]) {
+      const n = normalizePromotion({
+        id: `cap-w16-${capTitle.slice(0, 12)}`,
+        advertiserId: '19810',
+        voucherCode: 'CAP50',
+        title: capTitle,
+        currency: 'EUR',
+      });
+      const promo = makePromo({
+        promotionId: String(n?.promotion_id),
+        advertiserId: '19810',
+        code: 'CAP50',
+        title: capTitle,
+        discountType: n?.discount_type ?? 'percentage',
+        discountValue: n?.discount_value ?? 10,
+        currency: 'EUR',
+      });
+      expect(resolveVerifiedOffer({ deal: deal2000, promotions: [promo], baseUrl: 'https://dealradar.me' }).effectivePrice, capTitle).toBe(1950);
+    }
+
+    // 2. Comma-separated shared market lists (`DE, AT und CH:`, `Deutschland, Österreich:`) retain €150 floor
+    for (const terms of [
+      'Deutschland und Österreich: ab 150 EUR. MBW 50 EUR.',
+      'DE, AT und CH: ab €150',
+      'Deutschland, Österreich: ab 150 EUR. MBW 50 EUR.',
+    ]) {
+      const n = normalizePromotion({
+        id: `mlist-${terms.slice(0, 8)}`,
+        advertiserId: '19810',
+        voucherCode: 'ML150',
+        title: '10% Rabatt',
+        terms,
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+      });
+      expect(n?.min_spend, terms).toBe(150);
+      const promo = makePromo({
+        promotionId: String(n?.promotion_id),
+        advertiserId: '19810',
+        code: 'ML150',
+        title: '10% Rabatt',
+        terms,
+        discountType: 'percentage',
+        discountValue: 10,
+        minSpend: n?.min_spend ?? null,
+        currency: 'EUR',
+      });
+      expect(resolveVerifiedOffer({ deal: deal100, promotions: [promo], baseUrl: 'https://dealradar.me' }).effectivePrice, terms).toBe(100);
+      expect(resolveVerifiedOffer({ deal: deal150, promotions: [promo], baseUrl: 'https://dealradar.me' }).effectivePrice, terms).toBe(135);
+    }
+
+    // 3. Colon-separated strict comparator (`Bestellwert: über 100 €`) and VAT abbreviation (`Mindestbestellwert (inkl. MwSt.) 150 €`)
+    const colonOverNorm = normalizePromotion({
+      id: 'colon-over-100',
+      advertiserId: '19810',
+      voucherCode: 'OVER100',
+      title: '10% Rabatt',
+      terms: 'Bestellwert: über 100 €',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    expect(colonOverNorm?.min_spend).toBe(100.01);
+    const colonOverPromo = makePromo({
+      promotionId: 'colon-over-100',
+      advertiserId: '19810',
+      code: 'OVER100',
+      title: '10% Rabatt',
+      terms: 'Bestellwert: über 100 €',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: colonOverNorm?.min_spend ?? null,
+      currency: 'EUR',
+    });
+    expect(resolveVerifiedOffer({ deal: deal100, promotions: [colonOverPromo], baseUrl: 'https://dealradar.me' }).effectivePrice).toBe(100);
+    expect(resolveVerifiedOffer({ deal: deal10001, promotions: [colonOverPromo], baseUrl: 'https://dealradar.me' }).effectivePrice).toBe(90.01);
+
+    const vatMinNorm = normalizePromotion({
+      id: 'vat-min-150',
+      advertiserId: '19810',
+      voucherCode: 'VAT150',
+      title: '10% Rabatt',
+      terms: 'Mindestbestellwert (inkl. MwSt.) 150 €',
+      discountType: 'percentage',
+      discountValue: 10,
+      currency: 'EUR',
+    });
+    expect(vatMinNorm?.min_spend).toBe(150);
+    const vatMinPromo = makePromo({
+      promotionId: 'vat-min-150',
+      advertiserId: '19810',
+      code: 'VAT150',
+      title: '10% Rabatt',
+      terms: 'Mindestbestellwert (inkl. MwSt.) 150 €',
+      discountType: 'percentage',
+      discountValue: 10,
+      minSpend: vatMinNorm?.min_spend ?? null,
+      currency: 'EUR',
+    });
+    expect(resolveVerifiedOffer({ deal: deal100, promotions: [vatMinPromo], baseUrl: 'https://dealradar.me' }).effectivePrice).toBe(100);
+    expect(resolveVerifiedOffer({ deal: deal150, promotions: [vatMinPromo], baseUrl: 'https://dealradar.me' }).effectivePrice).toBe(135);
+
+    // 4. Negated foreign market in title (`20% Rabatt (nicht für AT)`) matches German products in BOTH TS and CJS matchers
+    const negAtNorm = normalizePromotion({
+      id: 'neg-at-match',
+      advertiserId: '19810',
+      voucherCode: 'DE20',
+      title: '20% Rabatt (nicht für AT)',
+      currency: 'EUR',
+    });
+    const negAtPromo = makePromo({
+      promotionId: 'neg-at-match',
+      advertiserId: '19810',
+      code: 'DE20',
+      title: '20% Rabatt (nicht für AT)',
+      discountType: negAtNorm?.discount_type ?? null,
+      discountValue: negAtNorm?.discount_value ?? null,
+      currency: negAtNorm?.currency ?? 'EUR',
+    });
+    expect(isPromotionApplicableToDeal(deal100, negAtPromo)).toBe(true);
+    expect(cjsPromoMatch.isPromotionApplicableToDeal(deal100, negAtPromo)).toBe(true);
+    expect(resolveVerifiedOffer({ deal: deal100, promotions: [negAtPromo], baseUrl: 'https://dealradar.me' }).effectivePrice).toBe(80);
+
+    // 5. Order-independent coordinated market locks AND clause-scoped foreign-only locks
+    for (const sharedOnly of ['Valid for Germany and Austria only', 'Valid for Austria and Germany only']) {
+      const n = normalizePromotion({
+        id: `shared-only-${sharedOnly.slice(10, 18)}`,
+        advertiserId: '19810',
+        voucherCode: 'DEAT',
+        title: '10% Rabatt',
+        terms: sharedOnly,
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+      });
+      expect(n?.currency, sharedOnly).toBe('EUR');
+      expect(n?.discount_value, sharedOnly).toBe(10);
+    }
+    for (const lockedForeign of [
+      'Nur gültig für Kunden aus Österreich. Lieferung nach Deutschland und Österreich möglich.',
+      'Nur für Kunden aus Österreich. Versandkostenfrei ab 50 € innerhalb Deutschlands.',
+      'Only valid for customers in Austria. Ships from Germany.',
+    ]) {
+      const n = normalizePromotion({
+        id: `locked-at-${lockedForeign.slice(0, 12)}`,
+        advertiserId: '19810',
+        voucherCode: 'ATLOCK',
+        title: '10% Rabatt',
+        terms: lockedForeign,
+        discountType: 'percentage',
+        discountValue: 10,
+        currency: 'EUR',
+      });
+      expect(n?.currency, lockedForeign).toBe('NON_DE');
+      expect(n?.discount_value, lockedForeign).toBeNull();
+    }
+
+    // 6. Structured-only and percentage-accompanied contradictory fixed-vs-cap rows stay excluded after DB round-trip
+    for (const rawContra of [
+      {
+        id: 'contra-struct',
+        advertiserId: '19810',
+        voucherCode: 'CSTRUCT',
+        title: 'Aktion',
+        terms: 'Maximaler Rabatt: €10',
+        discountType: 'fixed',
+        discountValue: 20,
+        currency: 'EUR',
+      },
+      {
+        id: 'contra-cotton',
+        advertiserId: '19810',
+        voucherCode: 'CCOTTON',
+        title: '20 € Rabatt',
+        terms: 'Maximaler Rabatt: €10. 100% Baumwolle.',
+        currency: 'EUR',
+      },
+    ]) {
+      const ingested = normalizePromotion(rawContra);
+      expect(ingested?.discount_type, rawContra.id).toBeNull();
+      expect(ingested?.discount_value, rawContra.id).toBeNull();
+      expect(ingested?.status, rawContra.id).toBe('ineligible');
+      // Even if a downstream row were forced to status:'active', persisted terms & text cap check fail closed!
+      const persistedAsActive = makePromo({
+        promotionId: String(ingested?.promotion_id),
+        advertiserId: '19810',
+        code: rawContra.voucherCode,
+        title: rawContra.title,
+        terms: ingested?.terms ?? rawContra.terms,
+        discountType: ingested?.discount_type ?? null,
+        discountValue: ingested?.discount_value ?? null,
+        status: 'active',
+        currency: 'EUR',
+      });
+      expect(isShopperOfferPromotion(persistedAsActive), rawContra.id).toBe(false);
+      expect(partitionMerchantVoucherPromotions([persistedAsActive], Date.now()).active, rawContra.id).toHaveLength(0);
+      expect(cjsPromoMatch.isPromotionApplicableToDeal(deal150, persistedAsActive), rawContra.id).toBe(false);
+    }
+
+    // 7. Product-level / variant-level / @id-object itemCondition AND 1-cent duplicate-SKU price conflicts fail closed
+    for (const badConditionHtml of [
+      `<script type="application/ld+json">${JSON.stringify({ '@type': 'Product', sku: 'SKU-U', itemCondition: 'https://schema.org/UsedCondition', offers: { '@type': 'Offer', price: 100, priceCurrency: 'EUR', availability: 'https://schema.org/InStock' } })}</script>`,
+      `<script type="application/ld+json">${JSON.stringify({ '@type': 'Product', sku: 'SKU-U', itemCondition: 'https://schema.org/RefurbishedCondition', offers: { '@type': 'Offer', price: 100, priceCurrency: 'EUR', availability: 'https://schema.org/InStock' } })}</script>`,
+      `<script type="application/ld+json">${JSON.stringify({ '@type': 'Product', sku: 'SKU-U', itemCondition: 'https://schema.org/DamagedCondition', offers: { '@type': 'Offer', price: 100, priceCurrency: 'EUR', availability: 'https://schema.org/InStock' } })}</script>`,
+      `<script type="application/ld+json">${JSON.stringify({ '@type': 'Product', offers: { '@type': 'Offer', sku: 'SKU-U', price: 100, priceCurrency: 'EUR', availability: 'https://schema.org/InStock', itemCondition: { '@id': 'https://schema.org/UsedCondition' } } })}</script>`,
+      `<script type="application/ld+json">${JSON.stringify({ '@type': 'Product', sku: 'SKU-U', itemCondition: 'https://schema.org/UsedCondition', offers: { '@type': 'Offer', price: 100, priceCurrency: 'EUR', availability: 'https://schema.org/InStock', itemCondition: 'https://schema.org/NewCondition' } })}</script>`,
+    ]) {
+      expect(extractHtmlOfferState(badConditionHtml, { merchant_sku: 'SKU-U', sale_price: 100, currency: 'EUR' })).toEqual({
+        error: 'no-price',
+      });
+    }
+    for (const [p1, p2] of [
+      [99.98, 99.99],
+      [99.99, 100.0],
+    ]) {
+      const centConflictHtml = `<script type="application/ld+json">${JSON.stringify({
+        '@type': 'Product',
+        offers: [
+          { '@type': 'Offer', sku: 'SKU-CENT', price: p1, priceCurrency: 'EUR', availability: 'https://schema.org/InStock' },
+          { '@type': 'Offer', sku: 'SKU-CENT', price: p2, priceCurrency: 'EUR', availability: 'https://schema.org/InStock' },
+        ],
+      })}</script>`;
+      expect(
+        extractHtmlOfferState(centConflictHtml, { merchant_sku: 'SKU-CENT', sale_price: 100, currency: 'EUR' }),
+        `${p1} vs ${p2}`,
+      ).toEqual({ error: 'no-price' });
+    }
+
+    // 8. Reconcile: secondary deals lookup 503 omits product_id, normalizeAwinTransaction verifies digest equality, and dp1 promo reconciliation joins per promotion
+    const secondaryFailPayloads: Record<string, unknown>[] = [];
+    let dealsCall = 0;
+    await reconcileModule.upsertTransactionsResilient(
+      'https://supa.example.co',
+      { apikey: 'k', Authorization: 'Bearer k' },
+      [{ transaction_id: 'tx-stale-503', product_id: 'awin:DE:adv19810:stale', network: 'awin', commission_earned: 8, status: 'approved' }],
+      async (url: string, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          secondaryFailPayloads.push(JSON.parse(String(init.body))[0]);
+          return new Response(null, { status: 201 });
+        }
+        if (url.includes('/deals?')) {
+          dealsCall++;
+          if (dealsCall === 1) return new Response('[]', { status: 200 });
+          return new Response('db unavailable', { status: 503 });
+        }
+        if (url.includes('/transactions?')) {
+          return new Response(JSON.stringify([{ transaction_id: 'tx-stale-503', product_id: 'awin:DE:adv19810:valid' }]), { status: 200 });
+        }
+        return new Response('[]', { status: 200 });
+      },
+    );
+    expect(secondaryFailPayloads[0] && 'product_id' in secondaryFailPayloads[0]).toBe(false);
+
+    const longPid = `awin:DE:adv19810:${'z'.repeat(58)}`;
+    const clickTok = 'abc123def456';
+    const opaqueRef = new URL(
+      decorateAffiliateUrl({ shopUrl: 'https://www.awin1.com/', source: 'awin', productId: longPid, clickId: clickTok }),
+    ).searchParams.get('clickref2');
+    const badLookupNorm = reconcileModule.normalizeAwinTransaction(
+      { id: 9991, advertiserId: 19810, commissionStatus: 'approved', commissionAmount: { amount: 5, currency: 'EUR' }, clickRefs: { clickRef2: opaqueRef } },
+      { productIdByClickId: new Map([[clickTok, 'awin:DE:adv19810:wrong-product']]) },
+    );
+    expect(badLookupNorm.product_id).toBeNull();
+
+    const dp1Url1 = decorateAffiliateUrl({ shopUrl: 'https://www.awin1.com/cread.php?awinmid=19810', source: 'awin', category: 'voucher', channel: 'voucher', clickId: 'promoClickOne123456' });
+    const dp1Url2 = decorateAffiliateUrl({ shopUrl: 'https://www.awin1.com/cread.php?awinmid=19810', source: 'awin', category: 'voucher', channel: 'voucher', clickId: 'promoClickTwo654321' });
+    const dp1Ref1 = new URL(dp1Url1).searchParams.get('clickref2');
+    const dp1Ref2 = new URL(dp1Url2).searchParams.get('clickref2');
+    expect(dp1Ref1).toBe('dp1:promoClickOne123456');
+    expect(dp1Ref2).toBe('dp1:promoClickTwo654321');
+    const resolvedPromoTxs = await reconcileModule.resolveOpaqueTransactionReferences(
+      'https://supa.example.co',
+      { apikey: 'k', Authorization: 'Bearer k' },
+      [
+        { transaction_id: 'tx-p1', advertiser_id: '19810', clickref2: dp1Ref1, product_id: null, commission_earned: 10, currency: 'EUR', status: 'approved' },
+        { transaction_id: 'tx-p2', advertiser_id: '19810', clickref2: dp1Ref2, product_id: null, commission_earned: 4, currency: 'EUR', status: 'pending' },
+      ],
+      async (url: string) => {
+        if (url.includes('/outbound_clicks?')) {
+          return new Response(
+            JSON.stringify([
+              { click_id: 'promoClickOne123456', product_id: null, slug: 'promo:p1', advertiser_id: '19810' },
+              { click_id: 'promoClickTwo654321', product_id: null, slug: 'promo:p2', advertiser_id: '19810' },
+            ]),
+            { status: 200 },
+          );
+        }
+        return new Response('[]', { status: 200 });
+      },
+    );
+    expect(resolvedPromoTxs._promoIdByTxId.get('tx-p1')).toBe('p1');
+    expect(resolvedPromoTxs._promoIdByTxId.get('tx-p2')).toBe('p2');
+    const promoSummary = reconcileModule.summarizePromotionLedger(
+      resolvedPromoTxs,
+      resolvedPromoTxs._promoIdByTxId,
+      new Map([['p1', 5], ['p2', 3]]),
+    );
+    expect(promoSummary).toEqual([
+      { promotionId: 'p1', clicks: 5, pendingEur: 0, approvedEur: 10, declinedEur: 0, transactions: 1 },
+      { promotionId: 'p2', clicks: 3, pendingEur: 4, approvedEur: 0, declinedEur: 0, transactions: 1 },
+    ]);
+
+    // 9. Solar PV / multi-word cable accessory bundles never double capacity
+    expect(parseEnergyWh('Powerstation 1024Wh, 2er Set 400W Photovoltaikmodule')).toBe(1024);
+    expect(parseEnergyWh('Powerstation 1024Wh, 2 Stück Akku USB-C auf USB-C Ladekabel')).toBe(1024);
+    expect(parseEnergyWh('Powerstation 1024Wh, 2 Stück Batteriemodule')).toBe(2048);
+
+    // 10. Non-medical CO2 capsules and hair/chain/fragrance/vanilla/sewing oils preserve their real feed categories
+    expect(classifyCategory({ categoryName: 'Kitchen & Dining', productName: 'CO2 Kapseln 120 Stück', advertiserName: 'Shop' })).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(classifyCategory({ categoryName: 'Home & Garden > Kitchen & Dining', productName: 'CO2 Kapseln 120 Stück', advertiserName: 'Shop' })).toEqual({ slug: 'home-garden', defaulted: false });
+    expect(classifyCategory({ categoryName: '', productName: 'CO2 Kapseln 120 Stück', advertiserName: 'Shop' }).slug).not.toBe('health');
+    expect(classifyCategory({ categoryName: 'Hair Care', productName: 'Haaröl Tropfen 50ml', advertiserName: 'Shop' })).toEqual({ slug: 'beauty', defaulted: false });
+    expect(classifyCategory({ categoryName: 'Bicycle Accessories', productName: 'Kettenöl Tropfen 100ml', advertiserName: 'Shop' })).toEqual({ slug: 'sports', defaulted: false });
+    expect(classifyCategory({ categoryName: 'Home Fragrance', productName: 'Duftöl Tropfen', advertiserName: 'Shop' })).toEqual({ slug: 'beauty', defaulted: false });
+    expect(classifyCategory({ categoryName: 'Food', productName: 'Vanilleextrakt Pulver', advertiserName: 'Shop' })).toEqual({ slug: 'food-grocery', defaulted: false });
+    expect(classifyCategory({ categoryName: 'Home & Garden', productName: 'Nähmaschinenöl Tropfen', advertiserName: 'Shop' })).toEqual({ slug: 'home-garden', defaulted: false });
+  });
 });

@@ -35,3 +35,23 @@ export function gaItem(deal: NormalizedDeal): GaItem {
 export function gaItemAttr(deal: NormalizedDeal): string {
   return JSON.stringify({ ...gaItem(deal), currency: deal.currency });
 }
+
+/**
+ * Consent-gated GA4 item payload for promotion-only outbound voucher clicks (no matched deal).
+ * Uses an explicit `promo:<promotionId>` identifier and omits `price` so no product association
+ * or synthetic price is ever fabricated, while keeping `affiliate_network: 'awin'` available for
+ * GA4 Measurement Protocol `clickref3` link decoration when analytics consent is granted.
+ */
+export function gaPromoItemAttr(
+  promo: { promotionId: string; title: string; currency?: string | null },
+  merchantName: string,
+): string {
+  return JSON.stringify({
+    item_id: `promo:${promo.promotionId}`,
+    item_name: (promo.title || promo.promotionId).slice(0, 100),
+    item_brand: merchantName,
+    item_category: 'voucher',
+    affiliate_network: 'awin',
+    currency: (promo.currency || 'EUR').trim().toUpperCase(),
+  });
+}

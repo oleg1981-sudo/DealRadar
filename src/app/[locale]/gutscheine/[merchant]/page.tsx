@@ -16,9 +16,9 @@ import {
   resolveMerchantVoucherHubData,
 } from '@/lib/offers/voucher-hub-cache';
 import { VoucherBox } from '@/components/deals/VoucherBox';
-import { DealGoButton } from '@/components/deals/DealGoButton';
+import { MerchantHubDealOffer } from '@/components/deals/MerchantHubDealOffer';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
-import { gaItemAttr } from '@/lib/analytics/items';
+import { gaItemAttr, gaPromoItemAttr } from '@/lib/analytics/items';
 import { formatPrice } from '@/lib/utils/format';
 import { siteUrl } from '@/lib/utils/site-url';
 
@@ -157,7 +157,7 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                   shopName={merchantName}
                   endsAt={promo.endsAt}
                   terms={promo.terms}
-                  analyticsItem={matchedDeal ? gaItemAttr(matchedDeal) : undefined}
+                  analyticsItem={matchedDeal ? gaItemAttr(matchedDeal) : gaPromoItemAttr(promo, merchantName)}
                   analyticsList="voucher_hub"
                   labels={{
                     heading: t('voucherHeading'),
@@ -195,7 +195,7 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                     data-analytics-event="cta_go_to_deal"
                     data-analytics-source="voucher"
                     data-analytics-list="voucher_hub"
-                    data-analytics-item={fallbackDeal ? gaItemAttr(fallbackDeal) : undefined}
+                    data-analytics-item={fallbackDeal ? gaItemAttr(fallbackDeal) : gaPromoItemAttr(promo, merchantName)}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-amber-800"
                   >
                     {t('viewDeal')}
@@ -238,32 +238,25 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
               const offer = resolveVerifiedOffer({ deal: d, promotions: dealPromos, baseUrl: base, now: renderNow });
               return (
                 <div key={d.productId} className="flex flex-col justify-between rounded-xl border border-zinc-200 bg-white p-4">
-                  <div>
-                    <Link
-                      href={`/${params.locale}/deal/${d.slug ?? d.productId}`}
-                      className="font-medium text-zinc-900 hover:text-accent hover:underline"
-                    >
-                      {d.productName}
-                    </Link>
-                    <p className="mt-2 text-lg font-bold text-zinc-900">
-                      {formatPrice(offer.effectivePrice, d.currency, params.locale)}
-                    </p>
-                  </div>
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
-                    <SponsoredBadge />
-                    <DealGoButton
-                      href={offer.goUrl('voucher')}
-                      regularHref={offer.goUrl('voucher')}
-                      label={offer.bestVoucher ? t('voucherCopyAndGo') : t('viewDeal')}
-                      voucherCode={offer.bestVoucher?.code ?? null}
-                      voucherEndsAt={offer.bestVoucher?.endsAt ?? null}
-                      copiedLabel={t('voucherCopied')}
-                      analyticsSource="voucher_hub_product"
-                      analyticsList="voucher_hub"
-                      analyticsItem={gaItemAttr(d)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent-hover px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-deep"
-                    />
-                  </div>
+                  <Link
+                    href={`/${params.locale}/deal/${d.slug ?? d.productId}`}
+                    className="font-medium text-zinc-900 hover:text-accent hover:underline"
+                  >
+                    {d.productName}
+                  </Link>
+                  <MerchantHubDealOffer
+                    formattedEffectivePrice={formatPrice(offer.effectivePrice, d.currency, params.locale)}
+                    formattedBasePrice={formatPrice(d.salePrice, d.currency, params.locale)}
+                    hasVoucherDiscount={Boolean(offer.bestVoucher && offer.effectivePrice < d.salePrice)}
+                    voucherHref={offer.goUrl('voucher')}
+                    regularHref={offer.goUrl('web')}
+                    voucherLabel={t('voucherCopyAndGo')}
+                    regularLabel={t('viewDeal')}
+                    copiedLabel={t('voucherCopied')}
+                    voucherCode={offer.bestVoucher?.code ?? null}
+                    voucherEndsAt={offer.bestVoucher?.endsAt ?? null}
+                    analyticsItem={gaItemAttr(d)}
+                  />
                 </div>
               );
             })}

@@ -63,12 +63,15 @@ const ACCESSORY_PACK_TAIL_CLAUSE_RE = new RegExp(
 );
 
 const NON_BATTERY_SPEC_QUALIFIERS =
-  '(?:\\b(?:je(?:weils)?|[aà]|ca\\.?|inkl\\.?|mit|akku|batterie|usb(?:[-\\s]*[abc234])?|typ[-\\s]*c|dc|ac|kfz|auto|car|zigarettenanz[üu]nder)\\b|\\d{1,3}(?:[.,]\\d)?(?:\\s*\\/\\s*\\d{1,3})?\\s*v(?:olt)?(?!\\s*[-/×x*]?\\s*(?:\\d{2,4}(?:[.,]\\d)?\\s*ah|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh)\\b)(?:[-\\s]+|\\b)|\\d{2,4}[-\\s]*w(?:p|att)?(?:[-\\s]+|\\b)|[a-z]{1,6}\\d{2,4}[a-z]?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
+  '(?:\\b(?:je(?:weils)?|[aà]|ca\\.?|inkl\\.?|mit|auf|zu|to|f[üu]r|fuer|und|akku|batterie|usb(?:[-\\s]*[abc234])?|typ[-\\s]*c|dc|ac|kfz|auto|car|zigarettenanz[üu]nder)\\b|\\d{1,3}(?:[.,]\\d)?(?:\\s*\\/\\s*\\d{1,3})?\\s*v(?:olt)?(?!\\s*[-/×x*]?\\s*(?:\\d{2,4}(?:[.,]\\d)?\\s*ah|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh)\\b)(?:[-\\s]+|\\b)|\\d{2,4}[-\\s]*w(?:p|att)?(?:[-\\s]+|\\b)|[a-z]{1,6}\\d{2,4}[a-z]?\\b|bifazial\\w*|full[-\\s]*black|monokristallin\\w*|polykristallin\\w*|glas[-\\s]*glas|glas[-\\s]*folie|flexibel\\w*|faltbar\\w*|n[-\\s]*type|topcon\\w*|schuko\\w*|\\d+(?:[.,]\\d+)?\\s*m\\b|\\d+\\s*mm2?\\b|[-\\s,/([\\]])*';
 
-// Match any German compound word whose rightmost head noun is an accessory, cable, clamp, mount, charger, dock, box, inverter, or solar panel
+// Match any German compound word whose rightmost head noun is an accessory, cable, clamp, mount, charger, dock, box, inverter, or solar/PV/photovoltaic panel
 // (never matching genuine `Batteriemodule` / `Speichermodule` as solar panels).
 const NON_BATTERY_ACCESSORY_NOUNS =
-  '(?:pv\\d{2,4}[a-z]?\\b|solarsaga\\w*|(?:solar|pv)[-\\s]*modul\\w*|[a-zäöüß0-9-]*(?:kabel|klemme|polklemme|halter(?:ung)?|tester|w[äa]chter|ladeger[äa]t|laderegler|ladestation|wechselrichter|inverter|tasche|schutzh[üu]lle|h[üu]lle|abdeckung|geh[äa]use|gehaeuse|box|koffer|schalter|sicherung|stecker|adapter|montageset|montage|schraub|panel)\\w*|mc4\\b|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b)';
+  '(?:pv\\d{2,4}[a-z]?\\b|solarsaga\\w*|(?:solar|pv|photovoltaik)[-\\s]*modul\\w*|balkonkraftwerk\\w*|[a-zäöüß0-9-]*(?:kabel|klemme|polklemme|halter(?:ung)?|tester|w[äa]chter|ladeger[äa]t|laderegler|ladestation|wechselrichter|inverter|tasche|schutzh[üu]lle|h[üu]lle|abdeckung|geh[äa]use|gehaeuse|box|koffer|schalter|sicherung|stecker|adapter|montageset|montage|schraub|panel)\\w*|mc4\\b|parallel\\b|verbindbar\\b|in\\s+reihe\\b|mppt\\b)';
+
+const NON_BATTERY_ACCESSORY_IN_PHRASE_RE = new RegExp(`(?:^|[^a-zäöüß0-9])${NON_BATTERY_ACCESSORY_NOUNS}`, 'i');
+const PHRASE_HAS_STORAGE_UNIT_RE = /\b(?:\d{1,5}(?:[.,]\d{1,3})?\s*k?wh|\d{2,4}(?:[.,]\d)?\s*ah)\b/i;
 
 const STORAGE_COUNT_TARGET_NOUN_RE = new RegExp(
   `^\\s*[-\\s,/]*\\b(?:${STORAGE_HEAD_STEM}\\b|\\d{1,2}(?:[.,]\\d)?\\s*v\\s*[-/×x*]?\\s*(?:\\d{2,4}(?:[.,]\\d)?\\s*ah|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh)\\b|\\d{1,5}(?:[.,]\\d{1,3})?\\s*k?wh\\b|\\d{2,4}(?:[.,]\\d)?\\s*ah\\b)`,
@@ -117,16 +120,19 @@ function extractPackCountMultiplier(text: string): number | null {
       const after = primaryClause.slice(m.index + m[0].length, m.index + m[0].length + 95);
       const before = primaryClause.slice(Math.max(0, m.index - 65), m.index);
       if (NON_BATTERY_COUNT_FOLLOW_RE.test(after) || NON_BATTERY_COUNT_PRECEDE_RE.test(before)) continue;
-      // Require positive storage binding for piece counts (`N Stück` / `N Stk.` / `N pcs`):
-      // only multiply battery capacity when the piece count either terminates the storage clause
-      // (e.g. "Anker SOLIX F2000 Plus 2048Wh 2 Stück", "LiFePO4 12V 100Ah (2 Stück)") or immediately precedes
-      // an explicit storage noun / V / Wh / kWh / Ah unit (rejecting open-world accessories like "2 Stück USB-C Ladekabel", "2 Stück PV200").
-      const isWholeSetExpression = /er[-\s]*(?:set|pack|paket|bundle|packung)/i.test(m[0]);
-      if (
-        !isWholeSetExpression &&
-        !PIECE_COUNT_END_OF_CLAUSE_RE.test(after) &&
-        !STORAGE_COUNT_TARGET_NOUN_RE.test(after)
-      ) {
+      // Inspect the full counted noun phrase up to the next clause delimiter: if the counted phrase names an
+      // accessory head noun (e.g. "2 Stück Akku USB-C auf USB-C Ladekabel", "2er Set 400W Photovoltaikmodule")
+      // without its own Wh/kWh/Ah capacity, never multiply battery capacity.
+      const countedPhrase =
+        after.split(/[,;+|/()\n]|\s+[-–—]\s+|\b(?:inkl(?:usive|\.)?|mit|including)\b/i, 1)[0] || '';
+      if (NON_BATTERY_ACCESSORY_IN_PHRASE_RE.test(countedPhrase) && !PHRASE_HAS_STORAGE_UNIT_RE.test(countedPhrase)) {
+        continue;
+      }
+      // Require positive storage binding for BOTH piece counts (`N Stück`) AND set counts (`Ner Set`):
+      // only multiply battery capacity when the count either terminates the storage clause
+      // (e.g. "Jackery Explorer 1000 Plus 1264Wh 2er Set", "LiFePO4 12V 100Ah (2 Stück)") or immediately precedes
+      // an explicit storage noun / V / Wh / kWh / Ah unit (rejecting open-world accessories like "2er Set 400W Photovoltaikmodule").
+      if (!PIECE_COUNT_END_OF_CLAUSE_RE.test(after) && !STORAGE_COUNT_TARGET_NOUN_RE.test(after)) {
         continue;
       }
       const n = Number(m[1]);

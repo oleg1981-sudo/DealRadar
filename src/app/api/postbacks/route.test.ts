@@ -4,13 +4,39 @@ import { buildSubId, decodeSubId } from '@/lib/utils/affiliate';
 import { signPostbackBody } from '@/lib/utils/crypto';
 import { canonicalizePostbackQuery } from './canonicalize';
 
-// Capture what the route writes to `transactions`, and let a test force one 23503.
-const h = vi.hoisted(() => ({ upserts: [] as any[], failNext23503: false, seenSignatures: new Set<string>() }));
+// Capture what the route writes to `transactions`, and let tests simulate 23503, deals-scan errors, or outbound_clicks lookup.
+const h = vi.hoisted(() => ({
+  upserts: [] as any[],
+  failNext23503: false,
+  dealsScanErr: false,
+  promoClicksByToken: new Map<string, { slug: string; advertiser_id: string | null }>(),
+  seenSignatures: new Set<string>(),
+}));
 
 vi.mock('@/lib/db/supabase', () => ({
   supabaseConfigured: () => true,
   supabase: () => ({
-    from: () => ({
+    from: (table: string) => ({
+      select: () => ({
+        eq: (_col: string, val: string) => ({
+          maybeSingle: async () => {
+            if (table === 'outbound_clicks') {
+              return { data: h.promoClicksByToken.get(val) ?? null, error: null };
+            }
+            return { data: null, error: null };
+          },
+          order: () => ({
+            range: async () =>
+              h.dealsScanErr
+                ? { data: null, error: { message: 'deals scan timeout' } }
+                : { data: [], error: null },
+          }),
+          limit: async () =>
+            h.dealsScanErr
+              ? { data: null, error: { message: 'deals scan timeout' } }
+              : { data: [], error: null },
+        }),
+      }),
       upsert: (row: any) => {
         h.upserts.push(row);
         if (h.failNext23503 && row.product_id != null) {
@@ -83,6 +109,8 @@ function signedGetReq(params: Record<string, string>) {
 beforeEach(() => {
   h.upserts.length = 0;
   h.failNext23503 = false;
+  h.dealsScanErr = false;
+  h.promoClicksByToken.clear();
   h.seenSignatures.clear();
   process.env.WEBHOOK_SECRET = SECRET;
 });
@@ -182,7 +210,7 @@ describe('POST /api/postbacks (HMAC signature required — no query-secret fallb
     expect(h.upserts).toHaveLength(0);
   });
 
-  it('on FK 23503 retries with a null product_id rather than dropping the commission', async () => {
+  it('on FK 23503 retries without product_id so new commissions persist as SQL NULL while existing attribution stays intact', async () => {
     h.failNext23503 = true;
     const clickref = buildSubId('DE', 'electronics', 'awin:DE:gone');
     const res = await POST(
@@ -198,7 +226,47 @@ describe('POST /api/postbacks (HMAC signature required — no query-secret fallb
     expect(await res.json()).toMatchObject({ persisted: true });
     expect(h.upserts).toHaveLength(2);
     expect(h.upserts[0].product_id).toBe('awin:DE:gone'); // first attempt (23503)
-    expect(h.upserts[1].product_id).toBeNull(); // fallback re-upsert
+    expect('product_id' in h.upserts[1]).toBe(false); // fallback omits product_id so established DB attribution is preserved
+  });
+
+  it('returns retryable 503 when an opaque dr1 deals scan fails transiently instead of writing null attribution', async () => {
+    h.dealsScanErr = true;
+    const res = await POST(
+      signedPostReq({
+        transaction_id: 'tx-deals-scan-err',
+        network: 'awin',
+        commission_earned: 5,
+        status: 'pending',
+        clickref2: 'dr1:0123456789abcdef:tok123',
+      }),
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'attribution_lookup_unavailable' });
+    expect(h.upserts).toHaveLength(0);
+  });
+
+  it('preserves dp1 promotion click tokens without mistaking them for a product_id and records resolved promotion attribution', async () => {
+    h.promoClicksByToken.set('promoClickTok123456', {
+      slug: 'promo:4082575',
+      advertiser_id: '129787',
+    });
+    const res = await POST(
+      signedPostReq({
+        transaction_id: 'tx-promo-dp1',
+        network: 'awin',
+        commission_earned: 4.5,
+        status: 'approved',
+        clickref: 'dealradar_DE_voucher_',
+        clickref2: 'dp1:promoClickTok123456',
+        clickref4: 'voucher',
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(h.upserts).toHaveLength(1);
+    expect('product_id' in h.upserts[0]).toBe(false);
+    expect(h.upserts[0].clickref2).toBe('dp1:promoClickTok123456');
+    expect(h.upserts[0].clickref4).toBe('voucher');
+    expect(h.upserts[0].raw_payload._resolved_promotion_id).toBe('4082575');
   });
 });
 

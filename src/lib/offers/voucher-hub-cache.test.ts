@@ -419,6 +419,26 @@ describe('voucher-hub-cache freshness, fail-closed revocation safety, and <2 MiB
       discountValue: null,
     });
     expect(projectCompactHubPromotions([contraPersisted])).toHaveLength(0);
+    expect(
+      projectCompactHubPromotions([
+        sampleHubPromo({
+          promotionId: 'contra-struct-rt',
+          code: 'CSTRUCT',
+          title: 'Aktion',
+          terms: 'Maximaler Rabatt: €10\n[UNVERIFIED_CONTRADICTORY_DISCOUNT]',
+          discountType: null,
+          discountValue: null,
+        }),
+        sampleHubPromo({
+          promotionId: 'contra-cotton-rt',
+          code: 'CCOTTON',
+          title: '20 € Rabatt',
+          terms: 'Maximaler Rabatt: €10. 100% Baumwolle.',
+          discountType: null,
+          discountValue: null,
+        }),
+      ]),
+    ).toHaveLength(0);
 
     const expiringMidIo = sampleHubPromo({
       promotionId: 'exp-mid-io',

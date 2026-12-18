@@ -1,40 +1,17 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { type MouseEvent, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, Ticket } from 'lucide-react';
 import { formatPrice } from '@/lib/utils/format';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
+import {
+  copyCodeToClipboard,
+  isVoucherExpiredAt,
+  selectElementText,
+  useVoucherExpired,
+} from '@/components/deals/voucher-client';
 
-export async function copyCodeToClipboard(code: string): Promise<boolean> {
-  if (!code) return false;
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(code);
-      return true;
-    } catch {
-      // Fall through to synchronous textarea fallback for mobile Safari / in-app webviews.
-    }
-  }
-  if (typeof document !== 'undefined') {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = code;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      ta.style.pointerEvents = 'none';
-      document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      const copied = document.execCommand('copy');
-      document.body.removeChild(ta);
-      return copied;
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
+export { copyCodeToClipboard } from '@/components/deals/voucher-client';
 
 export interface VoucherBoxProps {
   code: string;
@@ -73,39 +50,46 @@ export function VoucherBox({
   labels,
 }: VoucherBoxProps) {
   const [copied, setCopied] = useState(false);
-  const [expired, setExpired] = useState(false);
-
-  useEffect(() => {
-    if (!endsAt) {
-      setExpired(false);
-      return;
-    }
-    const endMs = Date.parse(endsAt);
-    if (!Number.isFinite(endMs)) {
-      setExpired(false);
-      return;
-    }
-    const remainingMs = endMs - Date.now();
-    if (remainingMs <= 0) {
-      setExpired(true);
-      return;
-    }
-    setExpired(false);
-    const delay = Math.min(remainingMs, 2_147_483_647);
-    const timer = setTimeout(() => setExpired(true), delay);
-    return () => clearTimeout(timer);
-  }, [endsAt]);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const [expired, setExpired] = useVoucherExpired(endsAt);
+  const codeTextRef = useRef<HTMLSpanElement | null>(null);
 
   if (expired) {
     return null;
   }
 
   const handleCopy = async () => {
+    if (isVoucherExpiredAt(endsAt)) {
+      setExpired(true);
+      return;
+    }
     const ok = await copyCodeToClipboard(code);
     if (ok) {
+      setCopyFailed(false);
       setCopied(true);
       setTimeout(() => setCopied(false), 3000);
+    } else {
+      setCopied(false);
+      setCopyFailed(true);
+      selectElementText(codeTextRef.current);
     }
+  };
+
+  const handleCodeButtonClick = () => {
+    if (isVoucherExpiredAt(endsAt)) {
+      setExpired(true);
+      return;
+    }
+    void handleCopy();
+  };
+
+  const handleLinkClick = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (isVoucherExpiredAt(endsAt)) {
+      e.preventDefault();
+      setExpired(true);
+      return;
+    }
+    void handleCopy();
   };
 
   const formattedExpiry = endsAt
@@ -150,14 +134,16 @@ export function VoucherBox({
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <button
           type="button"
-          onClick={() => {
-            void handleCopy();
-          }}
+          onClick={handleCodeButtonClick}
           title={code}
           aria-label={`${labels.copyAndGo}: ${code}`}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-amber-400 bg-white px-3 py-1.5 font-mono text-sm font-bold tracking-wide text-zinc-900 transition hover:border-amber-600 hover:bg-amber-50"
+          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed bg-white px-3 py-1.5 font-mono text-sm font-bold tracking-wide text-zinc-900 transition hover:border-amber-600 hover:bg-amber-50 ${
+            copyFailed ? 'border-amber-700 ring-2 ring-amber-500/60 select-all' : 'border-amber-400'
+          }`}
         >
-          <span>{code}</span>
+          <span ref={codeTextRef} className="select-all">
+            {code}
+          </span>
           {copied ? (
             <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden />
           ) : (
@@ -166,9 +152,7 @@ export function VoucherBox({
         </button>
         <a
           href={goHref}
-          onClick={() => {
-            void handleCopy();
-          }}
+          onClick={handleLinkClick}
           target="_blank"
           rel="noopener noreferrer nofollow sponsored"
           data-analytics-event="cta_go_to_deal"
@@ -181,8 +165,17 @@ export function VoucherBox({
           <span>{copied ? labels.copied : labels.copyAndGo}</span>
           <ExternalLink className="h-3 w-3 opacity-80" aria-hidden />
         </a>
+        {copyFailed && (
+          <span
+            role="status"
+            aria-live="polite"
+            className="rounded-md border border-amber-300 bg-white px-2 py-1 font-mono text-xs font-semibold text-amber-900 select-all"
+          >
+            {code}
+          </span>
+        )}
         <span className="sr-only" role="status" aria-live="polite">
-          {copied ? `${labels.copied}: ${code}` : ''}
+          {copied ? `${labels.copied}: ${code}` : copyFailed ? code : ''}
         </span>
       </div>
     </div>

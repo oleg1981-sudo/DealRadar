@@ -325,16 +325,34 @@ function normalizeJsonLdType(t) {
   return t.trim().replace(/^https?:\/\/(?:www\.)?schema\.org\//i, '');
 }
 
+function readSchemaCondition(val) {
+  if (!val) return '';
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val)) return val.map(readSchemaCondition).filter(Boolean).join(' ');
+  if (typeof val === 'object') {
+    return String(val['@id'] ?? val.id ?? val.url ?? val.name ?? val.value ?? '').trim();
+  }
+  return String(val).trim();
+}
+
+const NON_NEW_CONDITION_RE = /(?:UsedCondition|RefurbishedCondition|DamagedCondition|B-?Ware|Gebraucht)/i;
+const EXPLICIT_NEW_CONDITION_RE = /(?:(?:^|\/)NewCondition\b|\bNeuware\b)/i;
+
 function collectJsonLdOffers(node, out = [], inherited = {}) {
   if (!node || typeof node !== 'object') return out;
   if (Array.isArray(node)) {
     for (const item of node) collectJsonLdOffers(item, out, inherited);
     return out;
   }
+  const nodeCondition = readSchemaCondition(node.itemCondition);
   const nextInherited = {
     sku: node.sku ?? inherited.sku ?? null,
     mpn: node.mpn ?? inherited.mpn ?? null,
     priceCurrency: node.priceCurrency ?? inherited.priceCurrency ?? null,
+    itemCondition:
+      inherited.itemCondition && NON_NEW_CONDITION_RE.test(inherited.itemCondition)
+        ? inherited.itemCondition
+        : (nodeCondition || inherited.itemCondition || null),
   };
   const rawTypes = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
   const types = rawTypes.map(normalizeJsonLdType).filter(Boolean);
@@ -351,10 +369,15 @@ function collectJsonLdOffers(node, out = [], inherited = {}) {
     if (Array.isArray(node.hasVariant)) {
       for (const v of node.hasVariant) {
         if (v && typeof v === 'object') {
+          const varCondition = readSchemaCondition(v.itemCondition);
           const varInherited = {
             sku: v.sku ?? nextInherited.sku,
             mpn: v.mpn ?? nextInherited.mpn,
             priceCurrency: v.priceCurrency ?? nextInherited.priceCurrency,
+            itemCondition:
+              nextInherited.itemCondition && NON_NEW_CONDITION_RE.test(nextInherited.itemCondition)
+                ? nextInherited.itemCondition
+                : (varCondition || nextInherited.itemCondition || null),
           };
           if (v.offers) collectJsonLdOffers(v.offers, out, varInherited);
         }
@@ -439,7 +462,7 @@ function extractHtmlOfferState(html, deal = {}) {
       if (entry.isAggregate && offer.lowPrice != null && offer.highPrice != null) {
         const lp = parsePriceNumber(offer.lowPrice);
         const hp = parsePriceNumber(offer.highPrice);
-        if (lp != null && hp != null && Math.abs(lp - hp) > 0.01) continue;
+        if (lp != null && hp != null && Math.round(lp * 100) !== Math.round(hp * 100)) continue;
       }
 
       const available = parseAvailabilityMarker(offer.availability);
@@ -451,13 +474,17 @@ function extractHtmlOfferState(html, deal = {}) {
       }
       const skuMatch = identity.matched;
 
-      // Reject explicitly non-new itemCondition offers (UsedCondition, RefurbishedCondition, DamagedCondition)
-      // so marketplace used listings never certify a new-condition affiliate feed price.
-      const rawCondition = String(offer.itemCondition ?? entry.inherited.itemCondition ?? '');
-      if (rawCondition && /(?:UsedCondition|RefurbishedCondition|DamagedCondition|B-?Ware|Gebraucht)/i.test(rawCondition)) {
+      // Reject explicitly non-new itemCondition offers (whether on Product, ProductGroup, Variant, or Offer,
+      // and whether expressed as a string URL or JSON-LD `@id` object) so second-hand/refurbished/damaged
+      // listings never certify a new-condition affiliate feed price.
+      const offerCondition = readSchemaCondition(offer.itemCondition);
+      const inheritedCondition = readSchemaCondition(entry.inherited.itemCondition);
+      if (NON_NEW_CONDITION_RE.test(offerCondition) || NON_NEW_CONDITION_RE.test(inheritedCondition)) {
         if (skuMatch) sawNonNewSkuOffer = true;
         continue;
       }
+      const explicitNewCondition =
+        EXPLICIT_NEW_CONDITION_RE.test(offerCondition) || EXPLICIT_NEW_CONDITION_RE.test(inheritedCondition);
 
       const specs = Array.isArray(offer.priceSpecification)
         ? offer.priceSpecification
@@ -526,7 +553,7 @@ function extractHtmlOfferState(html, deal = {}) {
           }
         }
       }
-      candidates.push({ price, compareAt, referenceBasis, available, skuMatch });
+      candidates.push({ price, compareAt, referenceBasis, available, skuMatch, explicitNewCondition });
     }
   }
 
@@ -536,12 +563,18 @@ function extractHtmlOfferState(html, deal = {}) {
   const allSkuOffers = [...pricedSkuOffers, ...unpricedSkuUnavailable, ...unpricedAvailableCandidates];
   const hasConflictingSkuAvailability =
     allSkuOffers.some((c) => c.available === false) && allSkuOffers.some((c) => c.available !== false);
-  const skuPrices = pricedSkuOffers.map((c) => c.price).filter((p) => Number.isFinite(p));
+  const skuPriceCents = pricedSkuOffers
+    .map((c) => Math.round(c.price * 100))
+    .filter((cents) => Number.isFinite(cents));
   const hasConflictingSkuPrices =
-    skuPrices.length > 1 && Math.max(...skuPrices) - Math.min(...skuPrices) > 0.01;
+    skuPriceCents.length > 1 && Math.max(...skuPriceCents) !== Math.min(...skuPriceCents);
+  // If a matching SKU shipped a Used/Refurbished/Damaged offer alongside an unlabelled offer (not explicitly NewCondition),
+  // refuse to certify the ambiguous unlabelled offer.
+  const hasAmbiguousConditionOnSku =
+    sawNonNewSkuOffer && pricedSkuOffers.some((c) => !c.explicitNewCondition);
   const hasAnySkuCandidate = allSkuOffers.length > 0 || sawNonNewSkuOffer;
-  if (hasConflictingSkuAvailability || hasConflictingSkuPrices) {
-    // Conflicting duplicate-SKU availability or duplicate-SKU prices (whether priced or unpriced): refuse to certify live.
+  if (hasConflictingSkuAvailability || hasConflictingSkuPrices || hasAmbiguousConditionOnSku) {
+    // Conflicting duplicate-SKU availability, prices, or condition evidence: refuse to certify live.
     chosen = null;
   } else if (candidates.length > 0) {
     const skuMatched = candidates.filter((c) => c.skuMatch && isPlausibleSkuMatchedPrice(c.price, targetPrice));

@@ -102,8 +102,10 @@ export interface AffiliateDecorationOptions {
 
 export const AWIN_MAX_CLICKREF_LEN = 50;
 export const AWIN_OPAQUE_REF_PREFIX = 'dr1:';
+export const AWIN_PROMO_REF_PREFIX = 'dp1:';
 
 const OPAQUE_CLICKREF2_RE = /^dr1:([0-9a-f]{16})(?::([A-Za-z0-9_-]{1,28}))?$/i;
+const PROMO_CLICKREF2_RE = /^dp1:([A-Za-z0-9_-]{1,36})$/i;
 
 export function parseOpaqueAwinClickRef2(
   raw: string | null | undefined,
@@ -117,6 +119,15 @@ export function parseOpaqueAwinClickRef2(
   };
 }
 
+export function parsePromoAwinClickRef2(
+  raw: string | null | undefined,
+): { clickToken: string } | null {
+  const s = (raw || '').trim();
+  const m = PROMO_CLICKREF2_RE.exec(s);
+  if (!m) return null;
+  return { clickToken: m[1] };
+}
+
 /**
  * Recover the productId from a postback's primary sub-id and optional
  * fallback (`clickref2`/`subid2`).
@@ -128,9 +139,9 @@ export function parseOpaqueAwinClickRef2(
  */
 export function resolvePostbackProductId(subid: string, secondaryId: string): string | null {
   const fallback = secondaryId.trim();
-  if (parseOpaqueAwinClickRef2(fallback)) {
-    // Opaque long-ID reference (`dr1:<16hex>[:<clickId>]`): caller resolves against `outbound_clicks` / `deals`
-    // rather than accepting a 50-char-truncated primary `clickref` hex decode.
+  if (parseOpaqueAwinClickRef2(fallback) || parsePromoAwinClickRef2(fallback)) {
+    // Opaque long-ID (`dr1:<16hex>[:<clickId>]`) or promotion-only (`dp1:<clickId>`) reference:
+    // caller resolves against `outbound_clicks` / `deals` rather than treating it as a raw `product_id`.
     return null;
   }
   const decoded = decodeSubId(subid)?.productId ?? null;
@@ -160,6 +171,13 @@ export function decorateAffiliateUrl(options: AffiliateDecorationOptions): strin
         const pidHash = hashProductId16(productId);
         const clickToken = (clickId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 28);
         url.searchParams.set('clickref2', clickToken ? `dr1:${pidHash}:${clickToken}` : `dr1:${pidHash}`);
+      }
+    } else if (source === 'awin' && !productId && clickId) {
+      // Promotion-only outbound clicks carry a bounded <=40-char click token `dp1:<clickId>`
+      // backed by `outbound_clicks(click_id, slug='promo:<promotionId>')` so conversions join per promotion.
+      const clickToken = clickId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 36);
+      if (clickToken) {
+        url.searchParams.set('clickref2', `${AWIN_PROMO_REF_PREFIX}${clickToken}`);
       }
     }
     if (gaSubId) {

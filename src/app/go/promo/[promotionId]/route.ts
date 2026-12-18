@@ -14,15 +14,8 @@ export const runtime = 'nodejs';
 
 const ALLOWED_CHANNELS = new Set(['voucher', 'web', 'card', 'mcp', 'md', 'alert', 'tool', 'widget', 'setup', 'rss', 'api']);
 
-// Explicit affiliate tracking network hosts allowed for promotion-level redirects (prevents open redirects).
-const ALLOWED_AFFILIATE_HOSTS = new Set([
-  'www.awin1.com',
-  'awin1.com',
-  'www.dwin1.com',
-  'dwin1.com',
-  'www.zenaps.com',
-  'zenaps.com',
-]);
+// Explicit AWIN affiliate tracking hosts allowed for promotion-level redirects (prevents open redirects).
+const ALLOWED_AWIN_HOSTS = new Set(['www.awin1.com', 'awin1.com']);
 
 const VALID_AWIN_ADVERTISER_ID_RE = /^[1-9]\d{0,9}$/;
 const DEFAULT_AWIN_PUBLISHER_ID = '2951525';
@@ -34,6 +27,15 @@ const SAFE_RESPONSE_HEADERS = {
   'X-Robots-Tag': 'noindex, nofollow',
 };
 
+function isPromoTimeActive(
+  promo: { startsAt: string | null; endsAt: string | null },
+  nowMs: number,
+): boolean {
+  const startsMs = promo.startsAt ? Date.parse(promo.startsAt) : NaN;
+  const endsMs = promo.endsAt ? Date.parse(promo.endsAt) : NaN;
+  return (!Number.isFinite(startsMs) || startsMs <= nowMs) && (!Number.isFinite(endsMs) || endsMs > nowMs);
+}
+
 function resolveSafeAwinPromoUrl(deeplink: string | null | undefined, advertiserId: string): string | null {
   const pubId = (process.env.AWIN_PUBLISHER_ID || DEFAULT_AWIN_PUBLISHER_ID).trim() || DEFAULT_AWIN_PUBLISHER_ID;
   const cleanAdvId = (advertiserId || '').trim();
@@ -42,18 +44,35 @@ function resolveSafeAwinPromoUrl(deeplink: string | null | undefined, advertiser
     try {
       const parsed = new URL(raw);
       const host = parsed.hostname.toLowerCase();
-      if (parsed.protocol === 'https:' && ALLOWED_AFFILIATE_HOSTS.has(host)) {
-        // Ensure AWIN cread links always attribute to our configured publisher ID and matching advertiser.
-        if ((host === 'www.awin1.com' || host === 'awin1.com') && parsed.pathname === '/cread.php') {
+      if (parsed.protocol === 'https:' && ALLOWED_AWIN_HOSTS.has(host)) {
+        // Pin publisher ID and enforce merchant ID alignment on every supported AWIN redirect endpoint.
+        if (parsed.pathname === '/cread.php') {
           const urlAdv = (parsed.searchParams.get('awinmid') || '').trim();
-          if (urlAdv && cleanAdvId && urlAdv !== cleanAdvId) {
-            // Reject mismatched merchant deeplink and fall through to canonical advertiser link.
-          } else {
+          if (!urlAdv || !cleanAdvId || urlAdv === cleanAdvId) {
+            if (!urlAdv && VALID_AWIN_ADVERTISER_ID_RE.test(cleanAdvId)) {
+              parsed.searchParams.set('awinmid', cleanAdvId);
+            }
             parsed.searchParams.set('awinaffid', pubId);
             return parsed.toString();
           }
-        } else {
-          return parsed.toString();
+        } else if (parsed.pathname === '/awclick.php') {
+          const urlAdv = (parsed.searchParams.get('mid') || '').trim();
+          if (!urlAdv || !cleanAdvId || urlAdv === cleanAdvId) {
+            if (!urlAdv && VALID_AWIN_ADVERTISER_ID_RE.test(cleanAdvId)) {
+              parsed.searchParams.set('mid', cleanAdvId);
+            }
+            parsed.searchParams.set('id', pubId);
+            return parsed.toString();
+          }
+        } else if (parsed.pathname === '/pclick.php') {
+          const urlAdv = (parsed.searchParams.get('m') || '').trim();
+          if (!urlAdv || !cleanAdvId || urlAdv === cleanAdvId) {
+            if (!urlAdv && VALID_AWIN_ADVERTISER_ID_RE.test(cleanAdvId)) {
+              parsed.searchParams.set('m', cleanAdvId);
+            }
+            parsed.searchParams.set('a', pubId);
+            return parsed.toString();
+          }
         }
       }
     } catch {
@@ -106,14 +125,9 @@ export async function GET(req: NextRequest, context: { params: { promotionId: st
     return NextResponse.redirect(merchantHubUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
   }
 
-  const nowMs = Date.now();
-  const startsMs = promo.startsAt ? Date.parse(promo.startsAt) : NaN;
-  const endsMs = promo.endsAt ? Date.parse(promo.endsAt) : NaN;
-  const timeActive =
-    (!Number.isFinite(startsMs) || startsMs <= nowMs) && (!Number.isFinite(endsMs) || endsMs > nowMs);
   const currencyOk = (promo.currency || 'EUR').trim().toUpperCase() === 'EUR';
 
-  if (promo.status !== 'active' || !timeActive || !currencyOk || !isShopperOfferPromotion(promo)) {
+  if (promo.status !== 'active' || !isPromoTimeActive(promo, Date.now()) || !currencyOk || !isShopperOfferPromotion(promo)) {
     return NextResponse.redirect(merchantHubUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
   }
 
@@ -128,6 +142,10 @@ export async function GET(req: NextRequest, context: { params: { promotionId: st
       (row) => row.status === 'revoked' && (row.code || '').trim().toUpperCase() === targetCodeUpper,
     );
     if (isCodeRevoked) {
+      return NextResponse.redirect(merchantHubUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
+    }
+    // Re-evaluate expiry after the merchant-revocation await before logging any click or redirecting.
+    if (!isPromoTimeActive(promo, Date.now())) {
       return NextResponse.redirect(merchantHubUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
     }
   }
@@ -181,6 +199,12 @@ export async function GET(req: NextRequest, context: { params: { promotionId: st
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  // Re-evaluate expiry immediately before returning the outbound 302 so a slow click insert
+  // never redirects a shopper to a merchant with an already-expired voucher.
+  if (!isPromoTimeActive(promo, Date.now())) {
+    return NextResponse.redirect(merchantHubUrl, { status: 302, headers: SAFE_RESPONSE_HEADERS });
   }
 
   return NextResponse.redirect(target, {

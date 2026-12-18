@@ -1163,3 +1163,26 @@ drop trigger if exists trigger_ops_metrics_monotonic_revision on public.ops_metr
 create trigger trigger_ops_metrics_monotonic_revision
   before update on public.ops_metrics
   for each row execute function public.ops_metrics_guard_monotonic_revision();
+
+-- Atomic DB-level attribution preservation on public.transactions:
+-- prevents any concurrent status-only or unresolved upsert from erasing an established `product_id`
+-- while still permitting PostgreSQL's `ON DELETE SET NULL` foreign key when the referenced deal is deleted.
+create or replace function public.transactions_preserve_product_id()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if old.product_id is not null
+     and new.product_id is null
+     and exists (select 1 from public.deals d where d.product_id = old.product_id) then
+    new.product_id := old.product_id;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trigger_transactions_preserve_product_id on public.transactions;
+create trigger trigger_transactions_preserve_product_id
+  before update on public.transactions
+  for each row execute function public.transactions_preserve_product_id();

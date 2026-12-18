@@ -1,13 +1,19 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { type MouseEvent, useState } from 'react';
 import { Check, Copy, ExternalLink } from 'lucide-react';
-import { copyCodeToClipboard } from '@/components/deals/VoucherBox';
+import {
+  copyCodeToClipboard,
+  isVoucherExpiredAt,
+  resolveLiveDealCtaState,
+  useVoucherExpired,
+} from '@/components/deals/voucher-client';
 
 export interface DealGoButtonProps {
   href: string;
   regularHref: string;
   label: string;
+  regularLabel?: string;
   voucherCode: string | null;
   voucherEndsAt?: string | null;
   copiedLabel: string;
@@ -15,17 +21,22 @@ export interface DealGoButtonProps {
   analyticsList: string;
   analyticsItem?: string;
   className: string;
+  /** Optional external expiry override when a parent component synchronizes price + CTA state. */
+  voucherExpiredOverride?: boolean;
+  onVoucherExpired?: () => void;
 }
 
 /**
  * Outbound affiliate CTA that automatically copies any active verified voucher code to the
  * shopper's clipboard on click so users never arrive at the merchant checkout without the code.
- * Respects live client-side `voucherEndsAt` expiration so an idle tab never copies an expired code.
+ * Evaluates live `voucherEndsAt` synchronously on click and across scheduled timers/visibility
+ * transitions so idle tabs never copy an expired code or keep stale voucher labels.
  */
 export function DealGoButton({
   href,
   regularHref,
   label,
+  regularLabel,
   voucherCode,
   voucherEndsAt = null,
   copiedLabel,
@@ -33,39 +44,52 @@ export function DealGoButton({
   analyticsList,
   analyticsItem,
   className,
+  voucherExpiredOverride,
+  onVoucherExpired,
 }: DealGoButtonProps) {
   const [copied, setCopied] = useState(false);
-  const [voucherExpired, setVoucherExpired] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const [localVoucherExpired, setLocalVoucherExpired] = useVoucherExpired(
+    voucherCode && voucherExpiredOverride === undefined ? voucherEndsAt : null,
+  );
 
-  useEffect(() => {
-    if (!voucherCode || !voucherEndsAt) {
-      setVoucherExpired(false);
-      return;
-    }
-    const endMs = Date.parse(voucherEndsAt);
-    if (!Number.isFinite(endMs)) {
-      setVoucherExpired(false);
-      return;
-    }
-    const remainingMs = endMs - Date.now();
-    if (remainingMs <= 0) {
-      setVoucherExpired(true);
-      return;
-    }
-    setVoucherExpired(false);
-    const timer = setTimeout(() => setVoucherExpired(true), Math.min(remainingMs, 2_147_483_647));
-    return () => clearTimeout(timer);
-  }, [voucherCode, voucherEndsAt]);
+  const voucherExpired = voucherExpiredOverride ?? localVoucherExpired;
+  const { activeCode, activeHref, activeLabel, activeAnalyticsSource } = resolveLiveDealCtaState({
+    voucherCode,
+    voucherExpired,
+    voucherHref: href,
+    regularHref,
+    voucherLabel: label,
+    regularLabel: regularLabel ?? label,
+    copiedLabel,
+    copied,
+    analyticsSource,
+  });
 
-  const activeCode = voucherCode && !voucherExpired ? voucherCode : null;
-  const activeHref = activeCode ? href : regularHref;
-
-  const handleClick = () => {
+  const handleClick = (e: MouseEvent<HTMLAnchorElement>) => {
     if (!activeCode) return;
+    if (isVoucherExpiredAt(voucherEndsAt)) {
+      if (voucherExpiredOverride === undefined) {
+        setLocalVoucherExpired(true);
+      }
+      onVoucherExpired?.();
+      // Switch the clicked anchor synchronously to the regular non-voucher offer URL before navigation.
+      if (e.currentTarget) {
+        e.currentTarget.href = regularHref;
+        if (e.currentTarget.dataset) {
+          e.currentTarget.dataset.analyticsSource = analyticsSource;
+        }
+      }
+      return;
+    }
     void copyCodeToClipboard(activeCode).then((ok) => {
       if (ok) {
+        setCopyFailed(false);
         setCopied(true);
         setTimeout(() => setCopied(false), 3000);
+      } else {
+        setCopied(false);
+        setCopyFailed(true);
       }
     });
   };
@@ -77,14 +101,18 @@ export function DealGoButton({
       target="_blank"
       rel="noopener noreferrer nofollow sponsored"
       data-analytics-event="cta_go_to_deal"
-      data-analytics-source={activeCode ? 'voucher' : analyticsSource}
+      data-analytics-source={activeAnalyticsSource}
       data-analytics-list={analyticsList}
       data-analytics-item={analyticsItem}
       className={className}
     >
-      <span>{copied && activeCode ? copiedLabel : label}</span>
+      <span>{activeLabel}</span>
       {activeCode && (
-        <span className="inline-flex items-center gap-1 rounded bg-white/20 px-2 py-0.5 font-mono text-xs font-bold tracking-wide">
+        <span
+          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-xs font-bold tracking-wide select-all ${
+            copyFailed ? 'bg-amber-200 text-zinc-900 ring-1 ring-white' : 'bg-white/20'
+          }`}
+        >
           {copied ? <Check className="h-3 w-3" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
           {activeCode}
         </span>

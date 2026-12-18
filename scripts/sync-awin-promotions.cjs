@@ -22,6 +22,7 @@ const {
   ensureWellFormedUnicode,
   boundPromoTextPreservingTail,
   stampOversizedTermsMarker,
+  stampContradictoryDiscountMarker,
   normalizeLocalizedNumericTokens,
   parseGermanAmount,
   toCents,
@@ -30,6 +31,7 @@ const {
   stripExclusionsFromClauseBody,
   extractMinSpendRequirements,
   extractMaxSavingsCapEurFromParts,
+  extractExplicitFixedDiscountsFromText,
   inferScopedDeDiscount,
 } = require('./lib/commercial-promo-semantics.cjs');
 
@@ -122,7 +124,7 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     Boolean(repairedRawTerms && repairedRawTerms.length > MAX_STORED_PROMO_TEXT_CHARS) ||
     Boolean(repairedDesc && repairedDesc.length > MAX_STORED_PROMO_TEXT_CHARS);
   const cleanedTerms = cleanTerms(repairedRawTerms);
-  const terms = hasOversizedText ? stampOversizedTermsMarker(cleanedTerms) : cleanedTerms;
+  let terms = hasOversizedText ? stampOversizedTermsMarker(cleanedTerms) : cleanedTerms;
 
   // Bounded O(N) commercial extraction (never running regexes over >32 KB unbounded strings).
   const boundedTitleDesc = [title, repairedDesc ? boundPromoTextPreservingTail(repairedDesc.trim()) : '']
@@ -169,17 +171,36 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     discountType = inferred.type;
     discountValue = inferred.value;
   }
+  let hasContradictoryDiscount = false;
   if (discountType === 'percentage' && (!Number.isFinite(discountValue) || discountValue <= 0 || discountValue > 70)) {
+    discountType = null;
+    discountValue = null;
+  } else if (discountType === 'fixed' && (!Number.isFinite(discountValue) || discountValue <= 0)) {
     discountType = null;
     discountValue = null;
   } else if (
     discountType === 'fixed' &&
-    (!Number.isFinite(discountValue) ||
-      discountValue <= 0 ||
-      (maxCapEur != null && toCents(discountValue) > toCents(maxCapEur)))
+    maxCapEur != null &&
+    toCents(discountValue) > toCents(maxCapEur)
   ) {
+    hasContradictoryDiscount = true;
     discountType = null;
     discountValue = null;
+  }
+  if (!hasContradictoryDiscount && maxCapEur != null) {
+    const explicitFixedAmounts = extractExplicitFixedDiscountsFromText(
+      title,
+      repairedDesc ? boundPromoTextPreservingTail(repairedDesc.trim()) : '',
+      boundedTermsForParse,
+    );
+    if (explicitFixedAmounts.some((v) => toCents(v) > toCents(maxCapEur))) {
+      hasContradictoryDiscount = true;
+      discountType = null;
+      discountValue = null;
+    }
+  }
+  if (hasContradictoryDiscount) {
+    terms = stampContradictoryDiscountMarker(terms);
   }
 
   const structuredMin = raw.minSpend != null ? Number(raw.minSpend) : NaN;
@@ -249,7 +270,7 @@ function normalizePromotion(raw, nowIso = new Date().toISOString()) {
     terms,
     starts_at: startsAt,
     ends_at: endsAt,
-    status: isExpired ? 'expired' : 'active',
+    status: isExpired ? 'expired' : hasContradictoryDiscount ? 'ineligible' : 'active',
     source: 'awin_api',
     updated_at: nowIso,
   };

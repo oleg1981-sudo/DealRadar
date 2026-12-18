@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabase, supabaseConfigured } from '@/lib/db/supabase';
 import { timingSafeEqualStr, verifyPostbackSignature } from '@/lib/utils/crypto';
-import { parseOpaqueAwinClickRef2, resolvePostbackProductId } from '@/lib/utils/affiliate';
+import {
+  parseOpaqueAwinClickRef2,
+  parsePromoAwinClickRef2,
+  resolvePostbackProductId,
+} from '@/lib/utils/affiliate';
 import { hashProductId16 } from '@/lib/utils/product-id';
 import { rateLimitPostbacks, claimPostbackSignature } from '@/lib/cache/redis';
 import { clientIp } from '@/lib/utils/request-ip';
@@ -241,6 +245,7 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
   const secondaryId = str(body.clickref2) || str(body.subid2);
   let productId = resolvePostbackProductId(subid, secondaryId);
   const opaqueRef = !productId ? parseOpaqueAwinClickRef2(secondaryId) : null;
+  const promoRef = !productId && !opaqueRef ? parsePromoAwinClickRef2(secondaryId) : null;
 
   if (!supabaseConfigured()) {
     console.warn('[postback] Supabase unconfigured — logging transaction:', {
@@ -252,6 +257,24 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
     return NextResponse.json({ ok: true, persisted: false });
   }
 
+  let dealsScanError = false;
+  let resolvedPromotionId: string | null = null;
+  if (!productId && promoRef) {
+    const clicksTable = supabase().from('outbound_clicks');
+    if (typeof clicksTable.select === 'function') {
+      const { data: promoClickRow } = await clicksTable
+        .select('slug, advertiser_id')
+        .eq('click_id', promoRef.clickToken)
+        .maybeSingle();
+      if (
+        promoClickRow?.slug &&
+        typeof promoClickRow.slug === 'string' &&
+        promoClickRow.slug.startsWith('promo:')
+      ) {
+        resolvedPromotionId = promoClickRow.slug.slice('promo:'.length) || null;
+      }
+    }
+  }
   if (!productId && opaqueRef) {
     if (opaqueRef.clickToken) {
       const clicksTable = supabase().from('outbound_clicks');
@@ -260,8 +283,8 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
           .select('product_id')
           .eq('click_id', opaqueRef.clickToken)
           .maybeSingle();
-        // Cryptographically cross-check `outbound_clicks.product_id` against the 64-bit `pidHash16`
-        // carried in `dr1:<pidHash16>:<clickToken>` so mismatched or reused tokens cannot misattribute.
+        // Verify 64-bit product-ID digest equality against `dr1:<pidHash16>:<clickToken>`
+        // so mismatched or reused click tokens cannot misattribute a transaction.
         if (
           clickRow?.product_id &&
           typeof clickRow.product_id === 'string' &&
@@ -290,7 +313,10 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
                 offset + pageSize - 1,
               )
             : await orderedQ.limit(pageSize);
-          if (dealErr) break;
+          if (dealErr) {
+            dealsScanError = true;
+            break;
+          }
           const page = (dealRows ?? []) as { product_id?: string }[];
           for (const r of page) {
             if (r.product_id && hashProductId16(r.product_id) === opaqueRef.pidHash16) {
@@ -321,32 +347,42 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
   }
 
   // If the incoming postback lacks a resolvable product_id (e.g. unresolved opaque ref or status-only update)
-  // AND checking the existing `transactions` row failed due to a transient DB error, fail closed with 503
-  // so AWIN retries instead of overwriting an already-attributed `product_id` with `null`.
-  if (!productId && existingTxUnreadable) {
-    console.warn(`[postback] existing attribution lookup failed for tx ${transactionId} — returning retryable 503`);
+  // AND either the `deals` hash scan or the existing `transactions` lookup failed due to a transient DB error,
+  // fail closed with 503 so AWIN retries instead of losing attribution.
+  if (!productId && (existingTxUnreadable || dealsScanError)) {
+    console.warn(`[postback] attribution lookup failed for tx ${transactionId} — returning retryable 503`);
     return NextResponse.json({ error: 'attribution_lookup_unavailable' }, { status: 503 });
   }
 
-  const row = {
+  const rawPayloadForDb = resolvedPromotionId
+    ? { ...body, _resolved_promotion_id: resolvedPromotionId }
+    : body;
+  const clickref4 = str(body.clickref4) || null;
+  const baseRow: Record<string, unknown> = {
     transaction_id: transactionId,
-    product_id: productId,
     network,
     commission_earned: commission,
     status,
     subid3,
-    raw_payload: body,
+    raw_payload: rawPayloadForDb,
     received_at: new Date().toISOString(),
   };
+  if (subid) baseRow.clickref = subid;
+  if (secondaryId) baseRow.clickref2 = secondaryId;
+  if (clickref4) baseRow.clickref4 = clickref4;
 
-  let { error } = await supabase().from('transactions').upsert(row, { onConflict: 'transaction_id' });
-  // FK guard: a postback can reference a product no longer in `deals`. Persist
-  // the commission record with a null product_id rather than dropping it.
+  // Omit `product_id` whenever unresolved so PostgreSQL inserts SQL NULL on brand-new rows
+  // and atomically preserves any established DB `product_id` on existing transactions.
+  const initialRow = productId ? { ...baseRow, product_id: productId } : baseRow;
+
+  let { error } = await supabase().from('transactions').upsert(initialRow, { onConflict: 'transaction_id' });
+  // FK guard: a postback can reference a product no longer in `deals`. Retry WITHOUT `product_id`
+  // so brand-new rows persist with SQL NULL while existing attributed rows keep their established `product_id`.
   if (error?.code === '23503' && productId) {
-    console.warn(`[postback] product_id ${productId} absent from deals — persisting with null FK`);
+    console.warn(`[postback] product_id ${productId} absent from deals — retrying without product_id to preserve existing attribution`);
     ({ error } = await supabase()
       .from('transactions')
-      .upsert({ ...row, product_id: null }, { onConflict: 'transaction_id' }));
+      .upsert(baseRow, { onConflict: 'transaction_id' }));
   }
   if (error) {
     console.error('[postback] DB write failed:', error.message);

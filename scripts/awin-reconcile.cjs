@@ -21,6 +21,7 @@ const {
 } = require('./lib/product-id.cjs');
 
 const OPAQUE_CLICKREF2_RE = /^dr1:([0-9a-f]{16})(?::([A-Za-z0-9_-]{1,28}))?$/i;
+const PROMO_CLICKREF2_RE = /^dp1:([A-Za-z0-9_-]{1,36})$/i;
 
 function parseOpaqueClickRef2(raw) {
   const s = String(raw || '').trim();
@@ -30,6 +31,38 @@ function parseOpaqueClickRef2(raw) {
     pidHash16: m[1].toLowerCase(),
     clickToken: m[2] ? m[2] : null,
   };
+}
+
+function parsePromoClickRef2(raw) {
+  const s = String(raw || '').trim();
+  const m = PROMO_CLICKREF2_RE.exec(s);
+  if (!m) return null;
+  return { clickToken: m[1] };
+}
+
+function verifyOpaqueProductId(candidate, expectedPidHash16) {
+  if (!candidate || typeof candidate !== 'string') return null;
+  // Deterministic 64-bit product-ID digest equality check against `dr1:<pidHash16>`.
+  return hashProductId16(candidate) === expectedPidHash16 ? candidate : null;
+}
+
+function resolveVerifiedOpaquePidFromLookup(opaque, lookup) {
+  if (!opaque || !lookup || typeof lookup !== 'object') return null;
+  if (opaque.clickToken && lookup.productIdByClickId && typeof lookup.productIdByClickId.get === 'function') {
+    const verified = verifyOpaqueProductId(lookup.productIdByClickId.get(opaque.clickToken), opaque.pidHash16);
+    if (verified) return verified;
+  }
+  if (lookup.productIdByHash16 && typeof lookup.productIdByHash16.get === 'function') {
+    const verified = verifyOpaqueProductId(lookup.productIdByHash16.get(opaque.pidHash16), opaque.pidHash16);
+    if (verified) return verified;
+  }
+  if (Array.isArray(lookup.knownProductIds)) {
+    for (const pid of lookup.knownProductIds) {
+      const verified = verifyOpaqueProductId(pid ? String(pid) : null, opaque.pidHash16);
+      if (verified) return verified;
+    }
+  }
+  return null;
 }
 
 const IS_MAIN = require.main === module;
@@ -187,21 +220,8 @@ function normalizeAwinTransaction(tx, lookup = null) {
   let resolvedProductId = clickref2 && clickref2.startsWith('awin:') ? clickref2 : null;
   if (!resolvedProductId && clickref2) {
     const opaque = parseOpaqueClickRef2(clickref2);
-    if (opaque && lookup && typeof lookup === 'object') {
-      if (opaque.clickToken && lookup.productIdByClickId && typeof lookup.productIdByClickId.get === 'function') {
-        resolvedProductId = lookup.productIdByClickId.get(opaque.clickToken) || null;
-      }
-      if (!resolvedProductId && lookup.productIdByHash16 && typeof lookup.productIdByHash16.get === 'function') {
-        resolvedProductId = lookup.productIdByHash16.get(opaque.pidHash16) || null;
-      }
-      if (!resolvedProductId && Array.isArray(lookup.knownProductIds)) {
-        for (const pid of lookup.knownProductIds) {
-          if (pid && hashProductId16(pid) === opaque.pidHash16) {
-            resolvedProductId = String(pid);
-            break;
-          }
-        }
-      }
+    if (opaque) {
+      resolvedProductId = resolveVerifiedOpaquePidFromLookup(opaque, lookup);
     }
   }
 
@@ -380,6 +400,43 @@ async function awinFetch(url, token, attempt = 0) {
   return res.json();
 }
 
+function summarizePromotionLedger(transactions, promoIdByTxId = new Map(), clicksByPromoId = new Map()) {
+  const byPromo = new Map();
+  const ensure = (promoId) => {
+    const key = String(promoId);
+    if (!byPromo.has(key)) {
+      byPromo.set(key, {
+        promotionId: key,
+        clicks: Number(clicksByPromoId.get(key) || 0),
+        pendingEur: 0,
+        approvedEur: 0,
+        declinedEur: 0,
+        transactions: 0,
+      });
+    }
+    return byPromo.get(key);
+  };
+  for (const [promoId, cnt] of clicksByPromoId.entries()) {
+    ensure(promoId).clicks = Number(cnt || 0);
+  }
+  for (const tx of transactions) {
+    if (!tx || !tx.transaction_id) continue;
+    const promoId = promoIdByTxId.get(String(tx.transaction_id));
+    if (!promoId) continue;
+    const row = ensure(promoId);
+    row.transactions++;
+    const cur = tx.currency ? String(tx.currency).toUpperCase() : null;
+    if (cur !== 'EUR') continue;
+    const comm = Number(tx.commission_earned || 0);
+    if (tx.status === 'approved' || tx.status === 'paid') row.approvedEur += comm;
+    else if (tx.status === 'declined') row.declinedEur += comm;
+    else row.pendingEur += comm;
+  }
+  return [...byPromo.values()].sort(
+    (a, b) => b.approvedEur - a.approvedEur || b.pendingEur - a.pendingEur || b.clicks - a.clicks,
+  );
+}
+
 async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactions, fetchFn = fetch) {
   const clickTokens = new Set();
   const unresolvedHashes = new Set();
@@ -396,6 +453,11 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
         if (tx.advertiser_id && /^\d+$/.test(String(tx.advertiser_id))) {
           unresolvedAdvertiserIds.add(String(tx.advertiser_id));
         }
+      } else {
+        const promoRef = parsePromoClickRef2(tx.clickref2);
+        if (promoRef) {
+          clickTokens.add(promoRef.clickToken);
+        }
       }
     }
     if (!tx.product_id && tx.transaction_id && isValidPostgrestPrintableId(String(tx.transaction_id))) {
@@ -404,6 +466,7 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
   }
 
   const productIdByClickId = new Map();
+  const promoClickByClickId = new Map();
   if (clickTokens.size > 0) {
     const tokenList = [...clickTokens];
     for (let i = 0; i < tokenList.length; i += 80) {
@@ -412,7 +475,7 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
         .map((id) => quotePostgrestInValue(id, 'awin-reconcile-clicks'))
         .join(',');
       const res = await fetchFn(
-        `${supaUrl}/rest/v1/outbound_clicks?click_id=in.(${encodeURIComponent(chunk)})&select=click_id,product_id`,
+        `${supaUrl}/rest/v1/outbound_clicks?click_id=in.(${encodeURIComponent(chunk)})&select=click_id,product_id,slug,advertiser_id`,
         { headers: pgHeaders },
       );
       if (!res.ok) break;
@@ -420,17 +483,22 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
         if (r?.click_id && r?.product_id) {
           productIdByClickId.set(String(r.click_id), String(r.product_id));
         }
+        if (r?.click_id && typeof r?.slug === 'string' && r.slug.startsWith('promo:')) {
+          const promoId = r.slug.slice('promo:'.length).trim();
+          if (promoId) {
+            promoClickByClickId.set(String(r.click_id), {
+              promotionId: promoId,
+              advertiserId: r.advertiser_id ? String(r.advertiser_id) : null,
+            });
+          }
+        }
       }
     }
   }
 
   const verifiedClickPidForOpaque = (opaque) => {
     if (!opaque || !opaque.clickToken) return null;
-    const candidate = productIdByClickId.get(opaque.clickToken);
-    if (!candidate) return null;
-    // Cross-verify the 64-bit product digest carried in `dr1:<pidHash16>:<clickToken>`
-    // so mismatched or reused click tokens never misattribute a transaction.
-    return hashProductId16(candidate) === opaque.pidHash16 ? candidate : null;
+    return verifyOpaqueProductId(productIdByClickId.get(opaque.clickToken), opaque.pidHash16);
   };
 
   const productIdByHash16 = new Map();
@@ -488,13 +556,27 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
     }
   }
 
+  const promoIdByTxId = new Map();
   const resolvedRows = transactions.map((tx) => {
-    if (!tx || tx.product_id) return tx;
+    if (!tx) return tx;
+    if (tx.clickref2 && tx.transaction_id) {
+      const promoRef = parsePromoClickRef2(tx.clickref2);
+      if (promoRef) {
+        const promoInfo = promoClickByClickId.get(promoRef.clickToken);
+        if (
+          promoInfo &&
+          (!promoInfo.advertiserId || !tx.advertiser_id || promoInfo.advertiserId === String(tx.advertiser_id))
+        ) {
+          promoIdByTxId.set(String(tx.transaction_id), promoInfo.promotionId);
+        }
+      }
+    }
+    if (tx.product_id) return tx;
     let resolved = null;
     if (tx.clickref2) {
       const opaque = parseOpaqueClickRef2(tx.clickref2);
       if (opaque) {
-        resolved = verifiedClickPidForOpaque(opaque) || productIdByHash16.get(opaque.pidHash16) || null;
+        resolved = resolveVerifiedOpaquePidFromLookup(opaque, { productIdByClickId, productIdByHash16 });
       }
     }
     if (!resolved && tx.transaction_id && existingProductByTxId.has(String(tx.transaction_id))) {
@@ -504,6 +586,7 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
   });
   resolvedRows._existingProductByTxId = existingProductByTxId;
   resolvedRows._existingLookupOk = existingLookupOk;
+  resolvedRows._promoIdByTxId = promoIdByTxId;
   return resolvedRows;
 }
 
@@ -584,14 +667,16 @@ async function upsertTransactionsResilient(supaUrl, pgHeaders, rawTransactions, 
           for (const dr of await dRes.json()) {
             if (dr?.product_id) existingPids.add(dr.product_id);
           }
+        } else {
+          existingLookupOk = false;
         }
       }
     }
   }
 
-  // Separate rows with a known product_id from rows where product_id could not be verified against
-  // existing transactions (on transient read errors), omitting `product_id` on the latter so PostgREST
-  // merge-duplicates preserves any established DB attribution while keeping uniform keys per batch (no PGRST102).
+  // Separate rows with a verified non-null `product_id` from rows without a verified `product_id`.
+  // Omitting `product_id` on unresolved rows keeps batch keys uniform (no PGRST102), inserts SQL NULL
+  // on brand-new transactions, and atomically preserves any established DB `product_id` on updates.
   const withProductId = [];
   const preserveExistingProductId = [];
   for (const tx of transactions) {
@@ -602,10 +687,14 @@ async function upsertTransactionsResilient(supaUrl, pgHeaders, rawTransactions, 
         finalPid = prevPid;
       }
     }
-    if (!finalPid && !existingLookupOk) {
-      const withoutPid = { ...tx };
-      delete withoutPid.product_id;
-      preserveExistingProductId.push(withoutPid);
+    if (!finalPid || !existingLookupOk) {
+      if (finalPid) {
+        withProductId.push({ ...tx, product_id: finalPid });
+      } else {
+        const withoutPid = { ...tx };
+        delete withoutPid.product_id;
+        preserveExistingProductId.push(withoutPid);
+      }
     } else {
       withProductId.push({ ...tx, product_id: finalPid });
     }
@@ -658,10 +747,12 @@ async function upsertTransactionsResilient(supaUrl, pgHeaders, rawTransactions, 
             ((pgCode ? pgCode === '23503' : /\b23503\b/.test(rowBody)) &&
               (/product_id/i.test(errDetail) || /foreign\s+key/i.test(errDetail)));
           if (row.product_id && isProductFkViolation) {
+            const withoutPid = { ...row };
+            delete withoutPid.product_id;
             rowRes = await fetchFn(endpoint, {
               method: 'POST',
               headers: postHeaders,
-              body: JSON.stringify([{ ...row, product_id: null }]),
+              body: JSON.stringify([withoutPid]),
             });
           }
           if (!rowRes.ok) {
@@ -768,12 +859,14 @@ async function main() {
   }
 
   const clicksByAdv = new Map();
+  const clicksByPromo = new Map();
+  const promoIdByClickToken = new Map();
   const startIso = start.toISOString();
   if (supaUrl && srk) {
     const pgHeaders = { apikey: srk, Authorization: `Bearer ${srk}` };
     for (let from = 0; ; from += 1000) {
       const clkRes = await fetch(
-        `${supaUrl}/rest/v1/outbound_clicks?created_at=gte.${encodeURIComponent(startIso)}&select=advertiser_id&order=id.asc`,
+        `${supaUrl}/rest/v1/outbound_clicks?created_at=gte.${encodeURIComponent(startIso)}&select=click_id,advertiser_id,slug&order=id.asc`,
         { headers: { ...pgHeaders, Range: `${from}-${from + 999}` } },
       );
       if (!clkRes.ok) {
@@ -784,6 +877,13 @@ async function main() {
       for (const r of batch) {
         const k = r.advertiser_id ? String(r.advertiser_id) : 'unknown';
         clicksByAdv.set(k, (clicksByAdv.get(k) || 0) + 1);
+        if (typeof r.slug === 'string' && r.slug.startsWith('promo:')) {
+          const promoId = r.slug.slice('promo:'.length).trim();
+          if (promoId) {
+            clicksByPromo.set(promoId, (clicksByPromo.get(promoId) || 0) + 1);
+            if (r.click_id) promoIdByClickToken.set(String(r.click_id), promoId);
+          }
+        }
       }
       if (batch.length < 1000) break;
     }
@@ -834,6 +934,22 @@ async function main() {
       `  adv=${r.advertiserId.padEnd(8)} clicks=${String(r.clicks).padStart(4)} approved=€${r.approvedEur.toFixed(2)} pending=€${r.pendingEur.toFixed(2)} declined=€${r.declinedEur.toFixed(2)} epc=€${r.epcEur.toFixed(3)}${nonEurNote}`,
     );
   }
+  const promoIdByTxId = new Map();
+  for (const tx of transactions) {
+    const ref = parsePromoClickRef2(tx.clickref2);
+    if (ref && promoIdByClickToken.has(ref.clickToken) && tx.transaction_id) {
+      promoIdByTxId.set(String(tx.transaction_id), promoIdByClickToken.get(ref.clickToken));
+    }
+  }
+  const promoLedger = summarizePromotionLedger(transactions, promoIdByTxId, clicksByPromo);
+  if (promoLedger.length > 0) {
+    console.log('\n[reconcile] Promotion Click & Conversion Summary:');
+    for (const pr of promoLedger.slice(0, 25)) {
+      console.log(
+        `  promo=${pr.promotionId.padEnd(16)} clicks=${String(pr.clicks).padStart(4)} txs=${String(pr.transactions).padStart(3)} approved=€${pr.approvedEur.toFixed(2)} pending=€${pr.pendingEur.toFixed(2)}`,
+      );
+    }
+  }
 }
 
 if (IS_MAIN) {
@@ -848,9 +964,11 @@ module.exports = {
   splitDateWindows,
   mapStatus,
   parseOpaqueClickRef2,
+  parsePromoClickRef2,
   normalizeAwinTransaction,
   resolveOpaqueTransactionReferences,
   summarizeLedger,
+  summarizePromotionLedger,
   resolveProgrammeEpcAssessment,
   resolveProgrammeEpcEur,
   extractCommissionBounds,

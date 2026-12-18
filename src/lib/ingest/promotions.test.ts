@@ -511,7 +511,7 @@ describe('revoked code sanitization and promo-match qualifier parity', () => {
       }
       const parsed = JSON.parse(String(init?.body || '[]'));
       postedBodies.push(parsed);
-      if (parsed[0]?.product_id !== null) {
+      if (parsed[0]?.product_id != null) {
         return new Response('{"code":"23503","message":"foreign key violation"}', { status: 409 });
       }
       return new Response('', { status: 201 });
@@ -524,7 +524,8 @@ describe('revoked code sanitization and promo-match qualifier parity', () => {
       fetchMock,
     );
     expect(res).toEqual({ committed: 1, isolatedErrors: 0 });
-    expect((postedBodies[postedBodies.length - 1] as { product_id: null }[])[0].product_id).toBeNull();
+    const retryRow = (postedBodies[postedBodies.length - 1] as Record<string, unknown>[])[0];
+    expect('product_id' in retryRow).toBe(false);
   });
 
   it('prevents free-shipping minSpend or banner copy from turning into fabricated fixed discounts and fails closed on missing stale-feed metrics', async () => {

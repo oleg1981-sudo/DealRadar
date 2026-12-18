@@ -17,6 +17,7 @@ const semantics = promoSemantics as {
   collapsePromoWhitespace: (raw: string) => string;
   normalizeLocalizedNumericTokens: (raw: string) => string;
   toCents: (amount: number) => number;
+  stripNegatedForeignMarkets: (raw: string) => string;
   hasNonDeMarketRestriction: (raw: string) => boolean;
   extractApplicableDeExclusionSubjects: (...parts: Array<string | null | undefined>) => string[];
   extractMinSpendRequirements: (
@@ -373,17 +374,25 @@ export function isPromotionApplicableToDeal(deal: NormalizedDeal, promo: Merchan
   }
 
   // 2. Enforce explicit positive scope restrictions in terms/description ("Nur gültig für Staubsauger", "Gültig nur für Lark M2").
+  const cleanedScopeText = semantics
+    .stripNegatedForeignMarkets(`${description}\n${terms}`)
+    .replace(/\(\s*\)/g, ' ');
   const scopeRe =
     /\b(?:nur\s+g[üu]ltig\s+(?:auf|f[üu]r|bei)|g[üu]ltig\s+nur\s+(?:auf|f[üu]r|bei)|gilt\s+nur\s+(?:auf|f[üu]r|bei)|valid\s+only\s+(?:on|for))\s*:?\s*([^\n.;!]{2,200})/gi;
   let sm: RegExpExecArray | null;
-  while ((sm = scopeRe.exec(`${description}\n${terms}`)) !== null) {
+  while ((sm = scopeRe.exec(cleanedScopeText)) !== null) {
     if (!matchesTargetPhrase(sm[1], deal, canonDealHaystack, dealCompact)) return false;
   }
 
   if (skus.length > 0) return true;
 
-  // 3. Check product/category target clauses in title ("auf ...", "für ...", "on ...").
-  const targetMatch = title.match(/\b(?:auf|f[üu]r|on)\s+(.+)$/i);
+  // 3. Check product/category target clauses in title ("auf ...", "für ...", "on ..."),
+  // stripping negated foreign-market clauses ("(nicht für AT)", "außer in Österreich") first.
+  const cleanedTargetTitle = semantics
+    .stripNegatedForeignMarkets(title)
+    .replace(/\(\s*\)/g, ' ')
+    .trim();
+  const targetMatch = cleanedTargetTitle.match(/\b(?:auf|f[üu]r|on)\s+(.+)$/i);
   if (!targetMatch) return true;
 
   return matchesTargetPhrase(targetMatch[1], deal, canonDealHaystack, dealCompact);

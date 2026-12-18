@@ -11,6 +11,7 @@ const {
   collapsePromoWhitespace,
   normalizeLocalizedNumericTokens,
   toCents,
+  stripNegatedForeignMarkets,
   hasNonDeMarketRestriction,
   extractApplicableDeExclusionSubjects,
   extractMinSpendRequirements,
@@ -357,16 +358,18 @@ function isPromotionApplicableToDeal(rawDeal, rawPromo) {
   }
 
   // Enforce explicit positive scope restrictions in terms/description ("Nur gültig für Staubsauger", "Gültig nur für Lark M2").
+  const cleanedScopeText = stripNegatedForeignMarkets(`${description}\n${terms}`).replace(/\(\s*\)/g, ' ');
   const scopeRe =
     /\b(?:nur\s+g[üu]ltig\s+(?:auf|f[üu]r|bei)|g[üu]ltig\s+nur\s+(?:auf|f[üu]r|bei)|gilt\s+nur\s+(?:auf|f[üu]r|bei)|valid\s+only\s+(?:on|for))\s*:?\s*([^\n.;!]{2,200})/gi;
   let sm;
-  while ((sm = scopeRe.exec(`${description}\n${terms}`)) !== null) {
+  while ((sm = scopeRe.exec(cleanedScopeText)) !== null) {
     if (!matchesTargetPhrase(sm[1], deal, canonDealHaystack, dealCompact)) return false;
   }
 
   if (skus.length > 0) return true;
 
-  const targetMatch = title.match(/\b(?:auf|f[üu]r|on)\s+(.+)$/i);
+  const cleanedTargetTitle = stripNegatedForeignMarkets(title).replace(/\(\s*\)/g, ' ').trim();
+  const targetMatch = cleanedTargetTitle.match(/\b(?:auf|f[üu]r|on)\s+(.+)$/i);
   if (!targetMatch) return true;
 
   return matchesTargetPhrase(targetMatch[1], deal, canonDealHaystack, dealCompact);

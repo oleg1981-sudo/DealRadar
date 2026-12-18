@@ -508,6 +508,7 @@ export default async function DealDetailPage({ params }: Props) {
                   href={offer.goUrl('voucher')}
                   regularHref={offer.goUrl('web')}
                   label={offer.bestVoucher ? t('voucherCopyAndGo') : t('goToShop', { shop: deal.shopName })}
+                  regularLabel={t('goToShop', { shop: deal.shopName })}
                   voucherCode={offer.bestVoucher?.code ?? null}
                   voucherEndsAt={offer.bestVoucher?.endsAt ?? null}
                   copiedLabel={t('voucherCopied')}
