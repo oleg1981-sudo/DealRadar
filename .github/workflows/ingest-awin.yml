@@ -132,4 +132,4 @@ jobs:
             echo "::error::A merchant's rows were defaulted to \"electronics\" because no category rule matched. See the ingestion step's log for the merchant name and sample products, then add an ADVERTISER_CATEGORY or NAME_CATEGORY_OVERRIDES rule in scripts/lib/awin-category.cjs. Do NOT widen a regex until the error stops — read the product names (see CLAUDE.md)."
             exit 1
           fi
-          echo "every merchant matched a category rule"
+          echo "no merchant exceeded the 50% uncategorised fail threshold (check ingest logs for any sub-50% fallback warnings)"

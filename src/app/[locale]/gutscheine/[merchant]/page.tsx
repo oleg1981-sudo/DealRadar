@@ -16,6 +16,7 @@ import {
   resolveMerchantVoucherHubData,
 } from '@/lib/offers/voucher-hub-cache';
 import { VoucherBox } from '@/components/deals/VoucherBox';
+import { DealGoButton } from '@/components/deals/DealGoButton';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 import { gaItemAttr } from '@/lib/analytics/items';
 import { formatPrice } from '@/lib/utils/format';
@@ -140,21 +141,23 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                 break;
               }
             }
-            if (promo.code && matchedDeal && matchedOffer?.bestVoucher) {
+            const promoGoHref = `${base}/go/promo/${encodeURIComponent(promo.promotionId)}?c=voucher`;
+            if (promo.code) {
+              const hasMatchedOffer = Boolean(matchedDeal && matchedOffer?.bestVoucher);
               return (
                 <VoucherBox
                   key={promo.promotionId}
                   code={promo.code}
                   title={promo.title}
-                  effectivePrice={matchedOffer.effectivePrice}
-                  savingsEur={matchedOffer.bestVoucher.savingsEur}
-                  currency={matchedDeal.currency}
+                  effectivePrice={hasMatchedOffer ? matchedOffer!.effectivePrice : null}
+                  savingsEur={hasMatchedOffer ? matchedOffer!.bestVoucher!.savingsEur : null}
+                  currency={matchedDeal?.currency ?? promo.currency ?? 'EUR'}
                   locale={params.locale}
-                  goHref={matchedOffer.goUrl('voucher')}
+                  goHref={hasMatchedOffer ? matchedOffer!.goUrl('voucher') : promoGoHref}
                   shopName={merchantName}
                   endsAt={promo.endsAt}
                   terms={promo.terms}
-                  analyticsItem={gaItemAttr(matchedDeal)}
+                  analyticsItem={matchedDeal ? gaItemAttr(matchedDeal) : undefined}
                   analyticsList="voucher_hub"
                   labels={{
                     heading: t('voucherHeading'),
@@ -166,47 +169,38 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                 />
               );
             }
-            const fallbackDeal = !promo.code
-              ? (candidatePool.find(
-                  (d) =>
-                    !d.hidden &&
-                    (!promo.advertiserId || !d.merchantId || promo.advertiserId === d.merchantId) &&
-                    (promo.minSpend == null || d.salePrice >= promo.minSpend) &&
-                    isPromotionApplicableToDeal(d, promo),
-                ) ?? null)
-              : null;
+            const fallbackDeal =
+              candidatePool.find(
+                (d) =>
+                  !d.hidden &&
+                  (!promo.advertiserId || !d.merchantId || promo.advertiserId === d.merchantId) &&
+                  (promo.minSpend == null || d.salePrice >= promo.minSpend) &&
+                  isPromotionApplicableToDeal(d, promo),
+              ) ?? null;
             const fallbackGoHref = fallbackDeal
               ? `${base}/go/${encodeURIComponent(fallbackDeal.slug ?? fallbackDeal.productId)}?c=voucher`
-              : null;
+              : promoGoHref;
             return (
               <div key={promo.promotionId} className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 text-sm">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="font-semibold text-zinc-900">{promo.title}</p>
-                  {fallbackGoHref && <SponsoredBadge />}
+                  <SponsoredBadge />
                 </div>
-                {promo.code && (
-                  <p className="mt-1">
-                    {t('codeLabel')}{' '}
-                    <code className="rounded bg-white px-2 py-0.5 font-mono font-bold">{promo.code}</code>
-                  </p>
-                )}
                 {promo.terms && <p className="mt-1 text-xs text-zinc-600">{promo.terms}</p>}
-                {fallbackDeal && fallbackGoHref && (
-                  <div className="mt-3">
-                    <a
-                      href={fallbackGoHref}
-                      target="_blank"
-                      rel="noopener noreferrer nofollow sponsored"
-                      data-analytics-event="cta_go_to_deal"
-                      data-analytics-source="voucher"
-                      data-analytics-list="voucher_hub"
-                      data-analytics-item={gaItemAttr(fallbackDeal)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-amber-800"
-                    >
-                      {t('viewDeal')}
-                    </a>
-                  </div>
-                )}
+                <div className="mt-3">
+                  <a
+                    href={fallbackGoHref}
+                    target="_blank"
+                    rel="noopener noreferrer nofollow sponsored"
+                    data-analytics-event="cta_go_to_deal"
+                    data-analytics-source="voucher"
+                    data-analytics-list="voucher_hub"
+                    data-analytics-item={fallbackDeal ? gaItemAttr(fallbackDeal) : undefined}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-700 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-amber-800"
+                  >
+                    {t('viewDeal')}
+                  </a>
+                </div>
               </div>
             );
           })
@@ -255,20 +249,20 @@ export default async function MerchantVoucherHubPage({ params }: Props) {
                       {formatPrice(offer.effectivePrice, d.currency, params.locale)}
                     </p>
                   </div>
-                  <div className="mt-3 flex items-center gap-2">
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
                     <SponsoredBadge />
-                    <a
+                    <DealGoButton
                       href={offer.goUrl('voucher')}
-                      target="_blank"
-                      rel="noopener noreferrer nofollow sponsored"
-                      data-analytics-event="cta_go_to_deal"
-                      data-analytics-source="voucher_hub_product"
-                      data-analytics-list="voucher_hub"
-                      data-analytics-item={gaItemAttr(d)}
-                      className="rounded-lg bg-accent-hover px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-deep"
-                    >
-                      {t('viewDeal')}
-                    </a>
+                      regularHref={offer.goUrl('voucher')}
+                      label={offer.bestVoucher ? t('voucherCopyAndGo') : t('viewDeal')}
+                      voucherCode={offer.bestVoucher?.code ?? null}
+                      voucherEndsAt={offer.bestVoucher?.endsAt ?? null}
+                      copiedLabel={t('voucherCopied')}
+                      analyticsSource="voucher_hub_product"
+                      analyticsList="voucher_hub"
+                      analyticsItem={gaItemAttr(d)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-accent-hover px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-deep"
+                    />
                   </div>
                 </div>
               );

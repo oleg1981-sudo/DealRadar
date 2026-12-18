@@ -400,5 +400,43 @@ describe('voucher-hub-cache freshness, fail-closed revocation safety, and <2 MiB
     });
     expect(knownFromSnapshotDuringDegradedKpi.notFound).toBe(false);
     expect(knownFromSnapshotDuringDegradedKpi.scopedDeals).toHaveLength(1);
+
+    // Compact title clamping preserves UTF-16 surrogate pairs, contradictory fixed-vs-cap rows stay excluded after DB round-trip,
+    // and vouchers expiring mid-I/O during per-merchant loads are excluded from activePromos.
+    const emojiTitle = `${'x'.repeat(319)}💡`;
+    const compactEmoji = projectCompactHubPromotions([
+      sampleHubPromo({ promotionId: 'emoji-title', title: emojiTitle }),
+    ]);
+    expect(compactEmoji).toHaveLength(1);
+    expect(compactEmoji[0].title.isWellFormed()).toBe(true);
+
+    const contraPersisted = sampleHubPromo({
+      promotionId: 'contra-cap-persisted',
+      code: 'CAPRT',
+      title: '20 € Rabatt',
+      terms: 'Maximaler Rabatt: €10',
+      discountType: null,
+      discountValue: null,
+    });
+    expect(projectCompactHubPromotions([contraPersisted])).toHaveLength(0);
+
+    const expiringMidIo = sampleHubPromo({
+      promotionId: 'exp-mid-io',
+      code: 'MIDIO',
+      endsAt: new Date(fakeNowMs + 500).toISOString(),
+    });
+    const postIoHub = await resolveMerchantVoucherHubData({
+      merchantSlug: '19810',
+      compactPromos: [],
+      shops: [],
+      knownPromoAdvertiserIds: new Set(['19810']),
+      nowMs: fakeNowMs,
+      loadFullPromosFn: async () => [expiringMidIo],
+      loadDealsFn: async () => {
+        fakeNowMs += 1000;
+        return [deal260];
+      },
+    });
+    expect(postIoHub.activePromos).toHaveLength(0);
   });
 });

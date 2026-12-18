@@ -144,13 +144,18 @@ export async function GET(
   );
   const promoMap = new Map(promoEntries);
 
+  // Sample the evaluation clock AFTER all DB and promotion awaits so slow upstream I/O
+  // can never admit an offer whose 7-day verification expired during the request or overshoot max-age.
+  const evalNow = new Date();
+  const evalNowMs = evalNow.getTime();
+
   const rankedOffers = rankedDeals
     .map((deal) => {
       const promos = deal.merchantId ? promoMap.get(deal.merchantId) ?? [] : [];
-      const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl: base, now });
+      const offer = resolveVerifiedOffer({ deal, promotions: promos, baseUrl: base, now: evalNow });
       return { deal, offer };
     })
-    .filter(({ offer }) => offer.isLiveVerified);
+    .filter(({ deal, offer }) => offer.isLiveVerified && remainingLiveVerifySeconds(deal, evalNowMs) !== null);
 
   // Compute earliest promotion transition (including future startsAt) BEFORE filtering vouchers.xml
   // so an empty or pre-transition voucher feed never caches across an upcoming promotion start.
@@ -171,7 +176,7 @@ export async function GET(
 
   let minVerifyRemaining: number | null = null;
   for (const { deal } of items) {
-    const rem = remainingLiveVerifySeconds(deal, nowMs);
+    const rem = remainingLiveVerifySeconds(deal, evalNowMs);
     if (rem !== null && (minVerifyRemaining === null || rem < minVerifyRemaining)) {
       minVerifyRemaining = rem;
     }

@@ -98,7 +98,15 @@ function setBoundedTask<V>(map: Map<string, V>, key: string, value: V): void {
 
 function clampCompactTitle(raw: string): string {
   const trimmed = (raw || '').trim();
-  return trimmed.length <= 320 ? trimmed : trimmed.slice(0, 320);
+  const maybeWellFormed = (trimmed as string & { toWellFormed?: () => string }).toWellFormed;
+  const safe = typeof maybeWellFormed === 'function' ? maybeWellFormed.call(trimmed) : trimmed;
+  if (safe.length <= 320) return safe;
+  let end = 320;
+  const last = safe.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return safe.slice(0, Math.max(0, end));
 }
 
 /**
@@ -618,6 +626,7 @@ export async function resolveMerchantVoucherHubData(input: {
     loadFullPromosFn = loadFullPromotionsForAdvertisers,
     loadDealsFn = loadFreshMerchantHubDeals,
   } = input;
+  const startWallMs = Date.now();
 
   const emptyResult: ResolvedMerchantVoucherHubData = {
     notFound: true,
@@ -713,14 +722,21 @@ export async function resolveMerchantVoucherHubData(input: {
 
   const merchantName =
     namedPromo?.advertiserName || matchedShopName || scopedDeals[0]?.shopName || merchantSlug.replace(/-/g, ' ');
+  // Advance the evaluation clock by elapsed async I/O duration so a voucher expiring while
+  // per-merchant promotions or deals are loading is never partitioned as active.
+  const elapsedIoMs = Math.max(0, Date.now() - startWallMs);
+  const postIoNowMs = nowMs + elapsedIoMs;
   const horizonFiltered = matched.filter((p) => {
     if (p.status !== 'active') return true;
-    if (p.endsAt && Number.isFinite(Date.parse(p.endsAt)) && Date.parse(p.endsAt) - nowMs <= horizonMs) {
+    if (p.endsAt && Number.isFinite(Date.parse(p.endsAt)) && Date.parse(p.endsAt) - postIoNowMs <= horizonMs) {
       return false;
     }
     return true;
   });
-  const { active: activePromos, revoked: revokedPromos } = partitionMerchantVoucherPromotions(horizonFiltered, nowMs);
+  const { active: activePromos, revoked: revokedPromos } = partitionMerchantVoucherPromotions(
+    horizonFiltered,
+    postIoNowMs,
+  );
   const pricingPool = [...activePromos, ...revokedPromos];
 
   return {

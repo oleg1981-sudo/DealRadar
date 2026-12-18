@@ -24,6 +24,7 @@ import { DealAttributes } from '@/components/deals/DealAttributes';
 import { RelatedDeals } from '@/components/deals/RelatedDeals';
 import { SponsoredBadge } from '@/components/deals/SponsoredBadge';
 import { VoucherBox } from '@/components/deals/VoucherBox';
+import { DealGoButton } from '@/components/deals/DealGoButton';
 import { WebMcpBridge } from '@/components/deals/WebMcpBridge';
 import { productGallery } from '@/lib/utils/product-details';
 import { sanitizeDescriptionHtml } from '@/lib/utils/description-render';
@@ -503,18 +504,18 @@ export default async function DealDetailPage({ params }: Props) {
                 <div className="flex items-center gap-2">
                   <SponsoredBadge />
                 </div>
-                <a
-                  href={offer.goUrl('web')}
-                  target="_blank"
-                  rel="noopener noreferrer nofollow sponsored"
-                  data-analytics-event="cta_go_to_deal"
-                  data-analytics-source="pdp"
-                  data-analytics-list="pdp"
-                  data-analytics-item={gaItemAttr(deal)}
-                  className="flex h-12 w-full items-center justify-center rounded-lg bg-accent-hover font-semibold text-white transition hover:bg-accent-deep"
-                >
-                  {t('goToShop', { shop: deal.shopName })}
-                </a>
+                <DealGoButton
+                  href={offer.goUrl('voucher')}
+                  regularHref={offer.goUrl('web')}
+                  label={offer.bestVoucher ? t('voucherCopyAndGo') : t('goToShop', { shop: deal.shopName })}
+                  voucherCode={offer.bestVoucher?.code ?? null}
+                  voucherEndsAt={offer.bestVoucher?.endsAt ?? null}
+                  copiedLabel={t('voucherCopied')}
+                  analyticsSource="pdp"
+                  analyticsList="pdp"
+                  analyticsItem={gaItemAttr(deal)}
+                  className="flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-accent-hover font-semibold text-white transition hover:bg-accent-deep"
+                />
                 <PriceAlertButton
                   productId={deal.productId}
                   productName={deal.productName}

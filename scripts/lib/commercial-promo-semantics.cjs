@@ -14,7 +14,7 @@ const FOREIGN_CUR_TOKEN = '(?:£|\\$|(?<![A-Za-zÄÖÜäöüß])(?:GBP|CHF|USD|P
 const NUM_END = '(?!\\d|[.,]\\d)';
 
 const SPEND_NOUN =
-  '(?:Mindestbestellwert|Mindesteinkaufswert|Mindestumsatz|Mindestwarenwert|Bestellwert|Warenkorb(?:wert)?|Warenwert|Einkaufswert|Umsatz|MBW|MOV|min\\.?\\s*(?:order\\s*(?:value|amount|total)?|basket\\s*(?:value|amount|total)?|purchase\\s*(?:value|amount|total)?|cart\\s*(?:value|amount|total)?|spend(?:ing)?)|minimum\\s*(?:order\\s*(?:value|amount|total)?|basket\\s*(?:value|amount|total)?|purchase\\s*(?:value|amount|total)?|cart\\s*(?:value|amount|total)?|spend(?:ing)?)|(?:order|basket|purchase|cart)\\s+(?:value|amount|total))';
+  '(?:Mindestbestellwert|Mindestbestellsumme|Mindestbestellbetrag|Mindestkaufbetrag|Mindestwarenkorbwert|Mindesteinkaufswert|Mindestumsatz|Mindestwarenwert|Bestellwert|Bestellsumme|Bestellbetrag|Warenkorb(?:wert|summe)?|Warenwert|Einkaufswert|Einkaufssumme|Kaufpreis|Umsatz|MBW|MOV|min\\.?\\s*(?:order\\s*(?:value|amount|total)?|basket\\s*(?:value|amount|total)?|purchase\\s*(?:value|amount|total)?|cart\\s*(?:value|amount|total)?|spend(?:ing)?)|minimum\\s*(?:order\\s*(?:value|amount|total)?|basket\\s*(?:value|amount|total)?|purchase\\s*(?:value|amount|total)?|cart\\s*(?:value|amount|total)?|spend(?:ing)?)|(?:order|basket|purchase|cart)\\s+(?:value|amount|total))';
 
 const HORIZONTAL_WS_RUN_RE = /[\t\f\v \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]{2,}/g;
 
@@ -140,6 +140,23 @@ const FOREIGN_COUNTRY_WORDS =
   '(?:[öo]sterreich\\w*|oesterreich\\w*|austria\\w*|schweiz\\w*|switzerland|suisse|svizzera|frankreich|france|italien|italy|spanien|spain|niederlande|netherlands|holland|belgien|belgium|luxemburg|luxembourg|polen|poland|tschechien|czechia|d[äa]nemark|daenemark|denmark|schweden|sweden|norwegen|norway|finnland|finland|portugal|irland|ireland|ungarn|hungary|rum[äa]nien|romania|griechenland|greece|gro[ßs]britannien|grossbritannien|united\\s+kingdom|great\\s+britain|england|u\\.?k\\.?|usa|u\\.s\\.a\\.|united\\s+states|kanada|canada|australien|australia)';
 const FOREIGN_COUNTRY_CODES = '(?:AT|CH|FR|IT|ES|NL|BE|LU|PL|CZ|DK|SE|NO|FI|PT|IE|HU|RO|GR|UK|GB|US|CA|AU)';
 
+// Strip negated foreign-market exclusions ("ausgenommen Österreich", "außer in Österreich", "nicht für AT",
+// "ohne Österreich", "excluding Austria") so excluding a non-DE market never marks a DE-valid voucher foreign-only.
+const NEGATED_FOREIGN_LIST_WORD_RE = new RegExp(
+  `\\b(?:ausgenommen|ausgeschlossen|au[ßs]er(?:halb)?(?:\\s+(?:in|f[üu]r|von))?|ausser(?:halb)?(?:\\s+(?:in|f[üu]r|fuer|von))?|ohne|nicht(?:\\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?\\s+(?:in|f[üu]r|fuer|nach)|gilt\\s+nicht\\s+(?:in|f[üu]r|fuer)|not(?:\\s+(?:valid|redeemable|applicable|available))?\\s+(?:in|for)|exkl(?:usive|\\.)?|exclud(?:es?|ed|ing)|except(?:\\s+(?:for|in))?)\\b(?:\\s*[:,-])?\\s*(?:(?:der|die|das|den|dem)\\s+)?${FOREIGN_COUNTRY_WORDS}(?:\\s*(?:,|\\/|&|\\bund\\b|\\band\\b|\\boder\\b|\\bor\\b)\\s*(?:(?:der|die|das|den|dem)\\s+)?${FOREIGN_COUNTRY_WORDS})*`,
+  'gi',
+);
+const NEGATED_FOREIGN_LIST_CODE_RE = new RegExp(
+  `\\b(?:[Aa][Uu][Ss][Gg][Ee][Nn][Oo][Mm][Mm][Ee][Nn]|[Aa][Uu][Ss][Gg][Ee][Ss][Cc][Hh][Ll][Oo][Ss][Ss][Ee][Nn]|[Aa][Uu](?:[ßs]|[Ss][Ss])[Ee][Rr](?:[Hh][Aa][Ll][Bb])?(?:\\s+(?:[Ii][Nn]|[Ff][ÜüUu][Rr]|[Ff][Uu][Ee][Rr]|[Vv][Oo][Nn]))?|[Oo][Hh][Nn][Ee]|[Nn][Ii][Cc][Hh][Tt](?:\\s+(?:[Gg][ÜüUu][Ll][Tt][Ii][Gg]|[Ee][Ii][Nn][Ll][ÖöOo][Ss][Bb][Aa][Rr]))?\\s+(?:[Ii][Nn]|[Ff][ÜüUu][Rr]|[Ff][Uu][Ee][Rr]|[Nn][Aa][Cc][Hh])|[Gg][Ii][Ll][Tt]\\s+[Nn][Ii][Cc][Hh][Tt]\\s+(?:[Ii][Nn]|[Ff][ÜüUu][Rr]|[Ff][Uu][Ee][Rr])|[Nn][Oo][Tt](?:\\s+(?:[Vv][Aa][Ll][Ii][Dd]|[Aa][Pp][Pp][Ll][Ii][Cc][Aa][Bb][Ll][Ee]))?\\s+(?:[Ii][Nn]|[Ff][Oo][Rr])|[Ee][Xx][Kk][Ll](?:[Uu][Ss][Ii][Vv][Ee]|\\.)?|[Ee][Xx][Cc][Ll][Uu][Dd](?:[Ee][Ss]?|[Ee][Dd]|[Ii][Nn][Gg])|[Ee][Xx][Cc][Ee][Pp][Tt](?:\\s+(?:[Ff][Oo][Rr]|[Ii][Nn]))?)\\b(?:\\s*[:,-])?\\s*(?<![A-Za-zÄÖÜäöüß])${FOREIGN_COUNTRY_CODES}(?![A-Za-zÄÖÜäöüß])(?:\\s*(?:,|\\/|&|\\b[Uu][Nn][Dd]\\b|\\b[Aa][Nn][Dd]\\b|\\b[Oo][Dd][Ee][Rr]\\b|\\b[Oo][Rr]\\b)\\s*(?<![A-Za-zÄÖÜäöüß])${FOREIGN_COUNTRY_CODES}(?![A-Za-zÄÖÜäöüß]))*`,
+  'g',
+);
+
+function stripNegatedForeignMarkets(rawText) {
+  return String(rawText || '')
+    .replace(NEGATED_FOREIGN_LIST_WORD_RE, ' ')
+    .replace(NEGATED_FOREIGN_LIST_CODE_RE, ' ');
+}
+
 const DE_MARKET_EXCLUSION_WORD_RE = new RegExp(
   `\\b(?:nicht(?:\\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?|gilt\\s+nicht|kein(?:e|en|er|em)?\\s+(?:versand|lieferung|g[üu]ltigkeit|rabatt|gutschein)|ausgenommen|ausgeschlossen|au[ßs]er(?:halb)?(?:\\s+von)?|ohne|exkl(?:usive|\\.)?|exclud(?:es?|ed|ing)|except(?:\\s+(?:for|in))?|not(?:\\s+(?:valid|redeemable|applicable|available))?)\\b(?:\\s*[:,-])?\\s*(?:(?:in|f[üu]r|nach|auf|to|for)\\s+)?(?:${FOREIGN_COUNTRY_WORDS}(?:\\s*(?:,|\\/|&|\\bund\\b|\\band\\b|\\boder\\b|\\bor\\b)\\s*))*(?:(?:kunden|bestellungen|lieferungen|orders?|customers?)\\s+(?:in|aus|nach|from|to)\\s+)?(?:deutschland\\w*|germany|[\\w.-]{1,120}\\.de)\\b|\\b(?:deutschland|germany)\\s+(?:ist\\s+|wird\\s+|bleibt\\s+|is\\s+)?(?:ausgeschlossen|ausgenommen|excluded)\\b`,
   'i',
@@ -154,7 +171,12 @@ const DE_MARKET_EXCLUSION_CODE_RE = new RegExp(
 );
 
 const NON_DE_ONLY_MARKET_WORD_RE = new RegExp(
-  `\\b(?:(?:(?:nur|exklusiv|ausschlie[ßs]lich)(?:\\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?|(?:g[üu]ltig|gilt|einl[öo]sbar|anwendbar)\\s+(?:nur|exklusiv|ausschlie[ßs]lich))\\s+(?:in|f[üu]r|bei)|only\\s+(?:valid|redeemable|applicable)?\\s*(?:in|for)|(?:valid|redeemable|applicable)\\s+only\\s+(?:in|for))\\s+(?:(?:kunden|bestellungen|lieferungen|orders?|customers?)\\s+(?:in|aus|nach|from)\\s+)?(?:(?:der|die|das|den|dem)\\s+)?(?:${FOREIGN_COUNTRY_WORDS}|\\b(?:at|ch|gb|fr|nl|be|pl|it|es)\\b)(?![^\\n.;!]{0,60}\\b(?:deutschland|germany|dach)\\b)`,
+  `\\b(?:(?:(?:nur|exklusiv|ausschlie[ßs]lich)(?:\\s+(?:g[üu]ltig|einl[öo]sbar|anwendbar|verf[üu]gbar))?|(?:g[üu]ltig|gilt|einl[öo]sbar|anwendbar)\\s+(?:nur|exklusiv|ausschlie[ßs]lich))\\s+(?:(?:in|f[üu]r|bei)\\s+)?|(?:g[üu]ltig|gilt|einl[öo]sbar|anwendbar)\\s+(?:in|f[üu]r)(?:\\s+(?:bestellungen|kunden|lieferungen)\\s+aus)?\\s+|(?:f[üu]r\\s+)?(?:kunden|bestellungen|lieferungen)\\s+aus\\s+|only\\s+(?:valid|redeemable|applicable)?\\s*(?:in|for)\\s+|(?:valid|redeemable|applicable)\\s+only\\s+(?:in|for)\\s+|(?:valid|redeemable|applicable)\\s+(?:in|for)\\s+)(?:(?:kunden|bestellungen|lieferungen|orders?|customers?)\\s+(?:in|aus|nach|from)\\s+)?(?:(?:der|die|das|den|dem)\\s+)?(?:${FOREIGN_COUNTRY_WORDS}|(?<![A-Za-zÄÖÜäöüß])${FOREIGN_COUNTRY_CODES}(?![A-Za-zÄÖÜäöüß]))(?:\\s*(?:,|\\/|&|\\bund\\b|\\band\\b|\\boder\\b|\\bor\\b)\\s*(?:(?:der|die|das|den|dem)\\s+)?(?:${FOREIGN_COUNTRY_WORDS}|(?<![A-Za-zÄÖÜäöüß])${FOREIGN_COUNTRY_CODES}(?![A-Za-zÄÖÜäöüß])))*(?:\\s+only\\b)?(?![^\\n.;!]{0,60}\\b(?:deutschland|germany|dach)\\b)`,
+  'i',
+);
+
+const NON_DE_TRAILING_ONLY_RE = new RegExp(
+  `(?:(?:^|[^A-Za-zÄÖÜäöüß0-9])${FOREIGN_COUNTRY_WORDS}|(?<![A-Za-zÄÖÜäöüß0-9])${FOREIGN_COUNTRY_CODES})(?![A-Za-zÄÖÜäöüß0-9])\\s+(?:only|exklusiv|ausschlie[ßs]lich)\\b`,
   'i',
 );
 
@@ -165,10 +187,35 @@ function hasNonDeMarketRestriction(rawText) {
   const s = collapsePromoWhitespace(rawText);
   if (!s) return false;
   if (DE_MARKET_EXCLUSION_WORD_RE.test(s) || DE_MARKET_EXCLUSION_CODE_RE.test(s)) return true;
-  if (!NON_DE_ONLY_MARKET_WORD_RE.test(s) && !NON_DE_ONLY_DOMAIN_RE.test(s)) return false;
-  // Cancel foreign-only lock ONLY when an affirmative (non-negated) uppercase `DE` market code appears in the same clause.
-  if (/\b(?:und|and|oder|or|&|\/|,)\s*DE\b/i.test(s) && /(?<![A-Za-zÄÖÜäöüß])DE(?![A-Za-zÄÖÜäöüß])/.test(s)) {
-    return false;
+
+  const withoutNegatedForeign = stripNegatedForeignMarkets(s);
+  const hasExplicitDeMention =
+    /\b(?:deutschland\w*|germany|dach|d-a-ch|d\/a\/ch)\b/i.test(withoutNegatedForeign) ||
+    /(?<![A-Za-zÄÖÜäöüß0-9])DE(?![A-Za-zÄÖÜäöüß0-9])/.test(withoutNegatedForeign) ||
+    /(?<=[A-Za-z0-9])\.de\b/i.test(withoutNegatedForeign);
+
+  // Check clause-by-clause so a shared multi-regional clause ("Deutschland: ab 50 EUR. Gültig in AT: ab 150 EUR")
+  // does not lock out Germany when an affirmative DE clause exists alongside a foreign clause.
+  const hasStandaloneForeignLock =
+    NON_DE_ONLY_MARKET_WORD_RE.test(withoutNegatedForeign) ||
+    NON_DE_TRAILING_ONLY_RE.test(withoutNegatedForeign) ||
+    NON_DE_ONLY_DOMAIN_RE.test(withoutNegatedForeign);
+  if (!hasStandaloneForeignLock) return false;
+
+  // Guard against false matches on bare "valid for AT" without "only" when Germany is also affirmatively mentioned.
+  if (hasExplicitDeMention) {
+    // Only still lock out DE if there is an explicit exclusivity cue (`nur`, `only`, `exklusiv`, `ausschließlich`)
+    // attached exclusively to a foreign market with no DE in the same clause.
+    const explicitExclusiveForeign = new RegExp(
+      `\\b(?:(?:nur|exklusiv|ausschlie[ßs]lich)(?:\\s+(?:g[üu]ltig|einl[öo]sbar))?|(?:g[üu]ltig|gilt)\\s+(?:nur|exklusiv|ausschlie[ßs]lich)|(?:valid\\s+)?only\\s+(?:in|for))\\s+(?:(?:in|f[üu]r|bei)\\s+)?(?:(?:der|die|das|den|dem)\\s+)?(?:${FOREIGN_COUNTRY_WORDS}|(?<![A-Za-zÄÖÜäöüß])${FOREIGN_COUNTRY_CODES}(?![A-Za-zÄÖÜäöüß]))(?![^\\n.;!]{0,60}(?:\\b(?:deutschland|germany|dach)\\b|(?<![A-Za-zÄÖÜäöüß])DE(?![A-Za-zÄÖÜäöüß])))`,
+      'i',
+    );
+    if (!explicitExclusiveForeign.test(withoutNegatedForeign) && !NON_DE_TRAILING_ONLY_RE.test(withoutNegatedForeign)) {
+      return false;
+    }
+    if (/\b(?:und|and|oder|or|&|\/|,)\s*(?:DE|Deutschland|Germany)\b/i.test(withoutNegatedForeign)) {
+      return false;
+    }
   }
   return true;
 }
@@ -176,17 +223,17 @@ function hasNonDeMarketRestriction(rawText) {
 const MARKET_SINGLE_ATOM =
   '(?:deutschland|germany|dach|d-a-ch|d\\/a\\/ch|[öo]sterreich|oesterreich|austria|schweiz|switzerland|frankreich|france|italien|italy|spanien|spain|niederlande|netherlands|belgien|belgium|polen|poland|gro[ßs]britannien|united\\s+kingdom|england|usa|united\\s+states|DE|AT|CH|FR|IT|ES|NL|BE|PL|UK|GB|US)';
 
-// Shared or single market label followed by `:`, e.g. `Deutschland:`, `Deutschland/Österreich:`, `DE / AT:`, `Österreich & Schweiz:`.
+// Shared or single market label followed by `:`, e.g. `Deutschland:`, `Deutschland/Österreich:`, `Deutschland und Österreich:`, `DE und AT:`.
 const MARKET_HEADING_PREFIX_RE = new RegExp(
-  `^\\s*((?:(?:in|f[üu]r|for)\\s+)?${MARKET_SINGLE_ATOM}(?:\\s*(?:\\/|&|,|\\bund\\b|\\band\\b|\\boder\\b|\\bor\\b)\\s*${MARKET_SINGLE_ATOM})*)\\s*:\\s*(.*)$`,
+  `^\\s*((?:(?:in|f[üu]r|for)\\s+)?${MARKET_SINGLE_ATOM}(?:\\s*(?:\\/|&|,|\\bund\\b|\\band\\b|\\boder\\b|\\bor\\b|\\+)\\s*${MARKET_SINGLE_ATOM})*)\\s*:\\s*(.*)$`,
   'i',
 );
 
-// Split mid-sentence BEFORE a new `<MarketList>:` heading (after `und`, `and`, `sowie`, `,`, `;`, `|`, ` - `,
-// or ` / ` following an amount/currency/discount clause like `AT: ab 50 EUR / DE: ab 150 EUR`),
-// while NEVER splitting inside a shared `Deutschland/Österreich:` or `DE / AT:` label before its colon!
+// Split mid-sentence BEFORE a new `<MarketList>:` heading ONLY when preceded by an already-completed clause
+// (currency/amount/discount/punctuation), NEVER inside a shared heading like `Deutschland und Österreich: ab 150 EUR`
+// or `DE und AT: ab €150`!
 const MID_SENTENCE_MARKET_HEADING_SPLIT_RE = new RegExp(
-  `(?:\\s+(?:und|and|sowie|w[äa]hrend|while|bzw\\.?)\\s+|\\s*[,;|]\\s*|\\s+[-–—]\\s+|(?<=(?:\\d|€|£|\\$|%|\\b(?:EUR|Euro|CHF|GBP|USD|PLN|rabatt\\w*|discount|off|ausgeschlossen|excluded)\\b))\\s*\\/\\s*)(?=(?:(?:in|f[üu]r|for)\\s+)?${MARKET_SINGLE_ATOM}(?:\\s*(?:\\/|&)\\s*${MARKET_SINGLE_ATOM})*\\s*:)`,
+  `(?:(?<=(?:\\d|€|£|\\$|%|\\b(?:EUR|Euro|CHF|GBP|USD|PLN|rabatt\\w*|discount|off|ausgeschlossen|excluded|mbw|mov|bestellwert|warenkorbwert)\\b))\\s+(?:und|and|sowie|w[äa]hrend|while|bzw\\.?)\\s+|\\s*[,;|]\\s*|\\s+[-–—]\\s+|(?<=(?:\\d|€|£|\\$|%|\\b(?:EUR|Euro|CHF|GBP|USD|PLN|rabatt\\w*|discount|off|ausgeschlossen|excluded)\\b))\\s*\\/\\s*)(?=(?:(?:in|f[üu]r|for)\\s+)?${MARKET_SINGLE_ATOM}(?:\\s*(?:\\/|&|\\bund\\b|\\band\\b)\\s*${MARKET_SINGLE_ATOM})*\\s*:)`,
   'gi',
 );
 
@@ -202,20 +249,21 @@ const POSITIVE_SPEND_TRAILING_COMMA_SPLIT_RE =
 function classifyMarketFragment(fragment) {
   const s = String(fragment || '');
   if (!s) return 'global';
-  const hasDe =
-    /(?:^|[^A-Za-zÄÖÜäöüß0-9])(?:deutschland\w*|germany|dach|d-a-ch|d\/a\/ch)(?![A-Za-zÄÖÜäöüß0-9])/i.test(s) ||
-    /(?<![A-Za-zÄÖÜäöüß0-9])DE(?![A-Za-zÄÖÜäöüß0-9])/.test(s) ||
-    /(?<=[A-Za-z0-9])\.de\b/i.test(s);
-  if (hasDe && !DE_MARKET_EXCLUSION_WORD_RE.test(s) && !DE_MARKET_EXCLUSION_CODE_RE.test(s)) {
-    return 'de';
-  }
   if (DE_MARKET_EXCLUSION_WORD_RE.test(s) || DE_MARKET_EXCLUSION_CODE_RE.test(s)) {
     return 'foreign';
   }
+  const withoutNegatedForeign = stripNegatedForeignMarkets(s);
+  const hasDe =
+    /(?:^|[^A-Za-zÄÖÜäöüß0-9])(?:deutschland\w*|germany|dach|d-a-ch|d\/a\/ch)(?![A-Za-zÄÖÜäöüß0-9])/i.test(withoutNegatedForeign) ||
+    /(?<![A-Za-zÄÖÜäöüß0-9])DE(?![A-Za-zÄÖÜäöüß0-9])/.test(withoutNegatedForeign) ||
+    /(?<=[A-Za-z0-9])\.de\b/i.test(withoutNegatedForeign);
+  if (hasDe) {
+    return 'de';
+  }
   const hasForeign =
-    new RegExp(`(?:^|[^A-Za-zÄÖÜäöüß0-9])${FOREIGN_COUNTRY_WORDS}(?![A-Za-zÄÖÜäöüß0-9])`, 'i').test(s) ||
-    new RegExp(`(?<![A-Za-zÄÖÜäöüß0-9])${FOREIGN_COUNTRY_CODES}(?![A-Za-zÄÖÜäöüß0-9])`).test(s) ||
-    /(?<=[A-Za-z0-9])\.(?:at|ch|co\.uk|pl|fr|it|es|nl|be)\b/i.test(s);
+    new RegExp(`(?:^|[^A-Za-zÄÖÜäöüß0-9])${FOREIGN_COUNTRY_WORDS}(?![A-Za-zÄÖÜäöüß0-9])`, 'i').test(withoutNegatedForeign) ||
+    new RegExp(`(?<![A-Za-zÄÖÜäöüß0-9])${FOREIGN_COUNTRY_CODES}(?![A-Za-zÄÖÜäöüß0-9])`).test(withoutNegatedForeign) ||
+    /(?<=[A-Za-z0-9])\.(?:at|ch|co\.uk|pl|fr|it|es|nl|be)\b/i.test(withoutNegatedForeign);
   if (hasForeign) return 'foreign';
   return 'global';
 }
@@ -228,13 +276,17 @@ function preprocessCommercialText(...parts) {
     .replace(/\bz\.\s*b\./gi, 'zb')
     .replace(/\bu\.\s*a\./gi, 'ua')
     .replace(/\bd\.\s*h\./gi, 'dh')
+    .replace(/\bi\.\s*h\.\s*v\./gi, 'in hoehe von')
     .replace(/\binkl\./gi, 'inkl')
     .replace(/\bexkl\./gi, 'exkl')
+    .replace(/\bzzgl\./gi, 'zzgl')
+    .replace(/\bggf\./gi, 'ggf')
     .replace(/\bca\./gi, 'ca')
     .replace(/\bnr\./gi, 'nr')
     .replace(/\bbzw\./gi, 'bzw')
-    .replace(/\bmind\.(?=\s*(?:\d|€|£|\$|EUR|Euro))/gi, 'mind')
-    .replace(/\bmin\.(?=\s*(?:order|spend|basket|purchase|cart|\d|€|£|\$|EUR|Euro)\b)/gi, 'min');
+    .replace(/\bmax\.(?=\s*(?:rabatt|ersparnis|discount|savings?|abzug|nachlass|von|of|:|\d|€|£|\$|EUR|Euro))/gi, 'max')
+    .replace(/\bmind\.(?=\s*(?:\d|€|£|\$|EUR|Euro|bestell|waren|einkauf))/gi, 'mind')
+    .replace(/\bmin\.(?=\s*(?:order|spend|basket|purchase|cart|\d|€|£|\$|EUR|Euro))/gi, 'min');
 
   return normalizeLocalizedNumericTokens(joined)
     .replace(MID_SENTENCE_MARKET_HEADING_SPLIT_RE, '\n')
@@ -342,42 +394,56 @@ const FOREIGN_MONEY = `(?:(${FOREIGN_CUR_TOKEN})\\s*${AMT_TOKEN}${NUM_END}|${AMT
 const ANY_CUR_MONEY = `(?:(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN})\\s*${AMT_TOKEN}${NUM_END}|${AMT_TOKEN}${NUM_END}\\s*(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN}))`;
 const ANY_OPTIONAL_CUR_MONEY = `(?:(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN})\\s*${AMT_TOKEN}${NUM_END}|${AMT_TOKEN}${NUM_END}\\s*(?:${CUR_TOKEN}|${FOREIGN_CUR_TOKEN})?)`;
 
+const ORDER_ACTION_NOUN = '(?:orders?|purchases?|baskets?|carts?|bestellung(?:en)?|eink(?:auf|[äa]ufe)n?)';
+const OPTIONAL_BRUTTO_QUAL = '(?:\\(\\s*(?:brutto|netto|inkl\\s*mwst\\.?)\\s*\\)\\s*)?';
+const SPEND_CONNECTOR = '(?:in\\s+h(?:[öo]|oe)he\\s+von|von|ab|of|from|at\\s+least|mindestens|mind\\b|minimum|min\\b|>=|:|=|[-–])';
+
 const EUR_STRICT_MIN_PATTERNS = [
   new RegExp(
-    `\\b(?:(?:on|for|f[üu]r|bei)\\s+)?(?:orders?|purchases?|baskets?|carts?|bestellungen?|eink(?:auf|[äa]ufe)n?)\\s+(?:over|above|more\\s+than|exceeding|[üu]ber|ueber|mehr\\s+als)\\s*:?\\s*${EUR_MONEY_OPTIONAL}`,
+    `\\b(?:(?:on|for|f[üu]r|bei)\\s+)?${ORDER_ACTION_NOUN}\\s+(?:over|above|more\\s+than|exceeding|[üu]ber|ueber|mehr\\s+als)\\s*:?\\s*${EUR_MONEY_OPTIONAL}`,
     'gi',
   ),
   new RegExp(`\\bspend\\s+(?:over|above|more\\s+than)\\s*:?\\s*${EUR_MONEY}`, 'gi'),
-  new RegExp(`\\b${SPEND_NOUN}\\b\\s*(?:[üu]ber|ueber|mehr\\s+als|over|above|more\\s+than|>)\\s*:?\\s*${EUR_MONEY_OPTIONAL}`, 'gi'),
-  new RegExp(`\\b(?:[üu]ber|ueber|mehr\\s+als|more\\s+than)\\s*${EUR_MONEY}\\s*(?:${SPEND_NOUN}|einkauf\\w*|bestell\\w*)`, 'gi'),
+  new RegExp(
+    `\\b${SPEND_NOUN}\\b\\s*${OPTIONAL_BRUTTO_QUAL}(?:[üu]ber|ueber|mehr\\s+als|over|above|more\\s+than|>)\\s*:?\\s*${EUR_MONEY_OPTIONAL}`,
+    'gi',
+  ),
+  new RegExp(
+    `(?<![A-Za-zÄÖÜäöüß])(?:[üu]ber|ueber|mehr\\s+als|more\\s+than)\\s*${EUR_MONEY}\\s*(?:${SPEND_NOUN}|einkauf\\w*|bestell\\w*)`,
+    'gi',
+  ),
 ];
 
 const EUR_INCLUSIVE_MIN_PATTERNS = [
   new RegExp(
-    `\\b(?:ab|bei|from)(?:\\s+|(?=[\\d€]))(?:einem\\s+)?(?:(?:mindestens|mind\\b|wenigstens)\\s+)?(?:${SPEND_NOUN}(?:\\s+(?:von|of))?\\s*:?\\s*)?${EUR_MONEY}(?:\\s*${SPEND_NOUN})?`,
+    `\\b(?:ab|bei|from)(?:\\s+|(?=[\\d€]))(?:eine[mr]?\\s+)?(?:(?:mindestens|mind\\b|wenigstens)\\s+)?(?:(?:${SPEND_NOUN}|${ORDER_ACTION_NOUN})(?:\\s*${OPTIONAL_BRUTTO_QUAL}(?:in\\s+h(?:[öo]|oe)he\\s+von|von|of))?\\s*:?\\s*)?${EUR_MONEY}(?:\\s*${SPEND_NOUN})?`,
+    'gi',
+  ),
+  new RegExp(
+    `\\b(?:f[üu]r|bei|for|on)\\s+${ORDER_ACTION_NOUN}\\s+(?:von|of)\\s*${EUR_MONEY}\\s*(?:oder\\s+mehr|or\\s+more)\\b`,
     'gi',
   ),
   new RegExp(`\\b(?:mindestens|mind\\b|at\\s+least)\\s*${EUR_MONEY}(?:\\s*(?:${SPEND_NOUN}|bestell\\w*|einkauf\\w*|ausgeb\\w*))?`, 'gi'),
-  new RegExp(`\\bspend\\s+(?:at\\s+least\\s+|min(?:imum)?\\s+)?${EUR_MONEY}`, 'gi'),
+  new RegExp(`\\bspend\\s+(?:a\\s+minimum\\s+of\\s+|at\\s+least\\s+|min(?:imum)?(?:\\s+of)?\\s+)?${EUR_MONEY}`, 'gi'),
   new RegExp(
-    `\\b(?:(?:on|for|f[üu]r|bei)\\s+)?(?:orders?|purchases?|baskets?|carts?|bestellungen?|eink(?:auf|[äa]ufe)n?)\\s+(?:from|of|at\\s+least|ab)\\s*:?\\s*${EUR_MONEY_OPTIONAL}`,
+    `\\b(?:(?:on|for|f[üu]r|bei)\\s+)?${ORDER_ACTION_NOUN}\\s+(?:from|of|at\\s+least|ab)\\s*:?\\s*${EUR_MONEY_OPTIONAL}`,
     'gi',
   ),
-  new RegExp(`\\b${SPEND_NOUN}\\b(?:\\s*(?:von|ab|of|from|at\\s+least|mindestens|>=|:|=|[-–]))*\\s*${EUR_MONEY_OPTIONAL}`, 'gi'),
+  new RegExp(`\\b${SPEND_NOUN}\\b\\s*${OPTIONAL_BRUTTO_QUAL}(?:\\s*${SPEND_CONNECTOR})*\\s*${EUR_MONEY_OPTIONAL}`, 'gi'),
   new RegExp(`${EUR_MONEY}\\s*[-–]?\\s*\\b${SPEND_NOUN}\\b`, 'gi'),
 ];
 
 const FOREIGN_MIN_PATTERNS = [
   new RegExp(
-    `\\b(?:ab|bei|from)(?:\\s+|(?=[\\d£$]))(?:einem\\s+)?(?:(?:mindestens|mind\\b)\\s+)?(?:${SPEND_NOUN}(?:\\s+(?:von|of))?\\s*:?\\s*)?${FOREIGN_MONEY}(?:\\s*${SPEND_NOUN})?`,
+    `\\b(?:ab|bei|from)(?:\\s+|(?=[\\d£$]))(?:eine[mr]?\\s+)?(?:(?:mindestens|mind\\b)\\s+)?(?:(?:${SPEND_NOUN}|${ORDER_ACTION_NOUN})(?:\\s+(?:in\\s+h(?:[öo]|oe)he\\s+von|von|of))?\\s*:?\\s*)?${FOREIGN_MONEY}(?:\\s*${SPEND_NOUN})?`,
     'gi',
   ),
-  new RegExp(`\\bspend\\s+(?:at\\s+least\\s+|over\\s+|above\\s+|more\\s+than\\s+)?${FOREIGN_MONEY}`, 'gi'),
+  new RegExp(`\\bspend\\s+(?:a\\s+minimum\\s+of\\s+|at\\s+least\\s+|over\\s+|above\\s+|more\\s+than\\s+)?${FOREIGN_MONEY}`, 'gi'),
   new RegExp(
-    `\\b(?:(?:on|for|f[üu]r|bei)\\s+)?(?:orders?|purchases?|baskets?|carts?|bestellungen?|eink(?:auf|[äa]ufe)n?)\\s+(?:over|above|more\\s+than|from|of|[üu]ber|ab)\\s*:?\\s*${FOREIGN_MONEY}`,
+    `\\b(?:(?:on|for|f[üu]r|bei)\\s+)?${ORDER_ACTION_NOUN}\\s+(?:over|above|more\\s+than|from|of|[üu]ber|ab)\\s*:?\\s*${FOREIGN_MONEY}`,
     'gi',
   ),
-  new RegExp(`\\b${SPEND_NOUN}\\b(?:\\s*(?:von|ab|of|from|[üu]ber|over|above|:|=|[-–]))*\\s*${FOREIGN_MONEY}`, 'gi'),
+  new RegExp(`\\b${SPEND_NOUN}\\b\\s*${OPTIONAL_BRUTTO_QUAL}(?:\\s*(?:in\\s+h(?:[öo]|oe)he\\s+von|von|ab|of|from|[üu]ber|over|above|min\\b|minimum|:|=|[-–]))*\\s*${FOREIGN_MONEY}`, 'gi'),
   new RegExp(`${FOREIGN_MONEY}\\s*[-–]?\\s*\\b${SPEND_NOUN}\\b`, 'gi'),
 ];
 
@@ -525,7 +591,14 @@ function inferDiscountFromClauseText(rawClauseText) {
     .replace(new RegExp(`\\b(?:statt|uvp|was)\\s*${ANY_OPTIONAL_CUR_MONEY}`, 'gi'), ' ')
     .replace(
       new RegExp(
-        `\\b(?:ab|bei|from)(?:\\s+|(?=[\\d€£$]))(?:einem\\s+)?(?:(?:mindestens|mind\\b|wenigstens)\\s+)?(?:${SPEND_NOUN}(?:\\s+(?:von|of))?\\s*:?\\s*)?${ANY_CUR_MONEY}(?:\\s*${SPEND_NOUN})?`,
+        `\\b(?:ab|bei|from)(?:\\s+|(?=[\\d€£$]))(?:eine[mr]?\\s+)?(?:(?:mindestens|mind\\b|wenigstens)\\s+)?(?:(?:${SPEND_NOUN}|${ORDER_ACTION_NOUN})(?:\\s*${OPTIONAL_BRUTTO_QUAL}(?:in\\s+h(?:[öo]|oe)he\\s+von|von|of))?\\s*:?\\s*)?${ANY_CUR_MONEY}(?:\\s*${SPEND_NOUN})?`,
+        'gi',
+      ),
+      ' ',
+    )
+    .replace(
+      new RegExp(
+        `\\b(?:f[üu]r|bei|for|on)\\s+${ORDER_ACTION_NOUN}\\s+(?:von|of)\\s*${ANY_CUR_MONEY}\\s*(?:oder\\s+mehr|or\\s+more)\\b`,
         'gi',
       ),
       ' ',
@@ -535,18 +608,22 @@ function inferDiscountFromClauseText(rawClauseText) {
       ' ',
     )
     .replace(
-      new RegExp(`\\bspend\\s+(?:at\\s+least\\s+|min(?:imum)?\\s+|over\\s+|above\\s+|more\\s+than\\s+)?${ANY_CUR_MONEY}`, 'gi'),
+      new RegExp(`\\bspend\\s+(?:a\\s+minimum\\s+of\\s+|at\\s+least\\s+|min(?:imum)?(?:\\s+of)?\\s+|over\\s+|above\\s+|more\\s+than\\s+)?${ANY_CUR_MONEY}`, 'gi'),
       ' ',
     )
     .replace(
       new RegExp(
-        `\\b(?:(?:on|for|f[üu]r|bei)\\s+)?(?:orders?|purchases?|baskets?|carts?|bestellungen?|eink(?:auf|[äa]ufe)n?)\\s+(?:over|above|more\\s+than|exceeding|from|of|at\\s+least|[üu]ber|ueber|mehr\\s+als|ab)\\s*:?\\s*${ANY_OPTIONAL_CUR_MONEY}`,
+        `\\b(?:(?:on|for|f[üu]r|bei)\\s+)?${ORDER_ACTION_NOUN}\\s+(?:over|above|more\\s+than|exceeding|from|of|at\\s+least|[üu]ber|ueber|mehr\\s+als|ab)\\s*:?\\s*${ANY_OPTIONAL_CUR_MONEY}`,
         'gi',
       ),
       ' ',
     )
     .replace(
-      new RegExp(`\\b${SPEND_NOUN}\\b(?:\\s*(?:von|ab|of|from|[üu]ber|ueber|mehr\\s+als|over|above|more\\s+than|at\\s+least|mindestens|>=|>|:|=|[-–]))*\\s*${ANY_OPTIONAL_CUR_MONEY}`, 'gi'),
+      new RegExp(`(?<![A-Za-zÄÖÜäöüß])(?:[üu]ber|ueber|mehr\\s+als|more\\s+than)\\s*${ANY_CUR_MONEY}\\s*(?:${SPEND_NOUN}|einkauf\\w*|bestell\\w*)`, 'gi'),
+      ' ',
+    )
+    .replace(
+      new RegExp(`\\b${SPEND_NOUN}\\b\\s*${OPTIONAL_BRUTTO_QUAL}(?:\\s*(?:in\\s+h(?:[öo]|oe)he\\s+von|von|ab|of|from|[üu]ber|ueber|mehr\\s+als|over|above|more\\s+than|at\\s+least|mindestens|mind\\b|minimum|min\\b|>=|>|:|=|[-–]))*\\s*${ANY_OPTIONAL_CUR_MONEY}`, 'gi'),
       ' ',
     )
     .replace(new RegExp(`${ANY_CUR_MONEY}\\s*[-–]?\\s*\\b${SPEND_NOUN}\\b`, 'gi'), ' ');
@@ -681,8 +758,10 @@ function resolveEffectivePromoCommercials(promo) {
   const rawVal = promo?.discountValue ?? promo?.discount_value ?? null;
   let discountValue = rawVal != null && Number.isFinite(Number(rawVal)) ? Number(rawVal) : null;
 
+  let inferredForCapCheck = null;
   if (hasAnyText) {
     const inferred = inferScopedDeDiscount(title, description, terms);
+    inferredForCapCheck = inferred;
     if (inferred.foreignOnlyDiscount) {
       return {
         eligible: false,
@@ -730,8 +809,16 @@ function resolveEffectivePromoCommercials(promo) {
     }
   }
 
-  // Contradictory fixed discount exceeding explicit maximum savings cap (`20 € Rabatt` + `Maximaler Rabatt: €10`): fail closed.
-  if (discountType === 'fixed' && discountValue != null && maxCapEur != null && toCents(discountValue) > toCents(maxCapEur)) {
+  // Contradictory fixed discount exceeding explicit maximum savings cap (`20 € Rabatt` + `Maximaler Rabatt: €10`):
+  // fail closed BOTH when structured discount fields are present AND after DB round-trip when ingest cleared them.
+  const structuredContradictsCap =
+    discountType === 'fixed' && discountValue != null && maxCapEur != null && toCents(discountValue) > toCents(maxCapEur);
+  const textContradictsCap =
+    inferredForCapCheck?.type === 'fixed' &&
+    inferredForCapCheck.value != null &&
+    maxCapEur != null &&
+    toCents(inferredForCapCheck.value) > toCents(maxCapEur);
+  if (structuredContradictsCap || textContradictsCap) {
     return {
       eligible: false,
       discountType: null,

@@ -424,12 +424,21 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
     }
   }
 
+  const verifiedClickPidForOpaque = (opaque) => {
+    if (!opaque || !opaque.clickToken) return null;
+    const candidate = productIdByClickId.get(opaque.clickToken);
+    if (!candidate) return null;
+    // Cross-verify the 64-bit product digest carried in `dr1:<pidHash16>:<clickToken>`
+    // so mismatched or reused click tokens never misattribute a transaction.
+    return hashProductId16(candidate) === opaque.pidHash16 ? candidate : null;
+  };
+
   const productIdByHash16 = new Map();
   const stillNeedsHash = transactions.some((tx) => {
     if (!tx || tx.product_id || !tx.clickref2) return false;
     const opaque = parseOpaqueClickRef2(tx.clickref2);
     if (!opaque) return false;
-    return !(opaque.clickToken && productIdByClickId.has(opaque.clickToken));
+    return !verifiedClickPidForOpaque(opaque);
   });
 
   if (stillNeedsHash && unresolvedHashes.size > 0) {
@@ -455,6 +464,7 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
   }
 
   const existingProductByTxId = new Map();
+  let existingLookupOk = true;
   if (missingProductTxIds.size > 0) {
     const txIdList = [...missingProductTxIds];
     for (let i = 0; i < txIdList.length; i += 80) {
@@ -466,7 +476,10 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
         `${supaUrl}/rest/v1/transactions?transaction_id=in.(${encodeURIComponent(chunk)})&product_id=not.is.null&select=transaction_id,product_id`,
         { headers: pgHeaders },
       );
-      if (!res.ok) break;
+      if (!res.ok) {
+        existingLookupOk = false;
+        break;
+      }
       for (const r of await res.json()) {
         if (r?.transaction_id && r?.product_id) {
           existingProductByTxId.set(String(r.transaction_id), String(r.product_id));
@@ -475,17 +488,13 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
     }
   }
 
-  return transactions.map((tx) => {
+  const resolvedRows = transactions.map((tx) => {
     if (!tx || tx.product_id) return tx;
     let resolved = null;
     if (tx.clickref2) {
       const opaque = parseOpaqueClickRef2(tx.clickref2);
       if (opaque) {
-        if (opaque.clickToken && productIdByClickId.has(opaque.clickToken)) {
-          resolved = productIdByClickId.get(opaque.clickToken);
-        } else if (productIdByHash16.has(opaque.pidHash16)) {
-          resolved = productIdByHash16.get(opaque.pidHash16);
-        }
+        resolved = verifiedClickPidForOpaque(opaque) || productIdByHash16.get(opaque.pidHash16) || null;
       }
     }
     if (!resolved && tx.transaction_id && existingProductByTxId.has(String(tx.transaction_id))) {
@@ -493,11 +502,20 @@ async function resolveOpaqueTransactionReferences(supaUrl, pgHeaders, transactio
     }
     return resolved ? { ...tx, product_id: resolved } : tx;
   });
+  resolvedRows._existingProductByTxId = existingProductByTxId;
+  resolvedRows._existingLookupOk = existingLookupOk;
+  return resolvedRows;
 }
 
 async function upsertTransactionsResilient(supaUrl, pgHeaders, rawTransactions, fetchFn = fetch) {
   const transactions = await resolveOpaqueTransactionReferences(supaUrl, pgHeaders, rawTransactions, fetchFn);
-  const candidatePids = [...new Set(transactions.map((t) => t.product_id).filter(isValidPostgrestPrintableId))];
+  const existingProductByTxId = new Map(transactions._existingProductByTxId || []);
+  let existingLookupOk = transactions._existingLookupOk !== false;
+  const candidatePids = [
+    ...new Set(
+      [...transactions.map((t) => t.product_id), ...existingProductByTxId.values()].filter(isValidPostgrestPrintableId),
+    ),
+  ];
   const existingPids = new Set();
   let pidLookupOk = true;
   for (let i = 0; i < candidatePids.length; i += 80) {
@@ -515,10 +533,83 @@ async function upsertTransactionsResilient(supaUrl, pgHeaders, rawTransactions, 
     }
   }
 
-  const sanitized = transactions.map((tx) => ({
-    ...tx,
-    product_id: tx.product_id && (!pidLookupOk || existingPids.has(tx.product_id)) ? tx.product_id : null,
-  }));
+  // If a transaction supplied a raw product_id that no longer exists in `deals`, check whether
+  // `transactions` already holds a valid established `product_id` before demoting to null.
+  const staleRawTxIds = [
+    ...new Set(
+      transactions
+        .filter(
+          (tx) =>
+            tx?.product_id &&
+            pidLookupOk &&
+            !existingPids.has(tx.product_id) &&
+            tx.transaction_id &&
+            isValidPostgrestPrintableId(String(tx.transaction_id)) &&
+            !existingProductByTxId.has(String(tx.transaction_id)),
+        )
+        .map((tx) => String(tx.transaction_id)),
+    ),
+  ];
+  if (staleRawTxIds.length > 0) {
+    for (let i = 0; i < staleRawTxIds.length; i += 80) {
+      const chunk = staleRawTxIds
+        .slice(i, i + 80)
+        .map((id) => quotePostgrestInValue(id, 'awin-reconcile-stale-tx'))
+        .join(',');
+      const res = await fetchFn(
+        `${supaUrl}/rest/v1/transactions?transaction_id=in.(${encodeURIComponent(chunk)})&product_id=not.is.null&select=transaction_id,product_id`,
+        { headers: pgHeaders },
+      );
+      if (!res.ok) {
+        existingLookupOk = false;
+        break;
+      }
+      const rows = await res.json();
+      const extraPids = [];
+      for (const r of rows) {
+        if (r?.transaction_id && r?.product_id) {
+          existingProductByTxId.set(String(r.transaction_id), String(r.product_id));
+          if (!existingPids.has(String(r.product_id)) && isValidPostgrestPrintableId(String(r.product_id))) {
+            extraPids.push(String(r.product_id));
+          }
+        }
+      }
+      if (extraPids.length > 0) {
+        const extraChunk = extraPids.map((id) => quotePostgrestInValue(id, 'awin-reconcile-extra-deals')).join(',');
+        const dRes = await fetchFn(
+          `${supaUrl}/rest/v1/deals?product_id=in.(${encodeURIComponent(extraChunk)})&select=product_id`,
+          { headers: pgHeaders },
+        );
+        if (dRes.ok) {
+          for (const dr of await dRes.json()) {
+            if (dr?.product_id) existingPids.add(dr.product_id);
+          }
+        }
+      }
+    }
+  }
+
+  // Separate rows with a known product_id from rows where product_id could not be verified against
+  // existing transactions (on transient read errors), omitting `product_id` on the latter so PostgREST
+  // merge-duplicates preserves any established DB attribution while keeping uniform keys per batch (no PGRST102).
+  const withProductId = [];
+  const preserveExistingProductId = [];
+  for (const tx of transactions) {
+    let finalPid = tx.product_id && (!pidLookupOk || existingPids.has(tx.product_id)) ? tx.product_id : null;
+    if (!finalPid && tx.transaction_id && existingProductByTxId.has(String(tx.transaction_id))) {
+      const prevPid = existingProductByTxId.get(String(tx.transaction_id));
+      if (!pidLookupOk || existingPids.has(prevPid)) {
+        finalPid = prevPid;
+      }
+    }
+    if (!finalPid && !existingLookupOk) {
+      const withoutPid = { ...tx };
+      delete withoutPid.product_id;
+      preserveExistingProductId.push(withoutPid);
+    } else {
+      withProductId.push({ ...tx, product_id: finalPid });
+    }
+  }
 
   const postHeaders = {
     ...pgHeaders,
@@ -529,56 +620,58 @@ async function upsertTransactionsResilient(supaUrl, pgHeaders, rawTransactions, 
 
   let committed = 0;
   let isolatedErrors = 0;
-  for (let i = 0; i < sanitized.length; i += 200) {
-    const chunk = sanitized.slice(i, i + 200);
-    const upRes = await fetchFn(endpoint, {
-      method: 'POST',
-      headers: postHeaders,
-      body: JSON.stringify(chunk),
-    });
-    if (upRes.ok) {
-      committed += chunk.length;
-      continue;
-    }
-    const errText = await upRes.text();
-    console.warn(`[reconcile] batch upsert failed (HTTP ${upRes.status}: ${errText.slice(0, 160)}) — isolating per row`);
-    for (const row of chunk) {
-      let rowRes = await fetchFn(endpoint, {
+  for (const group of [withProductId, preserveExistingProductId]) {
+    for (let i = 0; i < group.length; i += 200) {
+      const chunk = group.slice(i, i + 200);
+      const upRes = await fetchFn(endpoint, {
         method: 'POST',
         headers: postHeaders,
-        body: JSON.stringify([row]),
+        body: JSON.stringify(chunk),
       });
-      if (!rowRes.ok) {
-        const rowBody = await rowRes.text();
-        let parsedErr = null;
-        try {
-          parsedErr = JSON.parse(rowBody);
-        } catch {
-          /* plain text error body */
-        }
-        const pgCode = parsedErr && typeof parsedErr === 'object' ? String(parsedErr.code || '') : '';
-        const errDetail =
-          parsedErr && typeof parsedErr === 'object'
-            ? `${parsedErr.message || ''} ${parsedErr.details || ''} ${parsedErr.hint || ''}`
-            : rowBody;
-        const isProductFkViolation =
-          errDetail.includes('transactions_product_id_fkey') ||
-          ((pgCode ? pgCode === '23503' : /\b23503\b/.test(rowBody)) &&
-            (/product_id/i.test(errDetail) || /foreign\s+key/i.test(errDetail)));
-        if (row.product_id && isProductFkViolation) {
-          rowRes = await fetchFn(endpoint, {
-            method: 'POST',
-            headers: postHeaders,
-            body: JSON.stringify([{ ...row, product_id: null }]),
-          });
-        }
-        if (!rowRes.ok) {
-          isolatedErrors++;
-          console.error(`[reconcile] isolated tx ${row.transaction_id} failed: HTTP ${rowRes.status}`);
-          continue;
-        }
+      if (upRes.ok) {
+        committed += chunk.length;
+        continue;
       }
-      committed++;
+      const errText = await upRes.text();
+      console.warn(`[reconcile] batch upsert failed (HTTP ${upRes.status}: ${errText.slice(0, 160)}) — isolating per row`);
+      for (const row of chunk) {
+        let rowRes = await fetchFn(endpoint, {
+          method: 'POST',
+          headers: postHeaders,
+          body: JSON.stringify([row]),
+        });
+        if (!rowRes.ok) {
+          const rowBody = await rowRes.text();
+          let parsedErr = null;
+          try {
+            parsedErr = JSON.parse(rowBody);
+          } catch {
+            /* plain text error body */
+          }
+          const pgCode = parsedErr && typeof parsedErr === 'object' ? String(parsedErr.code || '') : '';
+          const errDetail =
+            parsedErr && typeof parsedErr === 'object'
+              ? `${parsedErr.message || ''} ${parsedErr.details || ''} ${parsedErr.hint || ''}`
+              : rowBody;
+          const isProductFkViolation =
+            errDetail.includes('transactions_product_id_fkey') ||
+            ((pgCode ? pgCode === '23503' : /\b23503\b/.test(rowBody)) &&
+              (/product_id/i.test(errDetail) || /foreign\s+key/i.test(errDetail)));
+          if (row.product_id && isProductFkViolation) {
+            rowRes = await fetchFn(endpoint, {
+              method: 'POST',
+              headers: postHeaders,
+              body: JSON.stringify([{ ...row, product_id: null }]),
+            });
+          }
+          if (!rowRes.ok) {
+            isolatedErrors++;
+            console.error(`[reconcile] isolated tx ${row.transaction_id} failed: HTTP ${rowRes.status}`);
+            continue;
+          }
+        }
+        committed++;
+      }
     }
   }
   return { committed, isolatedErrors };

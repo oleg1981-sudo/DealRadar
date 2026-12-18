@@ -426,8 +426,10 @@ function extractHtmlOfferState(html, deal = {}) {
   const dealModel = normIdentifier(deal.model_number);
   const candidates = [];
   const unpricedUnavailableCandidates = [];
+  const unpricedAvailableCandidates = [];
   let nonConflictingOfferCount = 0;
   let sawJsonLdOffers = false;
+  let sawNonNewSkuOffer = false;
 
   for (const block of jsonLdBlocks(html)) {
     for (const entry of collectJsonLdOffers(block)) {
@@ -448,6 +450,14 @@ function extractHtmlOfferState(html, deal = {}) {
         continue;
       }
       const skuMatch = identity.matched;
+
+      // Reject explicitly non-new itemCondition offers (UsedCondition, RefurbishedCondition, DamagedCondition)
+      // so marketplace used listings never certify a new-condition affiliate feed price.
+      const rawCondition = String(offer.itemCondition ?? entry.inherited.itemCondition ?? '');
+      if (rawCondition && /(?:UsedCondition|RefurbishedCondition|DamagedCondition|B-?Ware|Gebraucht)/i.test(rawCondition)) {
+        if (skuMatch) sawNonNewSkuOffer = true;
+        continue;
+      }
 
       const specs = Array.isArray(offer.priceSpecification)
         ? offer.priceSpecification
@@ -482,6 +492,15 @@ function extractHtmlOfferState(html, deal = {}) {
           });
         } else {
           nonConflictingOfferCount++;
+          if (skuMatch) {
+            unpricedAvailableCandidates.push({
+              price: null,
+              compareAt: null,
+              referenceBasis: null,
+              available: available !== false,
+              skuMatch: true,
+            });
+          }
         }
         continue;
       }
@@ -513,12 +532,16 @@ function extractHtmlOfferState(html, deal = {}) {
 
   let chosen = null;
   const unpricedSkuUnavailable = unpricedUnavailableCandidates.filter((c) => c.skuMatch);
-  const allSkuOffers = [...candidates.filter((c) => c.skuMatch), ...unpricedSkuUnavailable];
+  const pricedSkuOffers = candidates.filter((c) => c.skuMatch);
+  const allSkuOffers = [...pricedSkuOffers, ...unpricedSkuUnavailable, ...unpricedAvailableCandidates];
   const hasConflictingSkuAvailability =
     allSkuOffers.some((c) => c.available === false) && allSkuOffers.some((c) => c.available !== false);
-  const hasAnySkuCandidate = allSkuOffers.length > 0;
-  if (hasConflictingSkuAvailability) {
-    // Conflicting duplicate-SKU availability (whether priced or unpriced): refuse to certify live.
+  const skuPrices = pricedSkuOffers.map((c) => c.price).filter((p) => Number.isFinite(p));
+  const hasConflictingSkuPrices =
+    skuPrices.length > 1 && Math.max(...skuPrices) - Math.min(...skuPrices) > 0.01;
+  const hasAnySkuCandidate = allSkuOffers.length > 0 || sawNonNewSkuOffer;
+  if (hasConflictingSkuAvailability || hasConflictingSkuPrices) {
+    // Conflicting duplicate-SKU availability or duplicate-SKU prices (whether priced or unpriced): refuse to certify live.
     chosen = null;
   } else if (candidates.length > 0) {
     const skuMatched = candidates.filter((c) => c.skuMatch && isPlausibleSkuMatchedPrice(c.price, targetPrice));

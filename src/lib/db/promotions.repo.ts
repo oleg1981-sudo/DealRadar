@@ -211,3 +211,23 @@ export async function getAllActiveAndRevokedPromotionsResult(): Promise<Promotio
 export async function getAllActiveAndRevokedPromotions(): Promise<MerchantPromotion[]> {
   return (await getAllActiveAndRevokedPromotionsResult()).promotions;
 }
+
+export async function getPromotionById(promotionId: string): Promise<MerchantPromotion | null> {
+  const cleanId = (promotionId || '').trim();
+  if (!cleanId || cleanId.length > 160 || !supabaseConfigured()) return null;
+  try {
+    const { data, error } = await supabase()
+      .from('merchant_promotions')
+      .select('*')
+      .eq('promotion_id', cleanId)
+      .maybeSingle();
+    if (error || !data) return null;
+    const row = fromPromoRow(data as Record<string, unknown>);
+    const backfilled = await backfillAdvertiserNames([row]);
+    if (!backfilled.ok) return row;
+    return backfilled.promotions[0] ?? row;
+  } catch (err) {
+    console.warn('[promotions.repo] getPromotionById failed:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}

@@ -607,13 +607,16 @@ async function patchVisibilityChunk(baseUrl, headers, chunkIds, hidden, fetchFn 
   return parsePostgrestAffectedResult(res, chunkIds);
 }
 
-async function patchVisibilityBatch(baseUrl, headers, ids, hidden, _nowIso, fetchFn = fetch) {
+async function patchVisibilityBatch(baseUrl, headers, ids, hidden, _nowIso, fetchFn = fetch, onMutationCommitted = null) {
   const validIds = (ids || []).map((id) => String(id ?? ''));
   let totalCommitted = 0;
   const committedIds = [];
   for (let i = 0; i < validIds.length; i += 80) {
     const chunkIds = validIds.slice(i, i + 80);
     const affected = await patchVisibilityChunk(baseUrl, headers, chunkIds, hidden, fetchFn);
+    if (affected.count > 0 && typeof onMutationCommitted === 'function') {
+      onMutationCommitted(affected.count);
+    }
     totalCommitted += affected.count;
     committedIds.push(...(affected.ids.length > 0 ? affected.ids : chunkIds.slice(0, affected.count)));
   }
@@ -651,6 +654,7 @@ async function matchAndUnlockAllowlistDeals({
   nowFn,
   dryRun = false,
   fetchFn = fetch,
+  onMutationCommitted = null,
 } = {}) {
   const baseUrl = normalizeBaseUrl(supabaseUrl);
   const key = String(serviceRoleKey || '').trim();
@@ -730,6 +734,9 @@ async function matchAndUnlockAllowlistDeals({
         }
         if (chunkCandidateIds.length > 0) {
           const affected = await patchVisibilityChunk(baseUrl, headers, chunkCandidateIds, false, fetchFn);
+          if (affected.count > 0 && typeof onMutationCommitted === 'function') {
+            onMutationCommitted(affected.count);
+          }
           const appliedIds = affected.ids.length > 0 ? affected.ids : chunkCandidateIds.slice(0, affected.count);
           committedUnlockIds.push(...appliedIds);
         }
@@ -744,6 +751,7 @@ async function matchAndUnlockAllowlistDeals({
         true,
         sampleClock().toISOString(),
         fetchFn,
+        onMutationCommitted,
       );
       committedRehideIds = rehideRes.ids;
     }

@@ -680,6 +680,9 @@ async function executePromotionsPersistenceAndInvalidation({
       serviceRoleKey: srk,
       dryRun: false,
       fetchFn,
+      onMutationCommitted: () => {
+        anyMutationCommitted = true;
+      },
     });
     if ((promoMatchResult?.unlocked || 0) > 0 || (promoMatchResult?.rehidden || 0) > 0) {
       anyMutationCommitted = true;

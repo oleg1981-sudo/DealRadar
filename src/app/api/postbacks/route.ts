@@ -260,7 +260,13 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
           .select('product_id')
           .eq('click_id', opaqueRef.clickToken)
           .maybeSingle();
-        if (clickRow?.product_id && typeof clickRow.product_id === 'string') {
+        // Cryptographically cross-check `outbound_clicks.product_id` against the 64-bit `pidHash16`
+        // carried in `dr1:<pidHash16>:<clickToken>` so mismatched or reused tokens cannot misattribute.
+        if (
+          clickRow?.product_id &&
+          typeof clickRow.product_id === 'string' &&
+          hashProductId16(clickRow.product_id) === opaqueRef.pidHash16
+        ) {
           productId = clickRow.product_id;
         }
       }
@@ -269,30 +275,57 @@ async function processPostback(body: Record<string, unknown>): Promise<NextRespo
       const dealsTable = supabase().from('deals');
       if (typeof dealsTable.select === 'function') {
         const advId = str(body.advertiser_id) || str(body.advertiserId) || str(body.merchant_id);
-        let q = dealsTable.select('product_id').eq('source', 'awin');
-        if (advId) q = q.eq('merchant_id', advId);
-        const { data: dealRows } = await q.limit(1000);
-        for (const r of (dealRows ?? []) as { product_id?: string }[]) {
-          if (r.product_id && hashProductId16(r.product_id) === opaqueRef.pidHash16) {
-            productId = r.product_id;
-            break;
+        const pageSize = 1000;
+        const maxScanRows = 50_000;
+        for (let offset = 0; offset < maxScanRows && !productId; offset += pageSize) {
+          let q = dealsTable.select('product_id').eq('source', 'awin');
+          if (advId) q = q.eq('merchant_id', advId);
+          const orderedQ = typeof (q as { order?: unknown }).order === 'function'
+            ? (q as unknown as { order: (col: string, opts: { ascending: boolean }) => typeof q }).order('product_id', { ascending: true })
+            : q;
+          const hasRange = typeof (orderedQ as { range?: unknown }).range === 'function';
+          const { data: dealRows, error: dealErr } = hasRange
+            ? await (orderedQ as unknown as { range: (from: number, to: number) => PromiseLike<{ data: unknown; error?: unknown }> }).range(
+                offset,
+                offset + pageSize - 1,
+              )
+            : await orderedQ.limit(pageSize);
+          if (dealErr) break;
+          const page = (dealRows ?? []) as { product_id?: string }[];
+          for (const r of page) {
+            if (r.product_id && hashProductId16(r.product_id) === opaqueRef.pidHash16) {
+              productId = r.product_id;
+              break;
+            }
           }
+          if (!hasRange || page.length < pageSize) break;
         }
       }
     }
   }
 
+  let existingTxUnreadable = false;
   if (!productId) {
     const txTable = supabase().from('transactions');
     if (typeof txTable.select === 'function') {
-      const { data: existingTx } = await txTable
+      const { data: existingTx, error: existingTxErr } = await txTable
         .select('product_id')
         .eq('transaction_id', transactionId)
         .maybeSingle();
-      if (existingTx?.product_id && typeof existingTx.product_id === 'string') {
+      if (existingTxErr) {
+        existingTxUnreadable = true;
+      } else if (existingTx?.product_id && typeof existingTx.product_id === 'string') {
         productId = existingTx.product_id;
       }
     }
+  }
+
+  // If the incoming postback lacks a resolvable product_id (e.g. unresolved opaque ref or status-only update)
+  // AND checking the existing `transactions` row failed due to a transient DB error, fail closed with 503
+  // so AWIN retries instead of overwriting an already-attributed `product_id` with `null`.
+  if (!productId && existingTxUnreadable) {
+    console.warn(`[postback] existing attribution lookup failed for tx ${transactionId} — returning retryable 503`);
+    return NextResponse.json({ error: 'attribution_lookup_unavailable' }, { status: 503 });
   }
 
   const row = {
