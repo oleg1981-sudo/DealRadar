@@ -198,11 +198,11 @@ describe('getRelatedDeals', () => {
   it('excludes the current deal, ignores hidden rows, and prioritizes matching brand', async () => {
     h.configured = false;
     h.mockDeals = [
-      makeDeal({ productId: 'awin:DE:current', brand: 'Anker', discountPercent: 70 }),
-      makeDeal({ productId: 'awin:DE:other1', brand: 'Sony', discountPercent: 60 }),
-      makeDeal({ productId: 'awin:DE:same1', brand: 'anker', discountPercent: 40 }),
-      makeDeal({ productId: 'awin:DE:hidden', brand: 'Anker', hidden: true }),
-      makeDeal({ productId: 'awin:DE:same2', brand: 'Anker', discountPercent: 30 }),
+      makeDeal({ productId: 'awin:DE:current', productName: 'Anker Powerbank', brand: 'Anker', discountPercent: 70 }),
+      makeDeal({ productId: 'awin:DE:other1', productName: 'Sony Headphones', brand: 'Sony', discountPercent: 60 }),
+      makeDeal({ productId: 'awin:DE:same1', productName: 'Anker Charger', brand: 'anker', discountPercent: 40 }),
+      makeDeal({ productId: 'awin:DE:hidden', productName: 'Anker Stand', brand: 'Anker', hidden: true }),
+      makeDeal({ productId: 'awin:DE:same2', productName: 'Anker Cable', brand: 'Anker', discountPercent: 30 }),
     ];
 
     const rel = await getRelatedDeals(

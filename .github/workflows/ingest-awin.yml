@@ -93,6 +93,21 @@ jobs:
             node scripts/flag-homepage-hidden.cjs --apply
           fi
 
+      # Check product image URLs (unwrapping the AWIN image proxy) so dead
+      # merchant assets are hidden from listings instead of showing a grey
+      # "No image available" bitmap. Primary high-discount cards go first.
+      - name: Check product images
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            node scripts/check-deal-images.cjs --limit=2500
+          else
+            node scripts/check-deal-images.cjs --apply --limit=2500
+          fi
+
       # Record today's prices into price_history (real cardiogram data). The
       # verify workflow re-snapshots the same UTC day later with live-checked
       # prices — idempotent upsert, so that pass wins.

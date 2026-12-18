@@ -18,6 +18,25 @@ export interface VoucherHubDirectoryEntry {
  * every listed hub is exactly the set of `/de/gutscheine/<slug>` pages that render as indexable
  * (at least one active or revoked promotion), and the two can never drift apart.
  */
+function isDistinctFromCode(p: CompactHubPromotionSummary): boolean {
+  const title = (p.title || '').trim();
+  if (!title) return false;
+  return title.toUpperCase() !== (p.code || '').trim().toUpperCase();
+}
+
+function pickBestTitle(
+  active: readonly CompactHubPromotionSummary[],
+  revoked: readonly CompactHubPromotionSummary[],
+  fallback: string,
+): string {
+  const descriptiveActive = active.find(isDistinctFromCode)?.title;
+  if (descriptiveActive) return descriptiveActive;
+  const firstActive = active[0]?.title?.trim();
+  if (firstActive) return firstActive;
+  const descriptiveRevoked = revoked.find(isDistinctFromCode)?.title;
+  return descriptiveRevoked ?? fallback;
+}
+
 export function buildVoucherHubDirectory(
   promos: readonly CompactHubPromotionSummary[],
   nowMs: number,
@@ -52,16 +71,17 @@ export function buildVoucherHubDirectory(
     if (!group.slug) continue;
     const { active, revoked } = partitionCompactHubPromotions(group.rows, nowMs);
     if (active.length === 0 && revoked.length === 0) continue;
-    const meaningfulRevokedTitle =
-      revoked[0]?.title && revoked[0].title.trim().toUpperCase() !== (revoked[0].code || '').trim().toUpperCase()
-        ? revoked[0].title
-        : null;
-    const bestTitle = active[0]?.title ?? meaningfulRevokedTitle ?? group.name;
+    const bestTitle = pickBestTitle(active, revoked, group.name);
     const prev = byMerchant.get(group.slug);
     if (prev) {
       prev.activeCount += active.length;
       prev.revokedCount += revoked.length;
-      if (prev.activeCount > 0 && active[0]?.title) prev.bestTitle = active[0].title;
+      const descriptiveActive = active.find(isDistinctFromCode)?.title;
+      if (descriptiveActive) {
+        prev.bestTitle = descriptiveActive;
+      } else if (prev.activeCount > 0 && active[0]?.title?.trim() && prev.bestTitle === prev.name) {
+        prev.bestTitle = active[0].title;
+      }
     } else {
       byMerchant.set(group.slug, {
         slug: group.slug,

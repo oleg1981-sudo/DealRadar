@@ -750,6 +750,176 @@ create trigger trigger_deals_content_changed
   before update on public.deals
   for each row execute function public.deals_touch_content_changed();
 
+-- ── Variant families and image health (2026-12-18) ──────────────────────────
+-- Fashion and sports feeds list every size as its own row, usually under an
+-- identical name ("Thermoman 100 Herrenleggings | Farbe: Black" six times).
+-- Browse grids rendered each size as a separate card: 89 of 736 cards on the
+-- first two pages of every category were repeats. variant_family_key groups
+-- those rows (name without a trailing size designation); variant_primary marks
+-- the one visible row per (market, shop, family) that listings show.
+-- sitemap_deals() reads the same key, so both surfaces agree on a family.
+--
+-- Image health: some merchants keep shipping image URLs that no longer exist
+-- (Sportspar's old /media/image paths redirect to its homepage after a shop
+-- migration). The AWIN image proxy then serves a grey "No image available"
+-- bitmap that looks broken on a card. scripts/check-deal-images.cjs probes the
+-- source and records the verdict against the exact URL it checked, so a feed
+-- that ships a new URL clears a stale "dead" verdict without any extra step.
+--
+-- One ALTER so the generated columns cost a single table rewrite. Changing a
+-- generated expression later needs an explicit drop and re-add of that column.
+alter table public.deals
+  add column if not exists image_checked_url text,
+  add column if not exists image_ok boolean,
+  add column if not exists image_checked_at timestamptz,
+  add column if not exists variant_primary boolean not null default true,
+  add column if not exists variant_family_key text generated always as (
+    coalesce(
+      nullif(
+        regexp_replace(
+          lower(product_name),
+          '[[:space:],;/|(-]*(gr(ö|oe|o)(ß|ss|s)e|size|gr[.])[[:space:]]*:?[[:space:]]*[a-z0-9/.,+ -]{1,16}[)]?[[:space:]]*$',
+          ''
+        ),
+        ''
+      ),
+      product_id
+    )
+  ) stored,
+  add column if not exists has_usable_image boolean generated always as (
+    nullif(btrim(image_url), '') is not null
+    and not coalesce(image_ok = false and image_checked_url = image_url, false)
+  ) stored,
+  add column if not exists image_check_due boolean generated always as (
+    nullif(btrim(image_url), '') is not null
+    and image_checked_url is distinct from image_url
+  ) stored;
+
+create index if not exists deals_variant_family_idx
+  on public.deals (variant_family_key);
+create index if not exists deals_image_check_queue_idx
+  on public.deals (image_checked_at asc nulls first)
+  where hidden = false and image_url is not null;
+
+-- Recompute variant_primary for the given families (all families when NULL).
+-- Visible rows compete; the winner has a usable image first, then the deepest
+-- discount, then the lowest price, then a stable product_id tie-break. Hidden
+-- rows are never primary. Only rows whose flag actually changes are written.
+create or replace function public.refresh_deal_variant_primary(p_keys text[] default null)
+returns integer
+language sql
+set search_path = public
+as $$
+  with ranked as (
+    select d.product_id,
+           (d.hidden = false and row_number() over (
+              partition by d.country, d.shop_name, d.variant_family_key, d.hidden
+              order by d.has_usable_image desc,
+                       d.discount_percent desc nulls last,
+                       d.sale_price asc nulls last,
+                       d.product_id asc
+            ) = 1) as primary_now
+    from public.deals d
+    where p_keys is null or d.variant_family_key = any (p_keys)
+  ),
+  changed as (
+    update public.deals d
+    set variant_primary = r.primary_now
+    from ranked r
+    where d.product_id = r.product_id
+      and d.variant_primary is distinct from r.primary_now
+    returning 1
+  )
+  select count(*)::int from changed;
+$$;
+revoke all on function public.refresh_deal_variant_primary(text[]) from public, anon, authenticated;
+grant execute on function public.refresh_deal_variant_primary(text[]) to service_role;
+
+-- Statement-level maintenance: every write path (ingest upserts, verifier
+-- patches, promo unlocks, prunes) keeps families correct without having to
+-- remember a refresh call. Only rows whose ranking inputs changed are passed
+-- on, so the refresh's own variant_primary update finds nothing to do and the
+-- recursion ends after one empty pass.
+create or replace function public.deals_refresh_variant_families()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+declare
+  v_keys text[];
+begin
+  if TG_OP = 'INSERT' then
+    select array_agg(distinct n.variant_family_key) into v_keys from new_rows n;
+  elsif TG_OP = 'DELETE' then
+    select array_agg(distinct o.variant_family_key) into v_keys from old_rows o;
+  else
+    with moved as (
+      select o.variant_family_key as old_key, n.variant_family_key as new_key
+      from old_rows o
+      join new_rows n using (product_id)
+      where (o.variant_family_key, o.hidden, o.discount_percent, o.sale_price,
+             o.has_usable_image, o.shop_name, o.country)
+            is distinct from
+            (n.variant_family_key, n.hidden, n.discount_percent, n.sale_price,
+             n.has_usable_image, n.shop_name, n.country)
+    )
+    select array_agg(distinct k) into v_keys
+    from (select old_key as k from moved union select new_key from moved) s;
+  end if;
+  if v_keys is not null then
+    perform public.refresh_deal_variant_primary(v_keys);
+  end if;
+  return null;
+end $$;
+
+drop trigger if exists trigger_deals_variant_families_ins on public.deals;
+create trigger trigger_deals_variant_families_ins
+  after insert on public.deals
+  referencing new table as new_rows
+  for each statement execute function public.deals_refresh_variant_families();
+drop trigger if exists trigger_deals_variant_families_upd on public.deals;
+create trigger trigger_deals_variant_families_upd
+  after update on public.deals
+  referencing old table as old_rows new table as new_rows
+  for each statement execute function public.deals_refresh_variant_families();
+drop trigger if exists trigger_deals_variant_families_del on public.deals;
+create trigger trigger_deals_variant_families_del
+  after delete on public.deals
+  referencing old table as old_rows
+  for each statement execute function public.deals_refresh_variant_families();
+
+-- Probe results from scripts/check-deal-images.cjs. p_rows is a JSON array of
+-- {product_id, image_url, ok}; ok = null records an inconclusive probe (only
+-- the timestamp moves, so the row queues behind never-checked ones).
+create or replace function public.record_deal_image_checks(p_rows jsonb)
+returns integer
+language sql
+set search_path = public
+as $$
+  with input as (
+    select x.product_id, x.image_url, x.ok
+    from jsonb_to_recordset(coalesce(p_rows, '[]'::jsonb))
+      as x(product_id text, image_url text, ok boolean)
+    where x.product_id is not null and x.image_url is not null
+  ),
+  changed as (
+    update public.deals d
+    set image_checked_at = now(),
+        image_checked_url = case when i.ok is null then d.image_checked_url else i.image_url end,
+        image_ok = case when i.ok is null then d.image_ok else i.ok end
+    from input i
+    where d.product_id = i.product_id
+      and d.image_url is not distinct from i.image_url
+    returning 1
+  )
+  select count(*)::int from changed;
+$$;
+revoke all on function public.record_deal_image_checks(jsonb) from public, anon, authenticated;
+grant execute on function public.record_deal_image_checks(jsonb) to service_role;
+
+-- Idempotent backfill: a no-op once the flags are correct.
+select public.refresh_deal_variant_primary(null);
+
 -- ── Sitemap quality gate (2026-09-09) ────────────────────────────────────────
 -- Search Console showed an indexation collapse: 28,055 URLs "Discovered -
 -- currently not indexed" (found via the sitemap, never crawled), 5,772
@@ -825,13 +995,9 @@ as $$
     select d.slug,
            d.country::text as country,
            d.content_changed_at as lastmod,
-           -- Variant family: the product name without a trailing size designation, so sibling size
-           -- variants ("... Größe: 48/50" vs "... Größe: 52/54") compete for ONE sitemap slot.
-           regexp_replace(
-             lower(d.product_name),
-             '[[:space:],;/|(-]*(gr(ö|oe|o)(ß|ss|s)e|size|gr[.])[[:space:]]*:?[[:space:]]*[a-z0-9/.,+ -]{1,16}[)]?[[:space:]]*$',
-             ''
-           ) as family_key,
+           -- Variant family (see deals.variant_family_key): sibling size variants
+           -- ("... Größe: 48/50" vs "... Größe: 52/54") compete for ONE sitemap slot.
+           d.variant_family_key as family_key,
            case
              when length(trim(regexp_replace(regexp_replace(coalesce(d.description_html, ''), '<[^>]+>', ' ', 'g'), '[[:space:]]+', ' ', 'g')))
                 > length(trim(coalesce(d.description, '')))
@@ -889,7 +1055,7 @@ as $$
     where d.hidden = false
       and d.country = any (p_countries)
       and d.slug is not null
-      and d.image_url is not null
+      and d.has_usable_image
       -- Exclude expired MHD (Mindesthaltbarkeitsdatum) listings safely (ISO, DD.MM.YY(YY) and MM/YY(YY)).
       and coalesce(
             case

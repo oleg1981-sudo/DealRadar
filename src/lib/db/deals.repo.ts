@@ -15,6 +15,7 @@ import { isValidStoredDealId } from '../utils/product-id';
 import { randomSeed } from '../utils/rng';
 import type { CategorySlug, CountryCode, DealQuery, NormalizedDeal } from '../providers/types';
 import { ACTIVE_COUNTRIES, isActiveCountry, SITEMAP_ACTIVE_COUNTRIES, SITEMAP_MAX_DEAL_URLS } from '../geo/countries';
+import variantFamily from '../../../scripts/lib/variant-family.cjs';
 
 const TABLE = 'deals';
 
@@ -69,6 +70,11 @@ function fromRow(r: Record<string, unknown>): NormalizedDeal {
   const productId = r.product_id as string;
   const productName = r.product_name as string;
   const slug = (r.slug as string) || `${slugify(productName)}-${productId.replace(/[^a-z0-9]/gi, '-')}`;
+  // has_usable_image is false when the image checker found this exact URL dead
+  // (scripts/check-deal-images.cjs). Rendering it would show the image proxy's
+  // grey "No image available" bitmap, so the page falls back to its own empty state.
+  const deadImage = r.has_usable_image === false ? ((r.image_url as string) ?? null) : null;
+  const gallery = (r.gallery as string[]) ?? null;
   return {
     productId, productName,
     shopName: r.shop_name as string, shopUrl: r.shop_url as string,
@@ -76,8 +82,9 @@ function fromRow(r: Record<string, unknown>): NormalizedDeal {
     originalPrice: Number(r.original_price), salePrice: Number(r.sale_price),
     discountPercent: Number(r.discount_percent), currency: r.currency as string,
     category: r.category as CategorySlug, brand: (r.brand as string) ?? null,
-    imageUrl: (r.image_url as string) ?? null,
-    gallery: (r.gallery as string[]) ?? null, description: (r.description as string) ?? null,
+    imageUrl: deadImage ? null : ((r.image_url as string) ?? null),
+    gallery: deadImage && gallery ? gallery.filter((u) => u !== deadImage) : gallery,
+    description: (r.description as string) ?? null,
     descriptionHtml: (r.description_html as string) ?? null,
     feedAttrs: (r.feed_attrs as Record<string, string>) ?? null,
     ratingValue: r.rating_value == null ? null : Number(r.rating_value),
@@ -133,6 +140,9 @@ export interface DealFilters extends DealQuery {
    *  Yourself") — the union of its leaf terms, which no single `q` can express.
    *  Terms come from the trusted category tree, but are sanitized anyway. */
   anyTerms?: string[];
+  /** Exact-identifier lookups only: also return non-primary size variants.
+   *  Listings leave this unset so each product family appears once. */
+  includeVariants?: boolean;
 }
 
 export interface PagedDeals {
@@ -158,6 +168,10 @@ export async function queryDealsPaged(filters: DealFilters): Promise<PagedDeals>
 // eslint-disable-next-line
 function applyDealFilters(q: any, filters: DealFilters): any {
   q = q.in('country', ACTIVE_COUNTRIES).eq('country', filters.country).eq('hidden', false);
+  // A shopper judges a card by its photo: rows without a usable image never list.
+  q = q.eq('has_usable_image', true);
+  // One card per size-variant family (deals.variant_primary, kept current by DB triggers).
+  if (!filters.includeVariants) q = q.eq('variant_primary', true);
   if (filters.excludeHomepageHidden) q = q.eq('homepage_hidden', false);
   // City scoping: prefer city matches but never exclude country-wide deals
   // (city IS NULL). The value comes from a user-controlled cookie / query param
@@ -219,6 +233,8 @@ async function runQuery(filters: DealFilters, withTotal: boolean): Promise<Paged
     if (filters.shop) deals = deals.filter((d) => d.shopName === filters.shop);
     if (filters.minPrice !== undefined) deals = deals.filter((d) => d.salePrice >= filters.minPrice!);
     if (filters.maxPrice !== undefined) deals = deals.filter((d) => d.salePrice <= filters.maxPrice!);
+    deals = deals.filter((d) => Boolean(d.imageUrl));
+    if (!filters.includeVariants) deals = collapseVariantFamilies(deals);
     if (!filters.q && !filters.includeLowTicket) {
       deals = deals.filter(
         (d) => (filters.minPrice !== undefined || d.salePrice >= 2) && d.discountPercent <= 85,
@@ -272,6 +288,30 @@ async function runQuery(filters: DealFilters, withTotal: boolean): Promise<Paged
 }
 
 const newSeed = () => randomSeed();
+
+/**
+ * In-memory mirror of deals.variant_primary for the mock-data path: keeps the
+ * same winner the database picks (deepest discount, then lowest price, then
+ * product_id) for each (market, shop, family), preserving input order.
+ */
+export function collapseVariantFamilies(deals: NormalizedDeal[]): NormalizedDeal[] {
+  const best = new Map<string, NormalizedDeal>();
+  const familyOf = (d: NormalizedDeal) =>
+    `${d.country}|${d.shopName}|${variantFamily.variantFamilyKey(d.productName, d.productId)}`;
+  for (const d of deals) {
+    const key = familyOf(d);
+    const cur = best.get(key);
+    if (
+      !cur ||
+      d.discountPercent > cur.discountPercent ||
+      (d.discountPercent === cur.discountPercent &&
+        (d.salePrice < cur.salePrice || (d.salePrice === cur.salePrice && d.productId < cur.productId)))
+    ) {
+      best.set(key, d);
+    }
+  }
+  return deals.filter((d) => best.get(familyOf(d)) === d);
+}
 
 /** Deterministic PRNG (mulberry32) — same seed, same shuffle, every request. */
 function mulberry32(seed: number): () => number {
@@ -506,7 +546,7 @@ export async function getDealByProductId(productId: string): Promise<NormalizedD
 }
 
 const CARD_COLUMNS =
-  'product_id,product_name,shop_name,shop_url,shop_logo_url,original_price,sale_price,discount_percent,currency,category,brand,image_url,country,city,is_sponsored,source,last_updated,last_verified,reference_price_basis,slug,historical_low_price,merchant_id,hidden' as const;
+  'product_id,product_name,shop_name,shop_url,shop_logo_url,original_price,sale_price,discount_percent,currency,category,brand,image_url,has_usable_image,country,city,is_sponsored,source,last_updated,last_verified,reference_price_basis,slug,historical_low_price,merchant_id,hidden' as const;
 
 function stripToCardDeal(d: NormalizedDeal): NormalizedDeal {
   return { ...d, description: null, descriptionHtml: null, feedAttrs: null, gallery: null };
@@ -532,9 +572,9 @@ export async function getRelatedDealPool(
       category,
       limit: poolLimit,
     }))
-      .filter((d) => !d.hidden && d.salePrice >= 2 && d.discountPercent <= 85)
+      .filter((d) => !d.hidden && d.salePrice >= 2 && d.discountPercent <= 85 && Boolean(d.imageUrl))
       .map(stripToCardDeal);
-    return prioritizeBrand(candidates, brand, limit);
+    return prioritizeBrand(collapseVariantFamilies(candidates), brand, limit);
   }
 
   const { data, error } = await supabase()
@@ -544,6 +584,8 @@ export async function getRelatedDealPool(
     .eq('country', country)
     .eq('category', category)
     .eq('hidden', false)
+    .eq('has_usable_image', true)
+    .eq('variant_primary', true)
     .gte('sale_price', 2)
     .lte('discount_percent', 85)
     .order('discount_percent', { ascending: false })

@@ -55,9 +55,9 @@ export default async function VouchersDirectoryPage({ params }: Props) {
               href={`/${params.locale}/gutscheine/${m.slug}`}
               className="rounded-2xl border border-zinc-200 bg-white p-5 transition hover:border-accent"
             >
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-lg font-bold text-zinc-900">{m.name}</h2>
-                <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
+              <div className="flex items-start justify-between gap-2">
+                <h2 className="min-w-0 text-lg font-bold text-zinc-900">{m.name}</h2>
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
                   {t('activeCount', { count: m.activeCount })}
                 </span>
               </div>

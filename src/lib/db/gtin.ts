@@ -11,7 +11,7 @@ export async function lookupDealsByGtin(gtin: string, market: CountryCode): Prom
     if (process.env.NODE_ENV === 'production') {
       throw new Error('[gtin] Supabase is required in production');
     }
-    const pool = await queryDeals({ country: market, limit: 200, includeLowTicket: true });
+    const pool = await queryDeals({ country: market, limit: 200, includeLowTicket: true, includeVariants: true });
     return pool.filter((d) => d.eanCode === clean || d.upcCode === clean);
   }
 
